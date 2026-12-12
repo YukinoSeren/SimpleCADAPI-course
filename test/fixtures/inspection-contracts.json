@@ -1,0 +1,1430 @@
+{
+  "shape": [
+    {
+      "name": "section request with bound occurrence",
+      "contract": "section_request",
+      "valid": true,
+      "value": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 7,
+        "occurrence_key": "occ/root/right",
+        "section_session_id": "section-1",
+        "plane_revision": 4,
+        "origin_mm": [
+          0,
+          0,
+          30
+        ],
+        "normal": [
+          0,
+          0,
+          1
+        ],
+        "max_chord_error_mm": 0.01
+      }
+    },
+    {
+      "name": "sample count outside limits",
+      "contract": "section_request",
+      "valid": false,
+      "value": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 7,
+        "occurrence_key": "occ/root/right",
+        "section_session_id": "section-1",
+        "plane_revision": 4,
+        "origin_mm": [
+          0,
+          0,
+          30
+        ],
+        "normal": [
+          0,
+          0,
+          1
+        ],
+        "max_chord_error_mm": 0.01,
+        "samples_per_edge": 4097
+      }
+    },
+    {
+      "name": "zero normal",
+      "contract": "section_request",
+      "valid": false,
+      "value": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 7,
+        "occurrence_key": "occ/root/right",
+        "section_session_id": "section-1",
+        "plane_revision": 4,
+        "origin_mm": [
+          0,
+          0,
+          30
+        ],
+        "normal": [
+          0,
+          0,
+          0
+        ],
+        "max_chord_error_mm": 0.01
+      }
+    },
+    {
+      "name": "legacy camel case binding",
+      "contract": "section_request",
+      "valid": false,
+      "value": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "request_id": 7,
+        "occurrence_key": "occ/root/right",
+        "section_session_id": "section-1",
+        "plane_revision": 4,
+        "origin_mm": [
+          0,
+          0,
+          30
+        ],
+        "normal": [
+          0,
+          0,
+          1
+        ],
+        "max_chord_error_mm": 0.01,
+        "bindingId": "binding-8"
+      }
+    },
+    {
+      "name": "identifier exceeds JSON safe integer",
+      "contract": "section_request",
+      "valid": false,
+      "value": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 9007199254740992,
+        "occurrence_key": "occ/root/right",
+        "section_session_id": "section-1",
+        "plane_revision": 4,
+        "origin_mm": [
+          0,
+          0,
+          30
+        ],
+        "normal": [
+          0,
+          0,
+          1
+        ],
+        "max_chord_error_mm": 0.01
+      }
+    },
+    {
+      "name": "ordered operands share token but not occurrence",
+      "contract": "measure_request",
+      "valid": true,
+      "value": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 12,
+        "entities": [
+          {
+            "occurrence_key": "occ/root/left",
+            "definition_binding_key": "def-tube",
+            "kind": "edge",
+            "topology_token": "circle-1"
+          },
+          {
+            "occurrence_key": "occ/root/right",
+            "definition_binding_key": "def-tube",
+            "kind": "edge",
+            "topology_token": "circle-1"
+          }
+        ]
+      }
+    },
+    {
+      "name": "operand without definition binding",
+      "contract": "measure_request",
+      "valid": false,
+      "value": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 12,
+        "entities": [
+          {
+            "occurrence_key": "occ/root/left",
+            "kind": "edge",
+            "topology_token": "circle-1"
+          }
+        ]
+      }
+    },
+    {
+      "name": "open contours can be displayed without an area",
+      "contract": "section_reply",
+      "valid": true,
+      "value": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 7,
+        "occurrence_key": "occ/root/right",
+        "section_session_id": "section-1",
+        "plane_revision": 4,
+        "ok": true,
+        "section_status": "ready",
+        "area_valid": false,
+        "material_area": null,
+        "raw_edge_count": 1,
+        "raw_vertex_count": 2,
+        "contours": [
+          {
+            "index": 0,
+            "closed": false,
+            "area": null,
+            "samples_3d": [
+              [
+                1,
+                0,
+                30
+              ],
+              [
+                2,
+                0,
+                30
+              ]
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "area cannot be valid while an open contour is present",
+      "contract": "section_reply",
+      "valid": false,
+      "value": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 7,
+        "occurrence_key": "occ/root/right",
+        "section_session_id": "section-1",
+        "plane_revision": 4,
+        "ok": true,
+        "section_status": "ready",
+        "area_valid": true,
+        "material_area": 12.5,
+        "raw_edge_count": 1,
+        "raw_vertex_count": 2,
+        "contours": [
+          {
+            "index": 0,
+            "closed": false,
+            "area": null,
+            "samples_3d": [
+              [
+                1,
+                0,
+                30
+              ],
+              [
+                2,
+                0,
+                30
+              ]
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "successful empty has two explicit numeric zeros",
+      "contract": "section_reply",
+      "valid": true,
+      "value": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 7,
+        "occurrence_key": "occ/root/right",
+        "section_session_id": "section-1",
+        "plane_revision": 4,
+        "ok": true,
+        "section_status": "empty",
+        "area_valid": false,
+        "material_area": null,
+        "raw_edge_count": 0,
+        "raw_vertex_count": 0,
+        "contours": []
+      }
+    },
+    {
+      "name": "string zero does not count as a successful empty",
+      "contract": "section_reply",
+      "valid": false,
+      "value": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 7,
+        "occurrence_key": "occ/root/right",
+        "section_session_id": "section-1",
+        "plane_revision": 4,
+        "ok": true,
+        "section_status": "empty",
+        "area_valid": false,
+        "material_area": null,
+        "raw_edge_count": "0",
+        "raw_vertex_count": 0,
+        "contours": []
+      }
+    },
+    {
+      "name": "unknown count does not count as a successful empty",
+      "contract": "section_reply",
+      "valid": false,
+      "value": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 7,
+        "occurrence_key": "occ/root/right",
+        "section_session_id": "section-1",
+        "plane_revision": 4,
+        "ok": true,
+        "section_status": "empty",
+        "area_valid": false,
+        "material_area": null,
+        "raw_edge_count": 0,
+        "raw_vertex_count": null,
+        "contours": []
+      }
+    },
+    {
+      "name": "missing count does not count as a successful empty",
+      "contract": "section_reply",
+      "valid": false,
+      "value": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 7,
+        "occurrence_key": "occ/root/right",
+        "section_session_id": "section-1",
+        "plane_revision": 4,
+        "ok": true,
+        "section_status": "empty",
+        "area_valid": false,
+        "material_area": null,
+        "raw_vertex_count": 0,
+        "contours": []
+      }
+    },
+    {
+      "name": "filtered empty is a classified failure",
+      "contract": "section_reply",
+      "valid": true,
+      "value": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 7,
+        "occurrence_key": "occ/root/right",
+        "section_session_id": "section-1",
+        "plane_revision": 4,
+        "ok": false,
+        "section_status": "filtered_empty",
+        "error_code": "filtered_empty",
+        "message": "No usable curves",
+        "area_valid": false,
+        "material_area": null,
+        "raw_edge_count": 1,
+        "raw_vertex_count": 2,
+        "contours": []
+      }
+    },
+    {
+      "name": "classified failure status and error must match",
+      "contract": "section_reply",
+      "valid": false,
+      "value": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 7,
+        "occurrence_key": "occ/root/right",
+        "section_session_id": "section-1",
+        "plane_revision": 4,
+        "ok": false,
+        "section_status": "filtered_empty",
+        "error_code": "stale_model",
+        "message": "No usable curves",
+        "area_valid": false,
+        "material_area": null,
+        "raw_edge_count": 1,
+        "raw_vertex_count": 2,
+        "contours": []
+      }
+    },
+    {
+      "name": "known kernel solve failure can omit raw counts by using null",
+      "contract": "section_reply",
+      "valid": true,
+      "value": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 7,
+        "occurrence_key": "occ/root/right",
+        "section_session_id": "section-1",
+        "plane_revision": 4,
+        "ok": false,
+        "section_status": "solve_failed",
+        "error_code": "solve_failed",
+        "message": "No usable curves",
+        "area_valid": false,
+        "material_area": null,
+        "raw_edge_count": null,
+        "raw_vertex_count": null,
+        "contours": []
+      }
+    },
+    {
+      "name": "early validation failure has partial echo",
+      "contract": "section_reply",
+      "valid": true,
+      "value": {
+        "ok": false,
+        "error_code": "invalid_request",
+        "message": "Missing binding",
+        "request_id": 7
+      }
+    },
+    {
+      "name": "classified reply must echo occurrence",
+      "contract": "section_reply",
+      "valid": false,
+      "value": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 7,
+        "section_session_id": "section-1",
+        "plane_revision": 4,
+        "ok": true,
+        "section_status": "ready",
+        "area_valid": false,
+        "material_area": null,
+        "raw_edge_count": 1,
+        "raw_vertex_count": 2,
+        "contours": [
+          {
+            "index": 0,
+            "closed": false,
+            "area": null,
+            "samples_3d": [
+              [
+                1,
+                0,
+                30
+              ],
+              [
+                2,
+                0,
+                30
+              ]
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "measurement has ordered identity and assembly-space anchors",
+      "contract": "measure_reply",
+      "valid": true,
+      "value": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 12,
+        "entities": [
+          {
+            "occurrence_key": "occ/root/left",
+            "definition_binding_key": "def-tube",
+            "kind": "edge",
+            "topology_token": "circle-1"
+          },
+          {
+            "occurrence_key": "occ/root/right",
+            "definition_binding_key": "def-tube",
+            "kind": "edge",
+            "topology_token": "circle-1"
+          }
+        ],
+        "ok": true,
+        "measurements": [
+          {
+            "id": "diameter",
+            "status": "ready",
+            "value": 10,
+            "unit": "mm",
+            "anchors": [
+              {
+                "occurrence_key": "occ/root/right",
+                "assembled_cad_point_mm": [
+                  24,
+                  0,
+                  30
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "measurement reports isolated solve failure",
+      "contract": "measure_reply",
+      "valid": true,
+      "value": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 12,
+        "entities": [
+          {
+            "occurrence_key": "occ/root/left",
+            "definition_binding_key": "def-tube",
+            "kind": "edge",
+            "topology_token": "circle-1"
+          },
+          {
+            "occurrence_key": "occ/root/right",
+            "definition_binding_key": "def-tube",
+            "kind": "edge",
+            "topology_token": "circle-1"
+          }
+        ],
+        "ok": true,
+        "measurements": [
+          {
+            "id": "distance",
+            "status": "solve_failed",
+            "message": "No solution",
+            "retryable": true
+          }
+        ]
+      }
+    },
+    {
+      "name": "unavailable binding has a structured measure error",
+      "contract": "measure_reply",
+      "valid": true,
+      "value": {
+        "ok": false,
+        "error_code": "not_ready",
+        "message": "Model is not ready",
+        "request_id": 12
+      }
+    },
+    {
+      "name": "measurement success requires complete echoed operands",
+      "contract": "measure_reply",
+      "valid": false,
+      "value": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 12,
+        "entities": [],
+        "ok": true,
+        "measurements": [
+          {
+            "id": "diameter",
+            "status": "ready",
+            "value": 10,
+            "unit": "mm",
+            "anchors": [
+              {
+                "occurrence_key": "occ/root/right",
+                "assembled_cad_point_mm": [
+                  24,
+                  0,
+                  30
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "success requires known units",
+      "contract": "measure_reply",
+      "valid": false,
+      "value": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 12,
+        "entities": [
+          {
+            "occurrence_key": "occ/root/left",
+            "definition_binding_key": "def-tube",
+            "kind": "edge",
+            "topology_token": "circle-1"
+          },
+          {
+            "occurrence_key": "occ/root/right",
+            "definition_binding_key": "def-tube",
+            "kind": "edge",
+            "topology_token": "circle-1"
+          }
+        ],
+        "ok": true,
+        "measurements": [
+          {
+            "id": "diameter",
+            "status": "ready",
+            "value": 10,
+            "unit": "pixels",
+            "anchors": [
+              {
+                "occurrence_key": "occ/root/right",
+                "assembled_cad_point_mm": [
+                  24,
+                  0,
+                  30
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "association": [
+    {
+      "name": "current section accepted",
+      "contract": "section_reply",
+      "issued": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 7,
+        "occurrence_key": "occ/root/right",
+        "section_session_id": "section-1",
+        "plane_revision": 4,
+        "origin_mm": [
+          0,
+          0,
+          30
+        ],
+        "normal": [
+          0,
+          0,
+          1
+        ],
+        "max_chord_error_mm": 0.01
+      },
+      "current": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 7,
+        "occurrence_key": "occ/root/right",
+        "section_session_id": "section-1",
+        "plane_revision": 4,
+        "origin_mm": [
+          0,
+          0,
+          30
+        ],
+        "normal": [
+          0,
+          0,
+          1
+        ],
+        "max_chord_error_mm": 0.01
+      },
+      "reply": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 7,
+        "occurrence_key": "occ/root/right",
+        "section_session_id": "section-1",
+        "plane_revision": 4,
+        "ok": true,
+        "section_status": "ready",
+        "area_valid": false,
+        "material_area": null,
+        "raw_edge_count": 1,
+        "raw_vertex_count": 2,
+        "contours": [
+          {
+            "index": 0,
+            "closed": false,
+            "area": null,
+            "samples_3d": [
+              [
+                1,
+                0,
+                30
+              ],
+              [
+                2,
+                0,
+                30
+              ]
+            ]
+          }
+        ]
+      },
+      "matches": true
+    },
+    {
+      "name": "changing display scale keeps request identity",
+      "contract": "section_reply",
+      "issued": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 7,
+        "occurrence_key": "occ/root/right",
+        "section_session_id": "section-1",
+        "plane_revision": 4,
+        "origin_mm": [
+          0,
+          0,
+          30
+        ],
+        "normal": [
+          0,
+          0,
+          1
+        ],
+        "max_chord_error_mm": 0.01
+      },
+      "current": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 7,
+        "occurrence_key": "occ/root/right",
+        "section_session_id": "section-1",
+        "plane_revision": 4,
+        "origin_mm": [
+          0,
+          0,
+          30
+        ],
+        "normal": [
+          0,
+          0,
+          1
+        ],
+        "max_chord_error_mm": 0.01
+      },
+      "reply": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 7,
+        "occurrence_key": "occ/root/right",
+        "section_session_id": "section-1",
+        "plane_revision": 4,
+        "ok": true,
+        "section_status": "empty",
+        "area_valid": false,
+        "material_area": null,
+        "raw_edge_count": 0,
+        "raw_vertex_count": 0,
+        "contours": []
+      },
+      "matches": true
+    },
+    {
+      "name": "same-named notebook with new activation rejects previous result",
+      "contract": "section_reply",
+      "issued": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 7,
+        "occurrence_key": "occ/root/right",
+        "section_session_id": "section-1",
+        "plane_revision": 4,
+        "origin_mm": [
+          0,
+          0,
+          30
+        ],
+        "normal": [
+          0,
+          0,
+          1
+        ],
+        "max_chord_error_mm": 0.01
+      },
+      "current": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 4,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 7,
+        "occurrence_key": "occ/root/right",
+        "section_session_id": "section-1",
+        "plane_revision": 4,
+        "origin_mm": [
+          0,
+          0,
+          30
+        ],
+        "normal": [
+          0,
+          0,
+          1
+        ],
+        "max_chord_error_mm": 0.01
+      },
+      "reply": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 7,
+        "occurrence_key": "occ/root/right",
+        "section_session_id": "section-1",
+        "plane_revision": 4,
+        "ok": true,
+        "section_status": "ready",
+        "area_valid": false,
+        "material_area": null,
+        "raw_edge_count": 1,
+        "raw_vertex_count": 2,
+        "contours": [
+          {
+            "index": 0,
+            "closed": false,
+            "area": null,
+            "samples_3d": [
+              [
+                1,
+                0,
+                30
+              ],
+              [
+                2,
+                0,
+                30
+              ]
+            ]
+          }
+        ]
+      },
+      "matches": false
+    },
+    {
+      "name": "new binding invalidates old result",
+      "contract": "section_reply",
+      "issued": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 7,
+        "occurrence_key": "occ/root/right",
+        "section_session_id": "section-1",
+        "plane_revision": 4,
+        "origin_mm": [
+          0,
+          0,
+          30
+        ],
+        "normal": [
+          0,
+          0,
+          1
+        ],
+        "max_chord_error_mm": 0.01
+      },
+      "current": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-9",
+        "request_id": 7,
+        "occurrence_key": "occ/root/right",
+        "section_session_id": "section-1",
+        "plane_revision": 4,
+        "origin_mm": [
+          0,
+          0,
+          30
+        ],
+        "normal": [
+          0,
+          0,
+          1
+        ],
+        "max_chord_error_mm": 0.01
+      },
+      "reply": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 7,
+        "occurrence_key": "occ/root/right",
+        "section_session_id": "section-1",
+        "plane_revision": 4,
+        "ok": true,
+        "section_status": "ready",
+        "area_valid": false,
+        "material_area": null,
+        "raw_edge_count": 1,
+        "raw_vertex_count": 2,
+        "contours": [
+          {
+            "index": 0,
+            "closed": false,
+            "area": null,
+            "samples_3d": [
+              [
+                1,
+                0,
+                30
+              ],
+              [
+                2,
+                0,
+                30
+              ]
+            ]
+          }
+        ]
+      },
+      "matches": false
+    },
+    {
+      "name": "closed tool discards error",
+      "contract": "section_reply",
+      "issued": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 7,
+        "occurrence_key": "occ/root/right",
+        "section_session_id": "section-1",
+        "plane_revision": 4,
+        "origin_mm": [
+          0,
+          0,
+          30
+        ],
+        "normal": [
+          0,
+          0,
+          1
+        ],
+        "max_chord_error_mm": 0.01
+      },
+      "current": null,
+      "reply": {
+        "ok": false,
+        "error_code": "not_ready",
+        "message": "closed"
+      },
+      "matches": false
+    },
+    {
+      "name": "active request can show its partial error",
+      "contract": "section_reply",
+      "issued": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 7,
+        "occurrence_key": "occ/root/right",
+        "section_session_id": "section-1",
+        "plane_revision": 4,
+        "origin_mm": [
+          0,
+          0,
+          30
+        ],
+        "normal": [
+          0,
+          0,
+          1
+        ],
+        "max_chord_error_mm": 0.01
+      },
+      "current": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 7,
+        "occurrence_key": "occ/root/right",
+        "section_session_id": "section-1",
+        "plane_revision": 4,
+        "origin_mm": [
+          0,
+          0,
+          30
+        ],
+        "normal": [
+          0,
+          0,
+          1
+        ],
+        "max_chord_error_mm": 0.01
+      },
+      "reply": {
+        "ok": false,
+        "error_code": "stale_model",
+        "message": "outdated",
+        "request_id": 7
+      },
+      "matches": true
+    },
+    {
+      "name": "contradictory partial error is dropped",
+      "contract": "section_reply",
+      "issued": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 7,
+        "occurrence_key": "occ/root/right",
+        "section_session_id": "section-1",
+        "plane_revision": 4,
+        "origin_mm": [
+          0,
+          0,
+          30
+        ],
+        "normal": [
+          0,
+          0,
+          1
+        ],
+        "max_chord_error_mm": 0.01
+      },
+      "current": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 7,
+        "occurrence_key": "occ/root/right",
+        "section_session_id": "section-1",
+        "plane_revision": 4,
+        "origin_mm": [
+          0,
+          0,
+          30
+        ],
+        "normal": [
+          0,
+          0,
+          1
+        ],
+        "max_chord_error_mm": 0.01
+      },
+      "reply": {
+        "ok": false,
+        "error_code": "stale_model",
+        "message": "outdated",
+        "occurrence_key": "occ/root/left"
+      },
+      "matches": false
+    },
+    {
+      "name": "new plane revision discards older reply even at same plane position",
+      "contract": "section_reply",
+      "issued": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 7,
+        "occurrence_key": "occ/root/right",
+        "section_session_id": "section-1",
+        "plane_revision": 4,
+        "origin_mm": [
+          0,
+          0,
+          30
+        ],
+        "normal": [
+          0,
+          0,
+          1
+        ],
+        "max_chord_error_mm": 0.01
+      },
+      "current": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 7,
+        "occurrence_key": "occ/root/right",
+        "section_session_id": "section-1",
+        "plane_revision": 5,
+        "origin_mm": [
+          0,
+          0,
+          30
+        ],
+        "normal": [
+          0,
+          0,
+          1
+        ],
+        "max_chord_error_mm": 0.01
+      },
+      "reply": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 7,
+        "occurrence_key": "occ/root/right",
+        "section_session_id": "section-1",
+        "plane_revision": 4,
+        "ok": true,
+        "section_status": "ready",
+        "area_valid": false,
+        "material_area": null,
+        "raw_edge_count": 1,
+        "raw_vertex_count": 2,
+        "contours": [
+          {
+            "index": 0,
+            "closed": false,
+            "area": null,
+            "samples_3d": [
+              [
+                1,
+                0,
+                30
+              ],
+              [
+                2,
+                0,
+                30
+              ]
+            ]
+          }
+        ]
+      },
+      "matches": false
+    },
+    {
+      "name": "measurement operand order is part of the echo",
+      "contract": "measure_reply",
+      "issued": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 12,
+        "entities": [
+          {
+            "occurrence_key": "occ/root/left",
+            "definition_binding_key": "def-tube",
+            "kind": "edge",
+            "topology_token": "circle-1"
+          },
+          {
+            "occurrence_key": "occ/root/right",
+            "definition_binding_key": "def-tube",
+            "kind": "edge",
+            "topology_token": "circle-1"
+          }
+        ]
+      },
+      "current": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 12,
+        "entities": [
+          {
+            "occurrence_key": "occ/root/left",
+            "definition_binding_key": "def-tube",
+            "kind": "edge",
+            "topology_token": "circle-1"
+          },
+          {
+            "occurrence_key": "occ/root/right",
+            "definition_binding_key": "def-tube",
+            "kind": "edge",
+            "topology_token": "circle-1"
+          }
+        ]
+      },
+      "reply": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 12,
+        "entities": [
+          {
+            "occurrence_key": "occ/root/right",
+            "definition_binding_key": "def-tube",
+            "kind": "edge",
+            "topology_token": "circle-1"
+          },
+          {
+            "occurrence_key": "occ/root/left",
+            "definition_binding_key": "def-tube",
+            "kind": "edge",
+            "topology_token": "circle-1"
+          }
+        ],
+        "ok": true,
+        "measurements": [
+          {
+            "id": "diameter",
+            "status": "ready",
+            "value": 10,
+            "unit": "mm",
+            "anchors": [
+              {
+                "occurrence_key": "occ/root/right",
+                "assembled_cad_point_mm": [
+                  24,
+                  0,
+                  30
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "matches": false
+    },
+    {
+      "name": "same topology token on another occurrence does not match",
+      "contract": "measure_reply",
+      "issued": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 12,
+        "entities": [
+          {
+            "occurrence_key": "occ/root/left",
+            "definition_binding_key": "def-tube",
+            "kind": "edge",
+            "topology_token": "circle-1"
+          },
+          {
+            "occurrence_key": "occ/root/right",
+            "definition_binding_key": "def-tube",
+            "kind": "edge",
+            "topology_token": "circle-1"
+          }
+        ]
+      },
+      "current": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 12,
+        "entities": [
+          {
+            "occurrence_key": "occ/root/left",
+            "definition_binding_key": "def-tube",
+            "kind": "edge",
+            "topology_token": "circle-1"
+          },
+          {
+            "occurrence_key": "occ/root/right",
+            "definition_binding_key": "def-tube",
+            "kind": "edge",
+            "topology_token": "circle-1"
+          }
+        ]
+      },
+      "reply": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 12,
+        "entities": [
+          {
+            "occurrence_key": "occ/root/left",
+            "definition_binding_key": "def-tube",
+            "kind": "edge",
+            "topology_token": "circle-1"
+          },
+          {
+            "occurrence_key": "occ/root/other",
+            "definition_binding_key": "def-tube",
+            "kind": "edge",
+            "topology_token": "circle-1"
+          }
+        ],
+        "ok": true,
+        "measurements": [
+          {
+            "id": "diameter",
+            "status": "ready",
+            "value": 10,
+            "unit": "mm",
+            "anchors": [
+              {
+                "occurrence_key": "occ/root/right",
+                "assembled_cad_point_mm": [
+                  24,
+                  0,
+                  30
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "matches": false
+    },
+    {
+      "name": "current ordered measurement accepted",
+      "contract": "measure_reply",
+      "issued": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 12,
+        "entities": [
+          {
+            "occurrence_key": "occ/root/left",
+            "definition_binding_key": "def-tube",
+            "kind": "edge",
+            "topology_token": "circle-1"
+          },
+          {
+            "occurrence_key": "occ/root/right",
+            "definition_binding_key": "def-tube",
+            "kind": "edge",
+            "topology_token": "circle-1"
+          }
+        ]
+      },
+      "current": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 12,
+        "entities": [
+          {
+            "occurrence_key": "occ/root/left",
+            "definition_binding_key": "def-tube",
+            "kind": "edge",
+            "topology_token": "circle-1"
+          },
+          {
+            "occurrence_key": "occ/root/right",
+            "definition_binding_key": "def-tube",
+            "kind": "edge",
+            "topology_token": "circle-1"
+          }
+        ]
+      },
+      "reply": {
+        "server_instance_id": "editor-1",
+        "activation_epoch": 3,
+        "kernel_epoch": 2,
+        "binding_id": "binding-8",
+        "request_id": 12,
+        "entities": [
+          {
+            "occurrence_key": "occ/root/left",
+            "definition_binding_key": "def-tube",
+            "kind": "edge",
+            "topology_token": "circle-1"
+          },
+          {
+            "occurrence_key": "occ/root/right",
+            "definition_binding_key": "def-tube",
+            "kind": "edge",
+            "topology_token": "circle-1"
+          }
+        ],
+        "ok": true,
+        "measurements": [
+          {
+            "id": "diameter",
+            "status": "ready",
+            "value": 10,
+            "unit": "mm",
+            "anchors": [
+              {
+                "occurrence_key": "occ/root/right",
+                "assembled_cad_point_mm": [
+                  24,
+                  0,
+                  30
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "matches": true
+    }
+  ]
+}
