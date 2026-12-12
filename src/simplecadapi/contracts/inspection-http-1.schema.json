@@ -1,0 +1,734 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:simplecadapi:inspection-http:1",
+  "title": "Course inspection HTTP contracts",
+  "description": "New formal section and measurement routes. Request/correlation fields are snake_case on the wire; existing editor messages are independent.",
+  "$defs": {
+    "identifier": {
+      "type": "string",
+      "minLength": 1
+    },
+    "counter": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "optional_count": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/counter"
+        },
+        {
+          "const": null
+        }
+      ]
+    },
+    "cad_point_mm": {
+      "type": "array",
+      "items": {
+        "type": "number"
+      },
+      "minItems": 3,
+      "maxItems": 3
+    },
+    "query_identity": {
+      "type": "object",
+      "properties": {
+        "server_instance_id": {
+          "$ref": "#/$defs/identifier"
+        },
+        "activation_epoch": {
+          "$ref": "#/$defs/counter"
+        },
+        "kernel_epoch": {
+          "$ref": "#/$defs/counter"
+        },
+        "binding_id": {
+          "$ref": "#/$defs/identifier"
+        },
+        "request_id": {
+          "$ref": "#/$defs/counter"
+        }
+      },
+      "required": ["server_instance_id", "activation_epoch", "kernel_epoch", "binding_id", "request_id"]
+    },
+    "section_identity": {
+      "type": "object",
+      "properties": {
+        "occurrence_key": {
+          "$ref": "#/$defs/identifier"
+        },
+        "section_session_id": {
+          "$ref": "#/$defs/identifier"
+        },
+        "plane_revision": {
+          "$ref": "#/$defs/counter"
+        }
+      },
+      "required": ["occurrence_key", "section_session_id", "plane_revision"]
+    },
+    "measure_identity": {
+      "type": "object",
+      "properties": {
+        "entities": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/measure_operand"
+          },
+          "minItems": 1,
+          "maxItems": 2
+        }
+      },
+      "required": ["entities"]
+    },
+    "diagnostic_identity": {
+      "type": "object",
+      "properties": {
+        "workspace_id": {
+          "$ref": "#/$defs/identifier"
+        },
+        "notebook_key": {
+          "$ref": "#/$defs/identifier"
+        }
+      }
+    },
+    "measure_operand": {
+      "type": "object",
+      "properties": {
+        "occurrence_key": {
+          "$ref": "#/$defs/identifier"
+        },
+        "definition_binding_key": {
+          "$ref": "#/$defs/identifier"
+        },
+        "kind": {
+          "enum": [
+            "vertex",
+            "edge",
+            "face"
+          ]
+        },
+        "topology_token": {
+          "$ref": "#/$defs/identifier"
+        }
+      },
+      "required": ["occurrence_key", "definition_binding_key", "kind", "topology_token"],
+      "additionalProperties": false
+    },
+    "section_request": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "#/$defs/query_identity"
+        },
+        {
+          "$ref": "#/$defs/section_identity"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "origin_mm": {
+              "$ref": "#/$defs/cad_point_mm"
+            },
+            "normal": {
+              "allOf": [
+                {
+                  "$ref": "#/$defs/cad_point_mm"
+                },
+                {
+                  "not": {
+                    "const": [
+                      0,
+                      0,
+                      0
+                    ]
+                  }
+                }
+              ],
+              "description": "Nonzero local CAD normal. The route normalizes it for computation."
+            },
+            "samples_per_edge": {
+              "type": "integer",
+              "minimum": 4,
+              "maximum": 4096
+            },
+            "max_chord_error_mm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            }
+          },
+          "required": ["origin_mm", "normal"]
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "measure_request": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "#/$defs/query_identity"
+        },
+        {
+          "$ref": "#/$defs/measure_identity"
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "section_contour": {
+      "type": "object",
+      "properties": {
+        "index": {
+          "$ref": "#/$defs/counter"
+        },
+        "closed": {
+          "type": "boolean"
+        },
+        "role": {
+          "enum": [
+            "material",
+            "hole"
+          ]
+        },
+        "area": {
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 0
+            },
+            {
+              "const": null
+            }
+          ]
+        },
+        "samples_3d": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/cad_point_mm"
+          },
+          "minItems": 2
+        }
+      },
+      "required": ["index", "closed", "area", "samples_3d"],
+      "additionalProperties": false,
+      "if": {
+        "properties": {
+          "closed": {
+            "const": false
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "area": {
+            "const": null
+          }
+        },
+        "not": {
+          "required": ["role"]
+        }
+      }
+    },
+    "classified_section_reply": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "#/$defs/query_identity"
+        },
+        {
+          "$ref": "#/$defs/section_identity"
+        },
+        {
+          "$ref": "#/$defs/diagnostic_identity"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "section_status": {
+              "enum": [
+                "ready",
+                "empty",
+                "contact_only",
+                "filtered_empty",
+                "incomplete",
+                "precision_unmet",
+                "budget_exceeded",
+                "solve_failed"
+              ]
+            },
+            "ok": {
+              "type": "boolean"
+            },
+            "contours": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/section_contour"
+              }
+            },
+            "area_valid": {
+              "type": "boolean"
+            },
+            "material_area": {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "minimum": 0
+                },
+                {
+                  "const": null
+                }
+              ]
+            },
+            "raw_edge_count": {
+              "$ref": "#/$defs/optional_count"
+            },
+            "raw_vertex_count": {
+              "$ref": "#/$defs/optional_count"
+            }
+          },
+          "required": ["section_status", "ok", "contours", "area_valid", "material_area", "raw_edge_count", "raw_vertex_count"]
+        },
+        {
+          "oneOf": [
+            {
+              "properties": {
+                "section_status": {
+                  "const": "ready"
+                },
+                "ok": {
+                  "const": true
+                },
+                "contours": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/section_contour"
+                  },
+                  "minItems": 1
+                },
+                "raw_edge_count": {
+                  "allOf": [
+                    {
+                      "$ref": "#/$defs/counter"
+                    },
+                    {
+                      "minimum": 1
+                    }
+                  ]
+                },
+                "raw_vertex_count": {
+                  "$ref": "#/$defs/counter"
+                }
+              },
+              "if": {
+                "properties": {
+                  "area_valid": {
+                    "const": true
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "contours": {
+                    "items": {
+                      "properties": {
+                        "closed": {
+                          "const": true
+                        }
+                      }
+                    }
+                  },
+                  "material_area": {
+                    "type": "number",
+                    "minimum": 0
+                  }
+                }
+              },
+              "else": {
+                "properties": {
+                  "material_area": {
+                    "const": null
+                  }
+                }
+              }
+            },
+            {
+              "properties": {
+                "section_status": {
+                  "const": "empty"
+                },
+                "ok": {
+                  "const": true
+                },
+                "raw_edge_count": {
+                  "const": 0
+                },
+                "raw_vertex_count": {
+                  "const": 0
+                },
+                "contours": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/section_contour"
+                  },
+                  "minItems": 0,
+                  "maxItems": 0
+                },
+                "area_valid": {
+                  "const": false
+                },
+                "material_area": {
+                  "const": null
+                }
+              }
+            },
+            {
+              "required": ["error_code", "message"],
+              "properties": {
+                "ok": {
+                  "const": false
+                },
+                "message": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "contours": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/section_contour"
+                  },
+                  "minItems": 0,
+                  "maxItems": 0
+                },
+                "area_valid": {
+                  "const": false
+                },
+                "material_area": {
+                  "const": null
+                }
+              },
+              "oneOf": [
+                {
+                  "properties": {
+                    "section_status": {
+                      "const": "contact_only"
+                    },
+                    "error_code": {
+                      "const": "contact_only"
+                    },
+                    "raw_edge_count": {
+                      "const": 0
+                    },
+                    "raw_vertex_count": {
+                      "allOf": [
+                        {
+                          "$ref": "#/$defs/counter"
+                        },
+                        {
+                          "minimum": 1
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "section_status": {
+                      "const": "filtered_empty"
+                    },
+                    "error_code": {
+                      "const": "filtered_empty"
+                    },
+                    "raw_edge_count": {
+                      "allOf": [
+                        {
+                          "$ref": "#/$defs/counter"
+                        },
+                        {
+                          "minimum": 1
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "section_status": {
+                      "const": "incomplete"
+                    },
+                    "error_code": {
+                      "const": "incomplete"
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "section_status": {
+                      "const": "precision_unmet"
+                    },
+                    "error_code": {
+                      "const": "precision_unmet"
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "section_status": {
+                      "const": "budget_exceeded"
+                    },
+                    "error_code": {
+                      "const": "budget_exceeded"
+                    }
+                  }
+                },
+                {
+                  "properties": {
+                    "section_status": {
+                      "const": "solve_failed"
+                    },
+                    "error_code": {
+                      "const": "solve_failed"
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "section_error": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "const": false
+        },
+        "error_code": {
+          "enum": [
+            "invalid_request",
+            "invalid_selection",
+            "not_ready",
+            "stale_model",
+            "superseded",
+            "target_missing",
+            "target_ambiguous",
+            "binding_mismatch",
+            "invalid_plane",
+            "transport_error",
+            "internal_error"
+          ]
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1
+        },
+        "server_instance_id": {
+          "$ref": "#/$defs/identifier"
+        },
+        "activation_epoch": {
+          "$ref": "#/$defs/counter"
+        },
+        "kernel_epoch": {
+          "$ref": "#/$defs/counter"
+        },
+        "binding_id": {
+          "$ref": "#/$defs/identifier"
+        },
+        "request_id": {
+          "$ref": "#/$defs/counter"
+        },
+        "occurrence_key": {
+          "$ref": "#/$defs/identifier"
+        },
+        "section_session_id": {
+          "$ref": "#/$defs/identifier"
+        },
+        "plane_revision": {
+          "$ref": "#/$defs/counter"
+        },
+        "workspace_id": {
+          "$ref": "#/$defs/identifier"
+        },
+        "notebook_key": {
+          "$ref": "#/$defs/identifier"
+        }
+      },
+      "required": ["ok", "error_code", "message"],
+      "additionalProperties": false
+    },
+    "section_reply": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/classified_section_reply"
+        },
+        {
+          "$ref": "#/$defs/section_error"
+        }
+      ]
+    },
+    "measurement_anchor": {
+      "type": "object",
+      "properties": {
+        "occurrence_key": {
+          "$ref": "#/$defs/identifier"
+        },
+        "assembled_cad_point_mm": {
+          "$ref": "#/$defs/cad_point_mm"
+        }
+      },
+      "required": ["occurrence_key", "assembled_cad_point_mm"],
+      "additionalProperties": false
+    },
+    "measurement_reading": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/identifier"
+            },
+            "status": {
+              "const": "ready"
+            },
+            "value": {
+              "type": "number"
+            },
+            "unit": {
+              "enum": [
+                "mm",
+                "deg"
+              ]
+            },
+            "anchors": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/measurement_anchor"
+              },
+              "minItems": 1
+            }
+          },
+          "required": ["id", "status", "value", "unit", "anchors"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/identifier"
+            },
+            "status": {
+              "const": "solve_failed"
+            },
+            "message": {
+              "type": "string",
+              "minLength": 1
+            },
+            "retryable": {
+              "type": "boolean"
+            }
+          },
+          "required": ["id", "status", "message", "retryable"],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "measure_success": {
+      "type": "object",
+      "allOf": [
+        {
+          "$ref": "#/$defs/query_identity"
+        },
+        {
+          "$ref": "#/$defs/measure_identity"
+        },
+        {
+          "$ref": "#/$defs/diagnostic_identity"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "ok": {
+              "const": true
+            },
+            "measurements": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/measurement_reading"
+              },
+              "minItems": 1
+            }
+          },
+          "required": ["ok", "measurements"]
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "measure_error": {
+      "type": "object",
+      "properties": {
+        "ok": {
+          "const": false
+        },
+        "error_code": {
+          "enum": [
+            "invalid_request",
+            "invalid_selection",
+            "not_ready",
+            "stale_model",
+            "superseded",
+            "target_missing",
+            "target_ambiguous",
+            "binding_mismatch",
+            "invalid_plane",
+            "transport_error",
+            "internal_error"
+          ]
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1
+        },
+        "server_instance_id": {
+          "$ref": "#/$defs/identifier"
+        },
+        "activation_epoch": {
+          "$ref": "#/$defs/counter"
+        },
+        "kernel_epoch": {
+          "$ref": "#/$defs/counter"
+        },
+        "binding_id": {
+          "$ref": "#/$defs/identifier"
+        },
+        "request_id": {
+          "$ref": "#/$defs/counter"
+        },
+        "entities": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/measure_operand"
+          },
+          "minItems": 1,
+          "maxItems": 2
+        },
+        "workspace_id": {
+          "$ref": "#/$defs/identifier"
+        },
+        "notebook_key": {
+          "$ref": "#/$defs/identifier"
+        }
+      },
+      "required": ["ok", "error_code", "message"],
+      "additionalProperties": false
+    },
+    "measure_reply": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/measure_success"
+        },
+        {
+          "$ref": "#/$defs/measure_error"
+        }
+      ]
+    }
+  }
+}
