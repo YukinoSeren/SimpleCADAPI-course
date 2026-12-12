@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>四模块开发路线图 · PR #8 第三部分修订稿</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --font-size-base: 1rem;
+    --foreground: light-dark(#16253a, #e3ebf5);
+    --muted-foreground: light-dark(#526480, #a9b9ce);
+    --orange: light-dark(#94430e, #ffb56f);
+    --blue: light-dark(#1b6ab4, #7fbcff);
+    --surface: light-dark(#f6f8fc, #111a28);
+    --node: light-dark(#fff, #1c2b41);
+    --line: light-dark(#acbacd, #526b8d);
+    --accent: light-dark(#154c8a, #91c7ff);
+  }
+  body {
+    max-width: 73rem;
+    margin: 0 auto;
+    padding: clamp(.5rem, 2vw, 1.5rem);
+    color: var(--foreground);
+    background: var(--surface);
+    font-family: system-ui, "Microsoft YaHei", sans-serif;
+    line-height: 1.5;
+  }
+  a { color: var(--accent); }
+  .viz-row { display: flex; flex-wrap: wrap; }
+  .text-small { font-size: .875rem; }
+  #simplecad-full-detail { min-block-size: 4.5em; }
+  .btn {
+    box-sizing: border-box;
+    min-height: 44px;
+    padding: .4rem .2rem;
+    border: 1px solid var(--line);
+    border-radius: .45rem;
+    background: var(--node);
+    color: var(--foreground);
+    font: inherit;
+    font-weight: 600;
+  }
+  .btn-block { width: 100%; }
+  .btn:hover, .btn-primary { border-color: var(--accent); }
+  .btn-primary { color: var(--accent); border-width: 2px; }
+  .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  @media (max-width: 540px) {
+    .btn { font-size: .8125rem; }
+    #simplecad-full-detail { min-block-size: 6em; }
+  }
+</style>
+</head>
+<body>
+<main>
+<!-- 依赖以 02-依赖与协调.md 的完整前置表为准，角色、交付和认领以 09-路线图交接.md 为准。 -->
+<section id="simplecad-full-roadmap" aria-labelledby="simplecad-full-title">
+  <h2 id="simplecad-full-title">四模块开发路线图 · PR #8 第三部分修订稿</h2>
+  <div class="full-roadmap-legend viz-row text-small">
+    <span><i class="full-roadmap-key original" aria-hidden="true"></i>开发前置</span>
+    <span><i class="full-roadmap-key candidate" aria-hidden="true"></i>候选接线前置</span>
+    <span><i class="full-roadmap-key joint" aria-hidden="true"></i>联验前置</span>
+    <span>• 首批优先核对</span>
+  </div>
+  <p>节点及候选复核人待确认。 <a href="09-路线图交接.md">路线图交接</a> · <a href="09-路线图交接.md#p0-与-p1-验收">P0 与 P1 验收</a></p>
+  <p id="simplecad-full-detail" aria-live="polite"></p>
+  <div class="full-roadmap-chart" role="group" aria-label="任务节点，依赖由上往下">
+    <svg class="full-roadmap-edges" aria-hidden="true">
+      <defs>
+        <marker id="simplecad-full-arrow-original" markerWidth="5" markerHeight="5" refX="4" refY="2.5" orient="auto" markerUnits="userSpaceOnUse">
+          <path class="original" d="M0,0 L5,2.5 L0,5 Z"></path>
+        </marker>
+        <marker id="simplecad-full-arrow-candidate" markerWidth="5" markerHeight="5" refX="4" refY="2.5" orient="auto" markerUnits="userSpaceOnUse">
+          <path class="candidate" d="M0,0 L5,2.5 L0,5 Z"></path>
+        </marker>
+        <marker id="simplecad-full-arrow-joint" markerWidth="5" markerHeight="5" refX="4" refY="2.5" orient="auto" markerUnits="userSpaceOnUse">
+          <path class="joint" d="M0,0 L5,2.5 L0,5 Z"></path>
+        </marker>
+      </defs>
+      <g class="full-roadmap-paths"></g>
+    </svg>
+    <div class="full-roadmap-ranks"></div>
+  </div>
+</section>
+<style>
+  #simplecad-full-roadmap {
+    --roadmap-original: var(--muted-foreground);
+    --roadmap-candidate: var(--viz-series-2, var(--orange));
+    --roadmap-joint: var(--viz-series-3, var(--blue));
+    display: grid;
+    gap: calc(var(--font-size-base) * .55);
+    color: var(--foreground);
+  }
+  #simplecad-full-roadmap h2, #simplecad-full-roadmap p { margin: 0; }
+  #simplecad-full-roadmap .full-roadmap-legend { gap: .45em 1em; }
+  #simplecad-full-roadmap .full-roadmap-key {
+    display: inline-block;
+    width: 1.55em;
+    margin-inline-end: .35em;
+    border-top: 2px solid var(--roadmap-original);
+    vertical-align: middle;
+  }
+  #simplecad-full-roadmap .full-roadmap-key.candidate { border-top: 2px dashed var(--roadmap-candidate); }
+  #simplecad-full-roadmap .full-roadmap-key.joint { border-top: 2px dotted var(--roadmap-joint); }
+  #simplecad-full-roadmap .full-roadmap-chart { position: relative; isolation: isolate; }
+  #simplecad-full-roadmap .full-roadmap-edges {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    z-index: -1;
+  }
+  #simplecad-full-roadmap .original { --roadmap-edge: var(--roadmap-original); }
+  #simplecad-full-roadmap .candidate { --roadmap-edge: var(--roadmap-candidate); }
+  #simplecad-full-roadmap .joint { --roadmap-edge: var(--roadmap-joint); }
+  #simplecad-full-roadmap marker path { fill: var(--roadmap-edge); }
+  #simplecad-full-roadmap .full-roadmap-paths path {
+    fill: none;
+    stroke: var(--roadmap-edge);
+    stroke-width: 1.15;
+    opacity: .58;
+  }
+  #simplecad-full-roadmap .full-roadmap-paths .candidate { stroke-dasharray: 4 3; }
+  #simplecad-full-roadmap .full-roadmap-paths .joint { stroke-dasharray: 1 3; }
+  #simplecad-full-roadmap .full-roadmap-paths .focused { opacity: 1; stroke-width: 1.7; }
+  #simplecad-full-roadmap .full-roadmap-paths .background { opacity: .17; }
+  #simplecad-full-roadmap .full-roadmap-paths .companion { marker-end: none; }
+  #simplecad-full-roadmap .full-roadmap-ranks {
+    display: grid;
+    gap: calc(var(--font-size-base) * 1.85);
+    padding-inline: calc(var(--font-size-base) * .65);
+  }
+  #simplecad-full-roadmap .full-roadmap-rank {
+    display: grid;
+    grid-template-columns: repeat(var(--roadmap-columns, 5), minmax(0, 1fr));
+    justify-content: center;
+    column-gap: calc(var(--font-size-base) * .72);
+  }
+  #simplecad-full-roadmap .full-roadmap-node { min-width: 0; display: grid; }
+  #simplecad-full-roadmap .full-roadmap-label { display: block; min-width: 0; overflow-wrap: anywhere; }
+  #simplecad-full-roadmap .full-roadmap-node-title { display: block; }
+  #simplecad-full-detail strong { font-weight: 500; }
+  @media (max-width: 540px) {
+    #simplecad-full-roadmap .full-roadmap-ranks { padding-inline: .3em; }
+    #simplecad-full-roadmap .full-roadmap-rank { column-gap: .28em; }
+    #simplecad-full-roadmap .full-roadmap-node-title { display: none; }
+  }
+</style>
+<script type="application/json" id="simplecad-full-data">[{"id":"E-01","name":"计划和双姿态","owner":"zxr／llk","dependencies":{},"conditions":{},"readiness":"旋转父件、步进、复位和边界输入后无累计漂移。待核对范围和复核安排","priority":true,"status":"待安排"},{"id":"E-02a","name":"复合发布","owner":"zxr／zjc（拟）","dependencies":{"E-01":["original"]},"conditions":{},"readiness":"P0 验代际和绑定隔离、部分结果及失败暂停、`unchanged` 也推进状态。自动对账与重启后步数恢复见 P1。互斥⑦","priority":false,"status":"待安排"},{"id":"E-02b","name":"持久版本","owner":"zxr／zjc（拟）","dependencies":{"E-01":["original"]},"conditions":{},"readiness":"`pair.py` 和 U 形装配分别验同版本冷重开、依赖变更失效、旧签名拒绝；未知输入安全拒绝。生产端二次冷运行验证见 P1","priority":false,"status":"待安排"},{"id":"E-02c","name":"当前实例绑定","owner":"zxr／zjc（拟）","dependencies":{"E-02a":["original"]},"conditions":{},"readiness":"两个同形实例与错绑对照。正式剖切和测量可先接入，正式记录在 IA-05 另核对 E-02b 版本签名","priority":false,"status":"待安排"},{"id":"E-03","name":"双姿态和退批","owner":"zxr／llk","dependencies":{},"conditions":{},"readiness":"首批用固定 nodeId 与矩阵交付公共渲染能力。E-05 接 E-01 拆解数据和 E-02a 正式 v2，S-02 可先接 E-03。互斥②","priority":true,"status":"待安排"},{"id":"E-04","name":"共享命中","owner":"zxr／llk","dependencies":{"E-02c":["original"],"E-03":["original"],"M-03":["candidate"]},"conditions":{},"readiness":"同一点击返回同一实例与局部点，双坐标验证；B 等入口签名及 M-03 合入。互斥①","priority":false,"status":"待安排"},{"id":"E-05","name":"拆解控件和帧快照","owner":"zxr／llk","dependencies":{"E-01":["original"],"E-03":["original"],"E-02a":["candidate"]},"conditions":{"E-02a":{"candidate":"正式 v2"}},"readiness":"固定样例验证帧身份、尺寸、步进回退和快速反转；E 核对消费字段。互斥①⑥","priority":false,"status":"待安排"},{"id":"E-06","name":"拆解演示","owner":"zxr／llk","dependencies":{"E-01":["original"],"E-03":["original"],"E-05":["original"],"E-02a":["joint"],"E-02b":["joint"],"E-02c":["joint"],"E-04":["joint"]},"conditions":{"E-02a":{"joint":"仅拆解联合场景"},"E-02b":{"joint":"仅拆解联合场景"},"E-02c":{"joint":"仅拆解联合场景"},"E-04":{"joint":"仅拆解联合场景"}},"readiness":"同一配置两轮复位归零、U 形 shell 确实移 45 mm；先准备固定输入","priority":false,"status":"待安排"},{"id":"S-01","name":"单零件求交","owner":"qfy／zxr","dependencies":{},"conditions":{},"readiness":"`queries.py` 保持只读。圆弧用解析弦高，一般曲边用递归弦高细分，验圆管、椭圆、复杂件和超限状态。互斥⑤按拟议边界解除","priority":true,"status":"待安排"},{"id":"S-02","name":"单目标实时裁切","owner":"qfy／zxr","dependencies":{"E-03":["candidate"]},"conditions":{"E-03":{"candidate":"共用渲染接线"}},"readiness":"静止圆管裁切可先做；B 双后端按共同平面验面、宽边、姿态、AO。互斥②","priority":true,"status":"待安排"},{"id":"S-03","name":"精确轮廓层","owner":"qfy／zxr","dependencies":{"S-01":["original"],"S-02":["original"]},"conditions":{},"readiness":"固定响应验成功空截面的两个原始计数、开放轮廓、过滤致空和失败，另验拖动、同值旧回包和换模","priority":false,"status":"待安排"},{"id":"S-04","name":"剖切可见性","owner":"qfy／zxr","dependencies":{"S-02":["original"],"E-04":["candidate"]},"conditions":{},"readiness":"裁后候选与射线可独立验；B 确认同一命中和深度字段。互斥①","priority":false,"status":"待安排"},{"id":"S-05","name":"面板和交互","owner":"qfy／zxr","dependencies":{"S-02":["original"],"S-03":["original"],"相机取消修复":["candidate"],"S-04":["joint"]},"conditions":{"相机取消修复":{"candidate":"相机交互"},"S-04":{"joint":"一并验拾取时"}},"readiness":"圆管验 −5/+65 mm、翻向和方块不变，30 mm 有两环。互斥①","priority":false,"status":"待安排"},{"id":"相机取消修复","name":"","owner":"qfy／llk（拟）","dependencies":{},"conditions":{},"readiness":"首批单独复核两种动画的取消和 Promise 结算，核对停止后姿态稳定。已有本地实现，合入后由 IA-05 和 S-05 消费。互斥③","priority":true,"status":"待安排"},{"id":"共用查询队列","name":"","owner":"候选 zxr／zjc（拟），qfy 联核","dependencies":{"E-02a":["candidate"]},"conditions":{"E-02a":{"candidate":"正式路由的会话与发布状态"}},"readiness":"P0 验外层断连后内层执行收尾、同一剖切会话待执行项原位替换、旧回包作废及后续测量成功。互斥④","priority":false,"status":"待安排"},{"id":"剖切正式适配","name":"","owner":"候选 qfy／zxr","dependencies":{"S-01":["candidate"],"S-03":["candidate"],"E-02a":["candidate"],"E-02c":["candidate"],"共用查询队列":["candidate"]},"conditions":{},"readiness":"真实路由复跑 0/0 与无效计数、422/500 结构化解码、断连顺序、错绑与旧轮次。互斥④","priority":false,"status":"待安排"},{"id":"M-01","name":"精确测量","owner":"zjc／qfy","dependencies":{},"conditions":{},"readiness":"九项数值、类型、单位、锚点、等距解。已具备独立样例来源，核对与⑤的实际重叠","priority":true,"status":"待安排"},{"id":"M-02","name":"正式测量查询","owner":"zjc／qfy","dependencies":{"M-01":["original"],"E-02a":["original"],"E-02c":["original"],"共用查询队列":["candidate"]},"conditions":{},"readiness":"A/D 待合入；用发布替身可先准备 Ø10→Ø8、失效及错绑用例。互斥④","priority":false,"status":"待安排"},{"id":"M-03","name":"选择和公共分流","owner":"zjc／qfy","dependencies":{},"conditions":{},"readiness":"用替身验各类点击及未完成放孔取消。B 中共享改动须确认，独立候选用例先备。互斥①","priority":true,"status":"待安排"},{"id":"M-04","name":"读数、标注和校核","owner":"zjc／qfy","dependencies":{"M-02":["original"],"M-03":["original"],"E-04":["original"],"S-04":["candidate"]},"conditions":{"S-04":{"candidate":"裁后选区与测量标注"}},"readiness":"独立面板、九项读数、三项自动校核和清理可先用替身。正式裁切验证部分保留及整项裁除。互斥⑦","priority":false,"status":"待安排"},{"id":"M-05","name":"联合测量证据","owner":"zjc／qfy","dependencies":{"M-04":["original","joint"],"E-06":["original"],"S-04":["original"],"S-05":["original"],"IA-04":["original"],"IA-05":["original"],"IA-06":["original"],"剖切正式适配":["joint"]},"conditions":{"M-04":{"joint":"现行签收须已通过校核子任务"}},"readiness":"保留右孔主流程证据。分别投递迟到成功、错误响应，确认 B 处理完成后核对写入、呈现帧和实际出图","priority":false,"status":"待安排"},{"id":"IA-01","name":"记录结构","owner":"llk／zjc","dependencies":{"E-02b":["candidate"]},"conditions":{"E-02b":{"candidate":"切换正式版本校验"}},"readiness":"独立解析先行。A 确认正式旧签名拒绝，逐门延迟和版本不符可诊断","priority":true,"status":"待安排"},{"id":"IA-02","name":"局部锚点","owner":"llk／zjc","dependencies":{"E-04":["candidate"],"E-05":["candidate"]},"conditions":{"E-05":{"candidate":"切换正式姿态"}},"readiness":"纯矩阵、非零偏移、旋转父件及像素换算可先验；正式数据等 B","priority":true,"status":"待安排"},{"id":"IA-03","name":"相机往返","owner":"llk／zjc","dependencies":{},"conditions":{},"readiness":"独立透视、正交及仅变 FOV 投影 ≤2 CSS px；只读取消逻辑，实际同方法写入见③","priority":true,"status":"待安排"},{"id":"IA-04","name":"可编辑批注","owner":"llk／zjc","dependencies":{"IA-02":["original"],"E-04":["original"],"E-05":["original"],"M-03":["candidate"],"S-04":["candidate"]},"conditions":{"S-04":{"candidate":"正式可见性"}},"readiness":"局部界面/替身示例先备。B/E 核对一次点击和同帧整条显隐。互斥①","priority":false,"status":"待安排"},{"id":"IA-05","name":"正式保存和导入","owner":"llk／zjc","dependencies":{"IA-01":["original"],"IA-03":["original"],"IA-04":["original"],"E-02b":["original"],"E-04":["original"],"E-02c":["candidate"],"E-05":["candidate"],"S-02":["candidate"],"S-03":["candidate"],"相机取消修复":["candidate"],"M-04":["candidate"]},"conditions":{"M-04":{"candidate":"测量清理"}},"readiness":"P0 验全量校验失败保留原状、导入串行防重入、提交前换绑作废，以及冷重开恢复相机和批注","priority":false,"status":"待安排"},{"id":"IA-06","name":"课程 PNG","owner":"llk／zjc","dependencies":{"IA-04":["original"],"IA-05":["original"],"E-05":["original"],"剖切正式适配":["candidate","joint"],"S-03":["joint"],"M-04":["joint"],"S-04":["joint"]},"conditions":{"剖切正式适配":{"candidate":"活动剖切 PNG","joint":"真实轮廓 PNG 联验"},"S-04":{"joint":"经 `IA-04` 提供同帧可见性"}},"readiness":"活动剖切验同帧呈现的已校验 ready/empty、失败拒绝及双后端像素。迟到回包对照核对处理后帧与实际 PNG。互斥⑥","priority":false,"status":"待安排"}]</script>
+<script>
+(() => {
+  const root = document.getElementById("simplecad-full-roadmap");
+  const data = JSON.parse(document.getElementById("simplecad-full-data").textContent);
+  const nodes = new Map(data.map(node => [node.id, node]));
+  const chart = root.querySelector(".full-roadmap-chart");
+  const ranksContainer = root.querySelector(".full-roadmap-ranks");
+  const svg = root.querySelector(".full-roadmap-edges");
+  const paths = root.querySelector(".full-roadmap-paths");
+  const detail = document.getElementById("simplecad-full-detail");
+  const typeLabels = { original: "开发", candidate: "候选接线", joint: "联验" };
+  const rankById = new Map();
+  const buttons = new Map();
+  const rankElements = [];
+  const edges = data.flatMap(target => Object.entries(target.dependencies)
+    .map(([from, types]) => ({ from, to: target.id, types })));
+  let selectedId = null;
+
+  function depth(id) {
+    if (!rankById.has(id)) {
+      rankById.set(id, Math.max(-1, ...Object.keys(nodes.get(id).dependencies).map(depth)) + 1);
+    }
+    return rankById.get(id);
+  }
+
+  function make(tag, name, content) {
+    const el = document.createElement(tag);
+    if (name) el.className = name;
+    if (content) el.textContent = content;
+    return el;
+  }
+
+  function rolesFor(node) {
+    const [author, reviewer] = node.owner.split("／");
+    const [reviewerName, jointReview] = reviewer.split("，");
+    return ["开发 " + author, "复核 " + reviewerName, jointReview].filter(Boolean);
+  }
+
+  function mount() {
+    const byRank = Array.from({ length: 1 + Math.max(...data.map(node => depth(node.id))) }, () => []);
+    for (const node of data) byRank[depth(node.id)].push(node);
+    const columns = Math.max(5, ...byRank.map(rank => rank.length));
+    ranksContainer.style.setProperty("--roadmap-columns", String(columns));
+    byRank.forEach((rank, level) => {
+      const row = make("div", "full-roadmap-rank");
+      row.setAttribute("role", "group");
+      row.setAttribute("aria-label", "依赖层级 " + (level + 1));
+      rank.forEach((node, index) => {
+        const slot = make("div", "full-roadmap-node");
+        slot.style.gridColumn = String(Math.floor((index + .5) * columns / rank.length) + 1);
+        const button = make("button", "btn btn-block");
+        button.type = "button";
+        button.setAttribute("aria-pressed", "false");
+        button.setAttribute("aria-label", [node.id, node.name, ...rolesFor(node), node.priority ? "首批优先核对" : ""].filter(Boolean).join("，"));
+        button.dataset.tooltip = [node.name, ...rolesFor(node)].filter(Boolean).join(" · ");
+        const label = make("span", "full-roadmap-label", node.id + (node.priority ? " •" : ""));
+        if (node.name) label.append(make("span", "full-roadmap-node-title text-small", node.name));
+        button.append(label);
+        button.addEventListener("click", () => activate(selectedId === node.id ? null : node.id));
+        buttons.set(node.id, button);
+        slot.append(button);
+        row.append(slot);
+      });
+      rankElements.push(row);
+      ranksContainer.append(row);
+    });
+  }
+
+  function renderSelection() {
+    const node = nodes.get(selectedId);
+    for (const [id, button] of buttons) {
+      const pressed = id === selectedId;
+      button.setAttribute("aria-pressed", String(pressed));
+      button.classList.toggle("btn-primary", pressed);
+    }
+    if (!node) {
+      detail.textContent = data.length + " 个节点 · " + edges.length + " 组直接依赖 · 由上向下。选择节点查看条件与角色。";
+      return;
+    }
+    const successors = edges.filter(edge => edge.from === node.id).map(edge => edge.to);
+    const prerequisites = Object.entries(node.dependencies).map(([id, types]) => {
+      const labels = types.map(type => {
+        const condition = node.conditions[id]?.[type];
+        return condition ? typeLabels[type] + " · " + condition : typeLabels[type];
+      });
+      return id + "（" + labels.join("／") + "）";
+    });
+    detail.replaceChildren(
+      make("strong", null, [node.id, node.name, ...rolesFor(node), node.status, node.priority ? "首批优先核对" : ""].filter(Boolean).join(" · ")),
+      document.createTextNode("。前置 " + (prerequisites.join("、") || "无") + "，后续 " +
+        (successors.join("、") || "无") + "。 " + node.readiness)
+    );
+  }
+
+  function draw() {
+    const bounds = chart.getBoundingClientRect();
+    if (!bounds.width || !bounds.height) return;
+    svg.setAttribute("viewBox", "0 0 " + bounds.width + " " + bounds.height);
+    paths.replaceChildren();
+    const rectangles = new Map([...buttons].map(([id, button]) => {
+      const rect = button.getBoundingClientRect();
+      return [id, { left: rect.left - bounds.left, right: rect.right - bounds.left,
+        top: rect.top - bounds.top, bottom: rect.bottom - bounds.top, center: (rect.left + rect.right) / 2 - bounds.left }];
+    }));
+    const ranks = rankElements.map((row, index) => {
+      const rect = row.getBoundingClientRect();
+      const occupied = data.filter(node => depth(node.id) === index)
+        .map(node => rectangles.get(node.id)).sort((a, b) => a.left - b.left);
+      const boundaries = [0, ...occupied.flatMap(item => [item.left, item.right]), bounds.width];
+      const gaps = [];
+      for (let i = 0; i < boundaries.length - 1; i += 2) {
+        gaps.push([boundaries[i], boundaries[i + 1]]);
+      }
+      return { top: rect.top - bounds.top, bottom: rect.bottom - bounds.top, gaps };
+    });
+    const incident = edge => edge.from === selectedId || edge.to === selectedId;
+    const drawingOrder = edges.map((edge, index) => ({ ...edge, index }))
+      .sort((a, b) => Number(incident(a)) - Number(incident(b)));
+    for (const edge of drawingOrder) {
+      const start = rectangles.get(edge.from);
+      const end = rectangles.get(edge.to);
+      const startRank = depth(edge.from);
+      const endRank = depth(edge.to);
+      edge.types.forEach((type, typeIndex) => {
+        const variant = typeIndex * 2.1;
+        const spread = ((edge.index % 5) - 2) * 2.7 + variant;
+        let x = start.center + spread;
+        let y = start.bottom + 1;
+        let geometry = "M " + x + " " + y;
+        const curveTo = (nextX, nextY) => {
+          const gapMid = (y + nextY) / 2;
+          geometry += " C " + x + " " + gapMid + " " + nextX + " " + gapMid + " " + nextX + " " + nextY;
+          x = nextX;
+          y = nextY;
+        };
+        for (let level = startRank + 1; level < endRank; level++) {
+          const row = ranks[level];
+          const fraction = (level - startRank) / (endRank - startRank);
+          const desired = start.center + (end.center - start.center) * fraction;
+          const gapCenter = gap => (gap[0] + gap[1]) / 2;
+          const corridor = row.gaps.reduce((best, gap) => Math.abs(gapCenter(gap) - desired) < Math.abs(gapCenter(best) - desired) ? gap : best);
+          const corridorX = gapCenter(corridor) + (edge.index % 7 / 6 - .5) * Math.max(0, corridor[1] - corridor[0] - 2);
+          curveTo(corridorX, row.top - 1);
+          geometry += " L " + corridorX + " " + (row.bottom + 1);
+          y = row.bottom + 1;
+        }
+        curveTo(end.center + spread, end.top - 4);
+        const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+        const emphasis = selectedId ? (incident(edge) ? " focused" : " background") : "";
+        path.setAttribute("class", type + emphasis + (typeIndex ? " companion" : ""));
+        path.setAttribute("d", geometry);
+        path.setAttribute("marker-end", "url(#simplecad-full-arrow-" + type + ")");
+        paths.append(path);
+      });
+    }
+  }
+
+  function activate(id) {
+    selectedId = id;
+    renderSelection();
+    draw();
+  }
+
+  mount();
+  renderSelection();
+  draw();
+  new ResizeObserver(draw).observe(chart);
+})();
+</script>
+
+</main>
+</body>
+</html>
