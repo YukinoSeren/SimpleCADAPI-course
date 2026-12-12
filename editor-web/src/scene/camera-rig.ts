@@ -15,6 +15,7 @@ type Trackball = {
 
 export class CameraRig {
   private animation = 0;
+  private finishAnimation?: () => void;
   private saved: { min: number; max: number } | null = null;
 
   constructor(private readonly engine: BRepRenderer) {}
@@ -65,13 +66,24 @@ export class CameraRig {
     return this.camera.position.distanceTo(this.controls.target);
   }
 
-  set(pose: Pose): void {
+  /** Apply a pose and, when provided, the vertical field of view in degrees. */
+  set(pose: Pose, fovDeg?: number): void {
+    if (fovDeg !== undefined && (!Number.isFinite(fovDeg) || fovDeg <= 0 || fovDeg >= 180)) {
+      throw new RangeError('Camera field of view must be between 0 and 180 degrees');
+    }
+    if (fovDeg !== undefined) this.cancelAnimation();
+
     this.camera.position.copy(pose.position);
     this.camera.up.copy(pose.up).normalize();
     this.controls.target.copy(pose.target);
     this.camera.lookAt(pose.target);
     this.camera.updateMatrixWorld(true);
-    this.engine.syncProjection();
+    if (fovDeg === undefined) {
+      this.engine.syncProjection();
+    } else {
+      this.camera.fov = fovDeg;
+      this.camera.updateProjectionMatrix();
+    }
     this.settle();
     this.engine.invalidate();
   }
@@ -79,6 +91,9 @@ export class CameraRig {
   cancelAnimation(): void {
     if (this.animation) cancelAnimationFrame(this.animation);
     this.animation = 0;
+    const finish = this.finishAnimation;
+    this.finishAnimation = undefined;
+    finish?.();
   }
 
   /** Move to a pose over `ms` (eased); resolves when it arrives or is replaced. */
@@ -87,6 +102,7 @@ export class CameraRig {
     const from = this.pose;
     const start = performance.now();
     return new Promise((resolve) => {
+      this.finishAnimation = resolve;
       const step = (now: number) => {
         const k = Math.min(1, (now - start) / Math.max(ms, 1));
         const e = k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2;
@@ -97,9 +113,8 @@ export class CameraRig {
         });
         if (k < 1) this.animation = requestAnimationFrame(step);
         else {
-          this.animation = 0;
           this.set(to);
-          resolve();
+          this.cancelAnimation();
         }
       };
       this.animation = requestAnimationFrame(step);
@@ -123,15 +138,13 @@ export class CameraRig {
       up: new THREE.Vector3(0, 1, 0).applyQuaternion(q),
     });
     return new Promise((resolve) => {
+      this.finishAnimation = resolve;
       const step = (now: number) => {
         const k = Math.min(1, (now - start) / Math.max(ms, 1));
         const e = k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2;
         this.set(pose(from.clone().slerp(to, e)));
         if (k < 1) this.animation = requestAnimationFrame(step);
-        else {
-          this.animation = 0;
-          resolve();
-        }
+        else this.cancelAnimation();
       };
       this.animation = requestAnimationFrame(step);
     });

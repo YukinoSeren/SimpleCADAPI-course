@@ -33,16 +33,22 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import Future
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from pathlib import Path
 from typing import Callable
 
 import websockets
 
+from ._kernel_queue import KernelError as KernelError
+from ._kernel_queue import KernelExecutionSuperseded as KernelExecutionSuperseded
+from ._kernel_queue import KernelExecutionQueue, SectionExecutionScope
+
 SESSION_ID = "sca-runtime"
 _TRACE = bool(os.environ.get("SCA_EDITOR_TRACE"))
 
 
-class KernelError(RuntimeError):
+class _SettlingInterrupted(KernelError):
     pass
 
 
@@ -147,10 +153,10 @@ class MarimoKernel:
         self.notebook = notebook.expanduser().resolve()
         self.on_run_complete = on_run_complete
         self.on_cell_status = on_cell_status
-        self._interrupted = threading.Event()
+        self._interrupt_generation = 0
         self.setup_errors: list[str] = []
         self._ran = threading.Event()  # a run of cells completed (see wait_instantiated)
-        self._own_calls = 0
+        self._own_call_active = False
         self._fresh_cells: tuple[float, list[dict]] | None = None
         """The cells the last preview call listed, until anything else runs in the kernel (see :meth:`list_cells`)."""
         self.write_lock = threading.RLock()
@@ -163,6 +169,7 @@ class MarimoKernel:
         self._ws_thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._lock = threading.Lock()
+        self._executions = KernelExecutionQueue()
 
     # -- lifecycle ---------------------------------------------------------------
 
@@ -241,6 +248,7 @@ class MarimoKernel:
 
     def stop(self) -> None:
         self._stop.set()
+        self._executions.close()
         if self._process is not None and self._process.poll() is None:
             self._process.terminate()
             try:
@@ -329,8 +337,10 @@ class MarimoKernel:
         self._ran.set()
         # Runs this bridge asked for (scratch snippets, publishing) end in a
         # completed-run too; only the cell runs of someone else count.
-        if self._own_calls or time.monotonic() - self._own_ended < 0.5:
-            return
+        with self._lock:
+            if self._own_call_active or time.monotonic() - self._own_ended < 0.5:
+                return
+            self._fresh_cells = None
         if self.on_run_complete is not None:
             self.on_run_complete()
 
@@ -357,7 +367,8 @@ class MarimoKernel:
         cells (the setup cell) are hidden; every other cell, anonymous ones
         included, is one block of the notebook. Cells are addressed by id.
         """
-        fresh, self._fresh_cells = self._fresh_cells, None
+        with self._lock:
+            fresh, self._fresh_cells = self._fresh_cells, None
         if fresh is not None and time.monotonic() - fresh[0] < 5.0:
             return fresh[1]
         return self._read_cells(self.execute(_CELLS_CODE))
@@ -388,7 +399,7 @@ class MarimoKernel:
 
     def run_cells(self, cell_ids: list[str]) -> dict:
         """Queue cells to run (lazy mode: their dependents turn stale)."""
-        return self.execute(_driver("\n".join(f"    ctx.run_cell({cell_id!r})" for cell_id in cell_ids)))
+        return self.execute(_run_cells_code(cell_ids))
 
     @_locked
     def edit_cell(self, cell_id: str, code: str) -> dict:
@@ -557,11 +568,16 @@ class MarimoKernel:
     def interrupt(self) -> None:
         """Stop what the kernel is running (the same as marimo's interrupt button).
 
-        Work this bridge has queued behind the running cell (the cells a parameter
-        change made stale) is dropped too.
+        A parameter rebuild also stops scheduling follow-up runs of stale cells.
         """
-        self._interrupted.set()
-        self._post("/api/kernel/interrupt", {})
+        with self._executions.pause_dispatch():
+            with self._lock:
+                self._interrupt_generation += 1
+            self._post("/api/kernel/interrupt", {})
+
+    def _current_interrupt_generation(self) -> int:
+        with self._lock:
+            return self._interrupt_generation
 
     def run_until_settled(self, cell_ids: list[str], *, rounds: int = 8) -> None:
         """Run *cell_ids*, then every cell that turned stale, until none is.
@@ -569,17 +585,22 @@ class MarimoKernel:
         Lazy mode marks a run cell's dependents stale instead of running
         them; a parameter change wants the whole chain, so follow up.
         """
-        self._interrupted.clear()
+        generation = self._current_interrupt_generation()
         if cell_ids:
             self.run_cells(cell_ids)
             self.wait_idle()
         for _ in range(rounds):
-            if self._interrupted.is_set():
+            if generation != self._current_interrupt_generation():
                 return
             stale = self.stale_cells()
-            if not stale:
+            if generation != self._current_interrupt_generation() or not stale:
                 return
-            self.run_cells(stale)
+            try:
+                self._submit_execution(_run_cells_code(stale), settle_generation=generation).result()
+            except _SettlingInterrupted:
+                return
+            if generation != self._current_interrupt_generation():
+                return
             self.wait_idle()
 
     @staticmethod
@@ -678,8 +699,7 @@ class MarimoKernel:
         # Every call into the kernel costs a fixed ~60 ms (marimo queues a scratch cell and waits for it), and a
         # settle needs the cells as well: the snippet that lists them rides along, and :meth:`list_cells` hands out
         # what it read (see ``_fresh_cells``).
-        result = self.execute(_CELLS_CODE + self._preview_code(url, step))
-        self._fresh_cells = (time.monotonic(), self._read_cells(result))
+        result = self._submit_execution(_CELLS_CODE + self._preview_code(url, step), capture_cells=True).result()
         return self._preview_result(result)
 
     def entity_info(self, entity_id: str) -> dict | None:
@@ -768,27 +788,64 @@ class MarimoKernel:
 
     # -- driving --------------------------------------------------------------------
 
-    def execute(self, code: str, timeout: float | None = None) -> dict:
+    def execute(
+        self,
+        code: str,
+        timeout: float | None = None,
+        *,
+        section_scope: SectionExecutionScope | None = None,
+    ) -> dict:
         """Run a scratch snippet in the kernel; returns {success, output, log}.
 
-        The snippet queues behind whatever the kernel is running, and the call
-        waits for it.  There is deliberately no client-side timeout by default:
-        marimo interrupts the KERNEL when the client of ``/api/kernel/execute``
-        disconnects, whatever the kernel is running at that moment, so a call
-        that gave up after 10 s killed any cell that ran longer (a ``use`` of a
-        child notebook, a big rebuild).
+        A timeout limits this caller's wait. Once started, the worker keeps
+        reading the response because disconnecting can interrupt whatever
+        marimo is running. The default wait has no timeout.
+
+        Specify a section scope to replace older pending work in place from
+        the same client session, model binding, and section interaction. The
+        replaced caller receives a KernelExecutionSuperseded error.
         """
-        self._fresh_cells = None  # anything that runs in the kernel may change the cells
-        self._own_calls += 1
+        future = self._submit_execution(code, section_scope=section_scope)
+        try:
+            return future.result(timeout)
+        except FutureTimeoutError as error:
+            future.cancel()
+            if isinstance(error, TimeoutError):
+                raise
+            raise TimeoutError(str(error)) from error
+
+    def _submit_execution(
+        self,
+        code: str,
+        *,
+        section_scope: SectionExecutionScope | None = None,
+        capture_cells: bool = False,
+        settle_generation: int | None = None,
+    ) -> Future[dict]:
+        return self._executions.submit(lambda: self._run_execution(code, capture_cells, settle_generation), section_scope)
+
+    def _run_execution(self, code: str, capture_cells: bool, settle_generation: int | None) -> dict:
+        with self._lock:
+            if settle_generation is not None and settle_generation != self._interrupt_generation:
+                raise _SettlingInterrupted("parameter rebuild interrupted")
+            self._fresh_cells = None  # anything that runs in the kernel may change the cells
+            self._own_call_active = True
         started = time.monotonic()
         try:
-            return self._execute(code, timeout)
+            result = self._execute(code, None)
+            if capture_cells:
+                cells = self._read_cells(result)
+                with self._lock:
+                    self._fresh_cells = (time.monotonic(), cells)
+            return result
         finally:
-            self._own_ended = time.monotonic()
-            self._own_calls -= 1
+            ended = time.monotonic()
+            with self._lock:
+                self._own_ended = ended
+                self._own_call_active = False
             if _TRACE:
                 first = next((line for line in code.splitlines() if line.strip()), "")[:70]
-                print(f"[sca edit] {time.strftime('%H:%M:%S')}.{int(time.time() * 1000) % 1000:03d} kernel {self._own_ended - started:6.2f}s  {first}", file=sys.stderr, flush=True)
+                print(f"[sca edit] {time.strftime('%H:%M:%S')}.{int(time.time() * 1000) % 1000:03d} kernel {ended - started:6.2f}s  {first}", file=sys.stderr, flush=True)
 
     def _execute(self, code: str, timeout: float | None) -> dict:
         body = json.dumps({"code": code}).encode("utf-8")
@@ -836,6 +893,10 @@ class MarimoKernel:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             data = response.read()
         return json.loads(data) if data else {}
+
+
+def _run_cells_code(cell_ids: list[str]) -> str:
+    return _driver("\n".join(f"    ctx.run_cell({cell_id!r})" for cell_id in cell_ids))
 
 
 def _driver(inner: str) -> str:

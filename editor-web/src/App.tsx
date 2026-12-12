@@ -659,11 +659,17 @@ export function App() {
     const send = window.setTimeout(() => {
       if (!waiting) socketRef.current?.send({ type: "selection.set", items: selectionPayload(selection) });
     }, 40);
+    let cancelled = false;
     const snapshot = window.setTimeout(() => {
-      const png = viewRef.current?.snapshotPng();
-      if (png) void postViewport(png).catch(() => undefined);
+      const view = viewRef.current;
+      if (!view) return;
+      const generation = view.engine.sceneGeneration;
+      void view.snapshotPng().then((png) => {
+        if (png && !cancelled && viewRef.current === view && view.engine.sceneGeneration === generation) return postViewport(png);
+      }).catch(() => undefined);
     }, 600);
     return () => {
+      cancelled = true;
       window.clearTimeout(send);
       window.clearTimeout(snapshot);
     };
