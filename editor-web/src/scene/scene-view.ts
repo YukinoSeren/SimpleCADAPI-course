@@ -469,13 +469,23 @@ export class SceneView {
     return this.engine.getCameraState();
   }
 
-  snapshotPng(): string | null {
+  /** Restore framing and field of view within the current projection mode and viewport. */
+  setCameraState({ position, target, up, fov_deg }: CameraState): void {
+    this.rig.set({
+      position: new THREE.Vector3(...position),
+      target: new THREE.Vector3(...target),
+      up: new THREE.Vector3(...up),
+    }, fov_deg);
+  }
+
+  snapshotPng(): Promise<string | null> {
     return this.engine.snapshotPng();
   }
 
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.rig.cancelAnimation();
     this.unbindClick?.();
     this.unbindGeometry?.();
     this.engine.dispose();

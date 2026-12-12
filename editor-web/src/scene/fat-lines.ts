@@ -10,11 +10,8 @@ import * as THREE from 'three';
 import { Line2NodeMaterial } from 'three/webgpu';
 import {
   cameraProjectionMatrix,
-  cameraWorldMatrix,
   float,
-  modelViewMatrix,
-  modelWorldMatrixInverse,
-  positionLocal,
+  positionView,
   select,
   vec3,
   vec4,
@@ -54,19 +51,21 @@ export class LineMaterial extends Line2NodeMaterial {
     if (parameters.transparent) this.blending = THREE.NormalBlending;
   }
 
-  /** The expanded line vertex, moved `edgeDepthBias` towards the camera along its view ray (perspective) or the view
-   * axis (orthographic): either way it stays where it is on screen. */
-  setupPosition(builder: Parameters<Line2NodeMaterial['setupPosition']>[0]) {
-    const local = super.setupPosition(builder);
-    if (!this.edgeDepthBias) return local;
+  setupModelViewProjection() {
+    const projected = cameraProjectionMatrix.mul(positionView);
+    if (!this.edgeDepthBias) return projected;
+
     const bias = float(this.edgeDepthBias);
-    const view = modelViewMatrix.mul(vec4(positionLocal, 1)).xyz;
+    const view = positionView;
     // perspective projections have -1 at [2][3] (column 2, row 3); orthographic ones 0
     // (`element` indexes a matrix node at run time; the typings do not declare it)
     const projection = cameraProjectionMatrix as unknown as { element(i: number): { element(j: number): ReturnType<typeof float> } };
     const perspective = projection.element(2).element(3).equal(-1);
     const pulled = select(perspective, view.mul(float(1).sub(bias.div(view.length()))), view.add(vec3(0, 0, bias)));
-    positionLocal.assign(modelWorldMatrixInverse.mul(cameraWorldMatrix).mul(vec4(pulled, 1)).xyz);
-    return positionLocal;
+    const pulledClip = cameraProjectionMatrix.mul(pulled);
+
+    // Three's ClippingGroup reads positionView. Keep the expanded geometry
+    // and its perspective interpolation intact, and put the bias in NDC depth.
+    return vec4(projected.xy, pulledClip.z.div(pulledClip.w).mul(projected.w), projected.w);
   }
 }

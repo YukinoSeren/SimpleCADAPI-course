@@ -31,9 +31,10 @@ import { parsePreviewParts, type PreviewData, type PreviewPart } from '../../lib
 import { LOD_LEVELS, cappedLevel, levelFor, mmPerPixel } from '../lod';
 import { accelerate, release } from '../bvh';
 import { fitDistance } from '../camera-fit';
-import { applyOrthographic, isOrthographic } from '../camera-projection';
+import { installProjectionSwitch, isOrthographic } from '../camera-projection';
 import { GroundGrid } from '../ground-grid';
 import type { Entity, EntitySidecar, FaceGroup, SceneManifest, SceneNode, Vec3 } from '../scene2';
+import { snapshotPixels } from './snapshot-pixels';
 
 /** Render layers: faces (0, default) go through lighting + AO; edges (1) and
  * annotation overlays (2) composite AFTER the AO pass so their color is
@@ -75,6 +76,8 @@ export type CameraState = {
   width: number;
   height: number;
 };
+
+export type UnbatchReason = 'explode' | 'section';
 
 export type BRepRendererOptions = {
   /** The scene's theme (default dark); `setTheme` changes it later. */
@@ -181,7 +184,7 @@ export class BRepRenderer {
   /** Resolves once the GPU device is ready (WebGPU, or WebGL 2 where WebGPU is missing); nothing renders before. */
   readonly ready: Promise<void>;
   /** The backend in use: 'WebGPU' or 'WebGL2' (the renderer's fallback). */
-  backend = 'WebGPU';
+  backend: 'WebGPU' | 'WebGL2' = 'WebGPU';
   readonly controls: TrackballControls;
   readonly modelRoot = new THREE.Group();
 
@@ -224,6 +227,9 @@ export class BRepRenderer {
   private lodTimer: ReturnType<typeof setTimeout> | null = null;
   /** The instanced faces and batched edges of the parts several nodes draw (see rebuildInstances). */
   private instanced: THREE.Object3D[] = [];
+  private readonly unbatchReasons = new Map<UnbatchReason, ReadonlySet<string>>();
+  private readonly beforeRenderListeners = new Set<() => void>();
+  private sceneRevision = 0;
   private previewEdgeMaterial: LineMaterial | null = null;
   private geometryListeners = new Set<() => void>();
   private readonly gizmoScene = new THREE.Scene();
@@ -245,12 +251,7 @@ export class BRepRenderer {
     this.threeScene = new THREE.Scene();
     this.camera = new THREE.PerspectiveCamera(42, 1, 0.01, 1000);
     this.camera.up.set(0, 0, 1);
-    const perspective = this.camera.updateProjectionMatrix.bind(this.camera);
-    // aspect, near/far and framing all call this: while orthographic it writes the orthographic matrix instead
-    this.camera.updateProjectionMatrix = () => {
-      if (isOrthographic(this.camera)) applyOrthographic(this.camera, this.camera.position.distanceTo(this.controls.target));
-      else perspective();
-    };
+    installProjectionSwitch(this.camera, () => this.camera.position.distanceTo(this.controls.target));
     this.camera.position.set(2.4, 2.1, 3.0);
     // WebGPU, falling back to WebGL 2 by itself where the browser has no WebGPU (`?webgl` in the page URL forces it)
     const forceWebGL = typeof location !== 'undefined' && new URLSearchParams(location.search).has('webgl');
@@ -349,6 +350,12 @@ export class BRepRenderer {
     this.needsRender = true;
   }
 
+  /** Synchronize scene overlays in the same frame, including poses that invalidate an idle scene. */
+  onBeforeRender(listener: () => void): () => void {
+    this.beforeRenderListeners.add(listener);
+    return () => { this.beforeRenderListeners.delete(listener); };
+  }
+
   /** Pause/resume the render loop. Inactive panels must not burn GPU —
    * several editor modes stay mounted, each with its own WebGL context. */
   setRunning(running: boolean): void {
@@ -443,21 +450,32 @@ export class BRepRenderer {
     return changed;
   }
 
-  private render(): void {
+  private render(target: THREE.RenderTarget | null = null): void {
     if (!this.pipeline) return;
     this.controls.update();
     // Camera pose change (damping, user input) or an explicit invalidation
     // triggers the expensive pipeline; an idle scene skips it entirely.
     const moved = this.cameraMoved();
     if (moved) this.scheduleLod();
-    if (!moved && !this.needsRender) return;
-    this.needsRender = false;
+    if (target && moved) this.needsRender = true;
+    if (!target && !moved && !this.needsRender && !this.beforeRenderListeners.size) return;
     // a dolly changes an orthographic view's height
     this.syncProjection();
+    if (this.beforeRenderListeners.size) {
+      this.camera.updateMatrixWorld();
+      for (const listener of this.beforeRenderListeners) listener();
+    }
+    if (!target && !moved && !this.needsRender) return;
+    if (!target) this.needsRender = false;
     this.ground.update(this.camera, this.controls.target);
-    this.renderGizmo();
-    this.renderer.setRenderTarget(null);
-    this.pipeline.render();
+    const previousTarget = this.renderer.getRenderTarget();
+    try {
+      this.renderGizmo();
+      this.renderer.setRenderTarget(target);
+      this.pipeline.render();
+    } finally {
+      this.renderer.setRenderTarget(previousTarget);
+    }
   }
 
   // -- axis gizmo ---------------------------------------------------
@@ -837,34 +855,59 @@ export class BRepRenderer {
     this.instanced = [];
   }
 
+  /** Keep nodes drawable on their own for one tool without clearing another tool's exclusions. */
+  setUnbatchNodes(reason: UnbatchReason, nodeIds: ReadonlySet<string>): void {
+    if (!nodeIds.size) {
+      this.clearUnbatchReason(reason);
+      return;
+    }
+    const previous = this.unbatchReasons.get(reason);
+    if (previous?.size === nodeIds.size && [...nodeIds].every((id) => previous.has(id))) return;
+    this.unbatchReasons.set(reason, new Set(nodeIds));
+    this.rebuildInstances();
+  }
+
+  clearUnbatchReason(reason: UnbatchReason): void {
+    if (this.unbatchReasons.delete(reason)) this.rebuildInstances();
+  }
+
   /** Draw the parts several nodes share instanced: per part and colour one instanced mesh of its faces, per part one
    * batch of its edges.  The nodes stay (picks, highlights and visibility work on them as on any node); their own faces
    * and edges are just not drawn.  Built again when the nodes, their visibility or the parts' geometry change. */
   private rebuildInstances(): void {
     this.dropInstances();
-    const byPart = new Map<string, THREE.Group[]>();
-    for (const object of this.nodeObjects.values()) {
-      const key = object.userData.partKey as string | undefined;
-      if (key) byPart.set(key, [...(byPart.get(key) ?? []), object]);
+    const unbatched = new Set<string>();
+    for (const nodeIds of this.unbatchReasons.values()) {
+      for (const nodeId of nodeIds) unbatched.add(nodeId);
     }
-    for (const [key, objects] of byPart) {
+    const byPart = new Map<string, { nodeId: string; object: THREE.Group }[]>();
+    for (const [nodeId, object] of this.nodeObjects) {
+      const key = object.userData.partKey as string | undefined;
+      if (!key) continue;
+      let entries = byPart.get(key);
+      if (!entries) byPart.set(key, entries = []);
+      entries.push({ nodeId, object });
+    }
+    for (const [key, entries] of byPart) {
       const built = this.previewBuilt.get(key);
-      const shared = objects.length >= INSTANCE_MIN && !!built;
-      const shown = objects.filter((object) => object.visible);
+      const shareable = entries.filter(({ nodeId }) => !unbatched.has(nodeId));
+      const shared = shareable.length >= INSTANCE_MIN && !!built;
+      const shown = shareable.filter(({ object }) => object.visible);
       const byLook = new Map<string, { material: THREE.Material; objects: THREE.Group[] }>();
-      for (const object of objects) {
+      for (const { nodeId, object } of entries) {
+        const instanced = shared && !unbatched.has(nodeId);
         object.traverse((child) => {
           if (child.name === 'cad-faces' && child instanceof THREE.Mesh) {
             const material = child.material as MeshStandardNodeMaterial;
-            material.visible = !shared;
-            if (shared && object.visible) {
+            material.visible = !instanced;
+            if (instanced && object.visible) {
               const look = `${material.color.getHexString()}:${material.opacity}`;
               if (!byLook.has(look)) byLook.set(look, { material, objects: [] });
               byLook.get(look)!.objects.push(object);
             }
           } else if (child.name === 'cad-edge-visual') {
-            child.userData.instanced = shared;
-            child.visible = this.edgesVisible && !shared;
+            child.userData.instanced = instanced;
+            child.visible = this.edgesVisible && !instanced;
           }
         });
       }
@@ -887,7 +930,7 @@ export class BRepRenderer {
       const segments = start.data.array as Float32Array;
       const batch = new Float32Array(segments.length * shown.length);
       const point = new THREE.Vector3();
-      shown.forEach((object, copy) => {
+      shown.forEach(({ object }, copy) => {
         for (let offset = 0; offset < segments.length; offset += 3) {
           point.set(segments[offset], segments[offset + 1], segments[offset + 2]).applyMatrix4(object.matrix);
           batch.set([point.x, point.y, point.z], copy * segments.length + offset);
@@ -1161,6 +1204,7 @@ private buildPreviewPart(part: PreviewPart): BuiltPart {
 
   /** Drop a preview's nodes and keep its parts' geometry (see :meth:`loadPreview`). */
   private clearPreviewNodes(): void {
+    this.sceneRevision++;
     this.dropInstances();
     while (this.modelRoot.children.length) {
       const child = this.modelRoot.children[0];
@@ -1176,7 +1220,9 @@ private buildPreviewPart(part: PreviewPart): BuiltPart {
   }
 
   clearScene(): void {
+    this.sceneRevision++;
     this.dropInstances();
+    this.unbatchReasons.clear();
     this.previewParts.clear();
     this.lodLevels.clear();
     for (const object of this.geometryCache.values()) disposeObject(object);
@@ -1283,6 +1329,11 @@ private buildPreviewPart(part: PreviewPart): BuiltPart {
     return this.renderer.domElement;
   }
 
+  /** Changes when scene contents are replaced, including replacement in the same viewer. */
+  get sceneGeneration(): number {
+    return this.sceneRevision;
+  }
+
   nodeObject(nodeId: string): THREE.Group | undefined {
     return this.nodeObjects.get(nodeId);
   }
@@ -1347,12 +1398,31 @@ private buildPreviewPart(part: PreviewPart): BuiltPart {
     };
   }
 
-  snapshotPng(): string | null {
+  async snapshotPng(): Promise<string | null> {
+    const generation = this.sceneGeneration;
+    let target: THREE.RenderTarget | undefined;
     try {
-      this.render();
-      return this.renderer.domElement.toDataURL('image/png');
+      await this.ready;
+      if (this.disposed || generation !== this.sceneGeneration || !this.pipeline || !this.host.clientWidth || !this.host.clientHeight) return null;
+      const { width, height } = this.renderer.getDrawingBufferSize(new THREE.Vector2());
+      if (width <= 0 || height <= 0) return null;
+      // The presenting canvas can be cleared before a browser read. Capture the same postprocessed
+      // output to an RGBA8 texture, and wait for the backend's explicit pixel transfer instead.
+      target = new THREE.RenderTarget(width, height, { depthBuffer: false });
+      this.render(target);
+      const pixels = await this.renderer.readRenderTargetPixelsAsync(target, 0, 0, width, height);
+      if (this.disposed || generation !== this.sceneGeneration || !(pixels instanceof Uint8Array)) return null;
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const context = canvas.getContext('2d');
+      if (!context) return null;
+      context.putImageData(new ImageData(snapshotPixels(pixels, width, height, this.backend), width, height), 0, 0);
+      return canvas.toDataURL('image/png');
     } catch {
       return null;
+    } finally {
+      target?.dispose();
     }
   }
 
@@ -1379,6 +1449,7 @@ private buildPreviewPart(part: PreviewPart): BuiltPart {
     if (this.disposed) return;
     this.disposed = true;
     this.observer.disconnect();
+    this.beforeRenderListeners.clear();
     this.renderer.setAnimationLoop(null);
     this.clearScene();
     this.ground.dispose();
