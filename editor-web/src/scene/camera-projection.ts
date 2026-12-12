@@ -8,6 +8,15 @@ import * as THREE from 'three';
 /** Whether the camera currently projects orthographically. */
 export const isOrthographic = (camera: THREE.Camera): boolean => camera.userData.orthographic === true;
 
+/** Respect the active projection whenever Three.js or the viewport updates the camera. */
+export function installProjectionSwitch(camera: THREE.PerspectiveCamera, distance: () => number): void {
+  const updatePerspective = camera.updateProjectionMatrix.bind(camera);
+  camera.updateProjectionMatrix = () => {
+    if (isOrthographic(camera)) applyOrthographic(camera, distance());
+    else updatePerspective();
+  };
+}
+
 /** Write the orthographic projection of `camera` looking at distance `distance` (the same view height as the perspective one there). */
 export function applyOrthographic(camera: THREE.PerspectiveCamera, distance: number): void {
   const halfHeight = Math.max(distance, 1e-6) * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
