@@ -37,6 +37,7 @@ import { viewPose } from "@/lib/sketch-plane";
 import * as THREE from "three";
 import { addConnectorFrame, connectorFrameFromFace, setConnectorsCommand, setRef } from "@/lib/assembly";
 import { useAssemblyEditor, useConnectorDraft } from "@/lib/useAssembly";
+import { useInspectionTools } from "@/lib/useInspectionTools";
 import { Header } from "@/components/Header";
 import { Inspector } from "@/components/Inspector";
 import { SketchMode, type FaceCheck, type SketchAfter, type SketchSession } from "@/components/sketch/SketchMode";
@@ -175,8 +176,6 @@ export function App() {
   const gui = useFeatures();
   const refreshFeatures = gui.refresh;
   const [dialog, setDialog] = useState<DialogRequest | null>(null);
-  const dialogRef = useRef(dialog);
-  dialogRef.current = dialog;
   const [guiBusy, setGuiBusy] = useState(false);
   const [guiError, setGuiError] = useState<string | null>(null);
   const modeBeforeDialog = useRef<SelectionMode | null>(null);
@@ -189,8 +188,6 @@ export function App() {
   const sketching = sketchSession !== null;
   const sketchingRef = useRef(false);
   sketchingRef.current = sketching;
-  const choosingRef = useRef(false);
-  choosingRef.current = sketchSession !== null && sketchSession.plane === null;
   const infoWaiters = useRef(new Map<string, (entity: { properties?: Record<string, unknown>; geometry?: Record<string, unknown> } | null) => void>());
 
   // Assembly: the layout draft, the part's own connector draft, and what the viewport draws for them.
@@ -567,14 +564,7 @@ export function App() {
   const selectComponent = asm.setSelected;
   /** The session's pick editor (declared with the session below): a click during an operation goes to it. */
   const editSessionPicksRef = useRef<(items: SelectionPayload[]) => void>(() => {});
-  const handlePick = useCallback((result: PickResult) => {
-    if (placingRef.current || drawingRef.current) return; // a click on the handles, or a curve's point, is not a pick
-    if (dialogRef.current?.spec.id === "hole") return; // a click places the hole (HolePlacer), it picks nothing
-    if (choosingRef.current) {
-      void pickSketchFace(result);
-      return;
-    }
-    if (sketchingRef.current) return;
+  const pickGeometry = useCallback((result: PickResult) => {
     setPickedSketches((previous) => (previous.length ? [] : previous));
     setPickedCurves((previous) => (previous.length ? [] : previous));
     setPickedSurfaces((previous) => (previous.length ? [] : previous));
@@ -612,7 +602,19 @@ export function App() {
         ? previous.filter((other) => other.key !== item.key)
         : [...previous, item];
     });
-  }, [pickSketchFace, selectComponent]);
+  }, [selectComponent]);
+
+  const handlePick = useInspectionTools(
+    {
+      placing: placing !== null,
+      drawing: drawing !== null,
+      placingHole: dialog?.spec.id === "hole",
+      choosingSketchFace: sketchSession !== null && sketchSession.plane === null,
+      sketching,
+    },
+    pickSketchFace,
+    pickGeometry,
+  );
 
   const handleClear = useCallback(() => {
     if (sketchingRef.current) return;

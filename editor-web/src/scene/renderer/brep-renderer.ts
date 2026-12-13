@@ -27,6 +27,7 @@ import { strFromU8 } from 'fflate';
 import { DEFAULT_BASE_COLOR, CAD_EDGE_LINE_WIDTH, cadPointToGltf, disposeObject, materialFor, placementMatrix } from '../cad-three';
 import { PALETTES, type SceneTheme, type ScenePalette } from '../theme';
 import type { PackageFiles } from '../product-package';
+import type { UnbatchReason } from '../../lib/inspection-contracts';
 import { parsePreviewParts, type PreviewData, type PreviewPart } from '../../lib/preview';
 import { LOD_LEVELS, cappedLevel, levelFor, mmPerPixel } from '../lod';
 import { accelerate, release } from '../bvh';
@@ -76,8 +77,6 @@ export type CameraState = {
   width: number;
   height: number;
 };
-
-export type UnbatchReason = 'explode' | 'section';
 
 export type BRepRendererOptions = {
   /** The scene's theme (default dark); `setTheme` changes it later. */
