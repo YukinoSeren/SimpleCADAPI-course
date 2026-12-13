@@ -149,9 +149,20 @@ def u_link_part():
     import simplecadapi as scad
 
     path_str = str(U_LINK_DIR)
-    if path_str not in sys.path:
+    saved_modules = {name: sys.modules.pop(name, None) for name in ("common", "dimensions")}
+    inserted = path_str not in sys.path
+    if inserted:
         sys.path.insert(0, path_str)
-    return scad.use(str(U_LINK_DIR / "u_link.py"))
+    try:
+        return scad.use(str(U_LINK_DIR / "u_link.py"))
+    finally:
+        if inserted and path_str in sys.path:
+            sys.path.remove(path_str)
+        for name, previous in saved_modules.items():
+            if previous is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = previous
 
 
 def test_tube_default_and_chord_error_precision(tube_shape):
