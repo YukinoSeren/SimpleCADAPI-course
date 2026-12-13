@@ -225,8 +225,6 @@ def _resolve_source_shape(shape_or_model: Any) -> TopoDS_Shape:
         candidate = candidate.body
     if hasattr(candidate, "_native_wrapped"):
         candidate = candidate._native_wrapped
-    elif hasattr(candidate, "cq_solid") and hasattr(candidate.cq_solid, "wrapped"):
-        candidate = candidate.cq_solid.wrapped
     elif hasattr(candidate, "wrapped"):
         candidate = candidate.wrapped
 
