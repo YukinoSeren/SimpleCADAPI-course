@@ -11,7 +11,8 @@ import { pointSprites } from './point-sprites';
 import { bindClickSelection } from './components/click-selection';
 import { disposeObject } from './cad-three';
 import { CameraRig } from './camera-rig';
-import { rayThrough } from './camera-projection';
+import { isOrthographic, rayThrough } from './camera-projection';
+import type { MeasurementCandidate } from '../lib/measure-selection';
 import { BRepRenderer, OVERLAY_LAYER, type CameraState, type LiveGeometryPayload } from './renderer';
 
 export type { LiveGeometryPayload };
@@ -55,6 +56,9 @@ export class SceneView {
   readonly engine: BRepRenderer;
   /** Direct camera control (sketch mode parks the trackball and drives the camera through it). */
   readonly rig: CameraRig;
+  private inspectionTool: ((event: PointerEvent) => void) | null = null;
+  /** Optional measurement visibility check, shared by candidate and occluder queries. */
+  measurementPositionVisible: ((nodeId: string, pointWorld: THREE.Vector3) => boolean) | null = null;
   onPick: ((result: PickResult) => void) | null;
   onClear: (() => void) | null;
   onSketchPick: ((name: string | null, additive: boolean) => void) | null;
@@ -86,17 +90,23 @@ export class SceneView {
         element: this.engine.domElement,
         camera: this.engine.camera,
         controls: this.engine.controls,
-        onClick: (event) => {
-          if (this.selectionMode === 'sketch') {
-            this.onSketchPick?.(this.sketchHitter?.(event) ?? this.curveHitter?.(event) ?? this.surfaceAt(event), event.ctrlKey || event.metaKey);
-            return;
-          }
-          const result = this.pick(event);
-          if (result) this.onPick?.({ ...result, additive: event.ctrlKey || event.metaKey });
-          else if (!(event.ctrlKey || event.metaKey)) this.onClear?.();
-        },
+        onClick: (event) => this.dispatchViewportClick(event),
       });
     }
+  }
+
+  private dispatchViewportClick(event: PointerEvent): void {
+    if (this.inspectionTool) {
+      this.inspectionTool(event);
+      return;
+    }
+    if (this.selectionMode === 'sketch') {
+      this.onSketchPick?.(this.sketchHitter?.(event) ?? this.curveHitter?.(event) ?? this.surfaceAt(event), event.ctrlKey || event.metaKey);
+      return;
+    }
+    const result = this.pick(event);
+    if (result) this.onPick?.({ ...result, additive: event.ctrlKey || event.metaKey });
+    else if (!(event.ctrlKey || event.metaKey)) this.onClear?.();
   }
 
   // -- scene loading ---------------------------------------------------------
@@ -150,13 +160,18 @@ export class SceneView {
 
   // -- picking ---------------------------------------------------------------
 
+  setInspectionTool(receiver: ((event: PointerEvent) => void) | null): void {
+    this.inspectionTool = receiver;
+    this.applySelectionModeVisibility();
+  }
+
   setSelectionMode(mode: SelectionMode): void {
     this.selectionMode = mode;
     this.applySelectionModeVisibility();
   }
 
   private applySelectionModeVisibility(): void {
-    this.engine.setVertexCloudsVisible(this.selectionMode === 'vertex');
+    this.engine.setVertexCloudsVisible(this.inspectionTool !== null || this.selectionMode === 'vertex');
   }
 
   private isEffectivelyVisible(object: THREE.Object3D): boolean {
@@ -254,6 +269,79 @@ export class SceneView {
     }
     if (!entityId) return null;
     return { nodeId, entityId, mode: this.selectionMode, entity: this.entityFor(nodeId, entityId) };
+  }
+
+  /** Candidates for the measurement tool. Both hover and commit use this query. */
+  pickMeasurementCandidates(event: PointerEvent): MeasurementCandidate[] {
+    this.pointerRay(event);
+    const bounds = this.engine.domElement.getBoundingClientRect();
+    if (!bounds.width || !bounds.height) return [];
+
+    const { camera, modelRoot } = this.engine;
+    modelRoot.updateMatrixWorld(true);
+    const sphere = new THREE.Box3().setFromObject(modelRoot).getBoundingSphere(new THREE.Sphere());
+    if (sphere.isEmpty()) return [];
+    const scale = isOrthographic(camera) ? 1 : camera.position.distanceTo(sphere.center) + sphere.radius;
+    const perPixel = 2 * scale / (bounds.height * camera.projectionMatrix.elements[5]);
+    this.raycaster.params.Line.threshold = perPixel * 5;
+    this.raycaster.params.Points.threshold = perPixel * 8;
+    const positionVisible = (hit: THREE.Intersection, point = hit.point) =>
+      this.measurementPositionVisible?.(hit.object.userData.nodeId as string, point) ?? true;
+    const meshIsVisible = (hit: THREE.Intersection) =>
+      hit.object instanceof THREE.Mesh && hit.object.userData.pickable !== false &&
+      this.isEffectivelyVisible(hit.object) && positionVisible(hit);
+    const hits = this.raycaster.intersectObjects(modelRoot.children, true);
+    const visibleFace = hits.find(meshIsVisible);
+    const surfaceRay = new THREE.Raycaster();
+    const results: MeasurementCandidate[] = [];
+    const nodes = new Map(this.nodes.map((node) => [node.node_id, node]));
+    for (const hit of hits) {
+      const object = hit.object;
+      if (object.userData.pickable === false || !this.isEffectivelyVisible(object)) continue;
+      const nodeId = object.userData.nodeId as string | undefined;
+      const node = nodeId === undefined ? undefined : nodes.get(nodeId);
+      if (!node || node.node_id.startsWith(SURFACE_NODE_PREFIX) || node.definition_kind !== 'single_solid') continue;
+      const sidecar = this.sidecarFor(node);
+      let kind: MeasurementCandidate['kind'];
+      let entityId: string | undefined;
+      let point = hit.point;
+      if (object instanceof THREE.Points && hit.index !== undefined && object.userData.vertexEntityIds) {
+        kind = 'vertex';
+        entityId = object.userData.vertexEntityIds[hit.index];
+        point = new THREE.Vector3().fromBufferAttribute(object.geometry.getAttribute('position'), hit.index).applyMatrix4(object.matrixWorld);
+      } else if (object instanceof THREE.LineSegments) {
+        kind = 'edge';
+        entityId = this.edgeEntityIdForHit(hit, sidecar);
+        if (!this.isEdgePickable(entityId, sidecar)) continue;
+      } else if (hit === visibleFace && typeof hit.faceIndex === 'number') {
+        kind = 'face';
+        const index = hit.faceIndex * 3;
+        entityId = sidecar?.face_groups.find((group) => index >= group.first_index && index < group.first_index + group.index_count)?.entity_id;
+      } else {
+        continue;
+      }
+      if (!entityId || !positionVisible(hit, point)) continue;
+
+      const projected = point.clone().project(camera);
+      const screenDistance = Math.hypot(
+        (projected.x - this.pointer.x) * bounds.width / 2,
+        (projected.y - this.pointer.y) * bounds.height / 2,
+      );
+      if (kind !== 'face' && screenDistance > (kind === 'vertex' ? 8 : 5)) continue;
+      // Use the candidate's own projected ray, rather than the cursor's surface hit.
+      rayThrough(surfaceRay, new THREE.Vector2(projected.x, projected.y), camera);
+      const depth = point.clone().sub(surfaceRay.ray.origin).dot(surfaceRay.ray.direction);
+      if (!Number.isFinite(depth) || depth <= 0) continue;
+      if (kind !== 'face') {
+        const occluder = surfaceRay.intersectObjects(modelRoot.children, true).find(meshIsVisible);
+        if (occluder && occluder.distance + 0.000005 < depth) continue;
+      }
+      results.push({
+        nodeId: node.node_id, entityId, kind, instanceLabel: node.display_name,
+        pointWorld: [point.x, point.y, point.z], screenDistance, depth,
+      });
+    }
+    return results;
   }
 
   private edgeEntityIdForHit(hit: THREE.Intersection, sidecar: EntitySidecar | null): string | undefined {

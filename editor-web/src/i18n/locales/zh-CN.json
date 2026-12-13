@@ -1289,5 +1289,16 @@
   "{{who}}: the drive is a number": "{{who}}：驱动值必须是数字",
   "{{who}}: the lower limit must be below the upper one": "{{who}}：下限必须小于上限",
   "{{who}}: {{field}} is required": "{{who}}：需要填写{{field}}",
-  "{{who}}: {{field}} must be greater than zero": "{{who}}：{{field}}必须大于零"
+  "{{who}}: {{field}} must be greater than zero": "{{who}}：{{field}}必须大于零",
+  "Measure": "测量",
+  "Exit measurement": "退出测量",
+  "Measurement selection": "测量选择",
+  "Next entity": "下次新增类型",
+  "Remove a selected entity before adding another.": "请先取消一个已选实体，再新增。",
+  "Pick a vertex, edge, or face.": "请选择顶点、边或面。",
+  "Pick another entity.": "请选择另一个实体。",
+  "Measurement candidates": "测量候选",
+  "Cancel candidate choice": "取消候选选择",
+  "Remove": "取消选中",
+  "Clear measurements": "清空测量选区"
 }
