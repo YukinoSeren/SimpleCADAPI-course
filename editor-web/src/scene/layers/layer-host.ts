@@ -32,7 +32,7 @@ export interface LayerViewLike {
     readonly camera: THREE.PerspectiveCamera;
     readonly domElement: HTMLElement;
     readonly modelRoot: THREE.Object3D;
-    readonly controls: { addEventListener(type: 'change', listener: () => void): void; removeEventListener(type: 'change', listener: () => void): void };
+    onBeforeRender(listener: () => void): () => void;
     invalidate(): void;
   };
   readonly nodes: ReadonlyArray<{ node_id: string; component_id?: string | null }>;
@@ -194,11 +194,9 @@ export class SceneLayerHost {
   private scene: THREE.Object3D | null;
   private lastPos = new THREE.Vector3(NaN, 0, 0);
   private lastQuat = new THREE.Quaternion();
-  private lastFov = NaN;
-  private raf = 0;
-  private listening = false;
+  private lastProjection = new THREE.Matrix4();
+  private unsubscribeFrame: (() => void) | undefined;
   private disposed = false;
-  private readonly onControlsChange = () => this.sync();
   private readonly scratch = new THREE.Matrix4();
   private readonly inverse = new THREE.Matrix4();
 
@@ -257,10 +255,10 @@ export class SceneLayerHost {
       force ||
       !this.lastPos.equals(camera.position) ||
       !this.lastQuat.equals(camera.quaternion) ||
-      this.lastFov !== camera.fov;
+      !this.lastProjection.equals(camera.projectionMatrix);
     this.lastPos.copy(camera.position);
     this.lastQuat.copy(camera.quaternion);
-    this.lastFov = camera.fov;
+    this.lastProjection.copy(camera.projectionMatrix);
     let anchorsMoved = false;
     for (const layer of this.layers.values()) {
       layer.root.updateMatrixWorld(true);
@@ -287,7 +285,11 @@ export class SceneLayerHost {
     let next: THREE.Matrix4 | null;
     if (!item.anchor) next = this.scratch.identity();
     else if (target) {
-      target.updateWorldMatrix(true, false);
+      // Three does not propagate `force` to parents. Refresh the manually driven ancestors on this path.
+      for (let parent = target.parent; parent; parent = parent.parent) {
+        if (!parent.matrixAutoUpdate) parent.matrixWorldNeedsUpdate = true;
+      }
+      target.updateWorldMatrix(true, false, true);
       next = this.scratch.multiplyMatrices(this.inverse.copy(layer.root.matrixWorld).invert(), target.matrixWorld);
     } else next = item.fallback ? this.scratch.copy(item.fallback) : null;
     const visible = next !== null;
@@ -316,24 +318,12 @@ export class SceneLayerHost {
 
   private start(): void {
     if (this.disposed) return;
-    if (!this.listening) {
-      this.view.engine.controls.addEventListener('change', this.onControlsChange);
-      this.listening = true;
-    }
-    if (!this.raf && typeof requestAnimationFrame === 'function') {
-      const loop = () => {
-        this.sync();
-        this.raf = requestAnimationFrame(loop);
-      };
-      this.raf = requestAnimationFrame(loop);
-    }
+    this.unsubscribeFrame ??= this.view.engine.onBeforeRender(() => this.sync());
   }
 
   private stop(): void {
-    if (this.raf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.raf);
-    this.raf = 0;
-    if (this.listening) this.view.engine.controls.removeEventListener('change', this.onControlsChange);
-    this.listening = false;
+    this.unsubscribeFrame?.();
+    this.unsubscribeFrame = undefined;
   }
 
   dispose(): void {

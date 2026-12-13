@@ -1,0 +1,114 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Course renderer verification</title>
+<div id="view" style="width: 497px; height: 347px"></div>
+<pre id="result">running</pre>
+<script type="module">
+  import * as THREE from 'three';
+  import { SceneView } from '/src/scene/scene-view.ts';
+  import { SceneLayerHost } from '/src/scene/layers/layer-host.ts';
+
+  const view = document.querySelector('#view');
+  const result = document.querySelector('#result');
+  const require = (condition, message) => { if (!condition) throw Error(message); };
+  const frame = () => new Promise(requestAnimationFrame);
+  const readImage = async (url) => {
+    require(url?.startsWith('data:image/png'), 'Missing PNG');
+    const image = new Image();
+    image.src = url;
+    await image.decode();
+    const canvas = document.createElement('canvas');
+    canvas.width = image.width;
+    canvas.height = image.height;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(image, 0, 0);
+    const pixel = (x, y) => Array.from(ctx.getImageData(Math.round(x * image.width), Math.round(y * image.height), 1, 1).data);
+    return { width: image.width, height: image.height, top: pixel(.5, .25), bottom: pixel(.5, .75), background: pixel(.15, .15) };
+  };
+  window.readSnapshotProbe = readImage;
+
+  async function main() {
+    const sceneView = new SceneView(view, { ssao: false, interactive: false });
+    const engine = sceneView.engine;
+    await engine.ready;
+    engine.camera.position.set(0, 0, 3);
+    engine.camera.up.set(0, 1, 0);
+    engine.controls.target.set(0, 0, 0);
+    engine.controls.update();
+    const geometry = new THREE.PlaneGeometry(.55, .35);
+    for (const [color, y] of [[0xff0000, .57], [0x0000ff, -.57]]) {
+      const mesh = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({ color }));
+      mesh.position.set(0, y, 0);
+      engine.threeScene.add(mesh);
+    }
+    engine.invalidate();
+    await frame(); await frame(); await frame();
+    const first = await readImage(await engine.snapshotPng());
+    const second = await readImage(await engine.snapshotPng());
+    for (const sample of [first, second]) {
+      require(sample.width === engine.domElement.width && sample.height === engine.domElement.height, 'Wrong drawing buffer size');
+      require(sample.top[0] > sample.top[2] + 25 && sample.bottom[2] > sample.bottom[0] + 25, 'Image content/orientation mismatch ' + JSON.stringify(sample));
+      require(sample.background[3] === 255, 'Transparent image');
+    }
+    if (new URLSearchParams(location.search).has('compare')) {
+      await new Promise(resolve => { window.finishSnapshotProbe = resolve; window.firstSnapshotProbe = first; });
+    }
+
+    const part = {
+      key: 'part', definitionId: 'def', positions: Float32Array.of(0,0,0, 1,0,0, 0,1,0),
+      normals: Float32Array.of(0,0,1, 0,0,1, 0,0,1), indices: Uint32Array.of(0,1,2),
+      edgePositions: Float32Array.of(0,0,0, 1,0,0), edgeIndices: Uint32Array.of(0,1),
+      vertexPositions: new Float32Array(), vertexIds: [], faceGroups: [], edgeGroups: [], solidEntityId: 'solid',
+    };
+    const nodes = ['a', 'b', 'c', 'd'].map((nodeId, i) => ({
+      nodeId, partKey: 'part', definitionId: 'def', displayName: nodeId,
+      transform: { origin: [i,0,0], x_axis: [1,0,0], y_axis: [0,1,0], z_axis: [0,0,1] },
+    }));
+    engine.loadPreview({ parts: new Map([['part', part]]), nodes, missing: [] });
+    const face = id => engine.nodeObject(id).getObjectByName('cad-faces');
+    const edge = id => engine.nodeObject(id).getObjectByName('cad-edge-visual');
+    engine.setUnbatchNodes('section', new Set(['a']));
+    engine.setUnbatchNodes('explode', new Set(['a', 'b']));
+    const originalMaterial = face('a').material;
+    engine.swapPart('part', { ...part, positions: Float32Array.of(0,0,0, 1,0,0, 0,2,0) }, 1);
+    engine.geometryChanged();
+    require(face('a').material === originalMaterial && face('a').material.visible && edge('a').visible, 'Section LOD rebuild lost direct drawing');
+    require(face('b').material.visible && !face('c').material.visible, 'Independent batching incorrectly combined');
+    engine.clearUnbatchReason('explode');
+    require(face('a').material.visible && !face('b').material.visible, 'Clearing one reason affected another');
+
+    const host = new SceneLayerHost({ engine, nodes: engine.nodes, nodeObject: id => engine.nodeObject(id) });
+    const item = host.layer('contour').add({ key: 'c', object: new THREE.Group(), anchor: { nodeId: 'a' } });
+    engine.nodeObject('a').matrix.makeTranslation(0.045, 0, 0);
+    const png = await engine.snapshotPng();
+    require(png && Math.abs(item.holder.matrix.elements[12] - .045) < 1e-8, 'Overlay did not follow the capture frame');
+    host.dispose();
+    engine.setOrthographic(true);
+    const state = sceneView.getCameraState();
+    const previousProjection = engine.camera.projectionMatrix.elements.slice();
+    sceneView.setCameraState({ ...state, fov_deg: 67 });
+    require(engine.camera.fov === 67 && engine.camera.projectionMatrix.elements[5] !== previousProjection[5], 'Restoring FOV did not update orthographic framing');
+    sceneView.setCameraState(state);
+    require(engine.camera.projectionMatrix.elements.every((n, i) => Math.abs(n - previousProjection[i]) < 1e-8), 'Saved camera framing did not round-trip');
+
+    const readPixels = engine.renderer.readRenderTargetPixelsAsync.bind(engine.renderer);
+    let deliverPixels;
+    const pixelsRequested = new Promise(resolve => {
+      engine.renderer.readRenderTargetPixelsAsync = async (...args) => {
+        const copied = readPixels(...args);
+        await new Promise(release => { deliverPixels = release; resolve(); });
+        return copied;
+      };
+    });
+    const pending = sceneView.snapshotPng();
+    await Promise.race([pixelsRequested, pending.then(() => { throw Error('No screenshot pixel transfer to defer'); })]);
+    sceneView.clearScene();
+    deliverPixels();
+    require(await pending === null, 'Screenshot from the old scene survived replacement');
+    const backend = engine.backend;
+    sceneView.dispose();
+    return { backend, dpr: devicePixelRatio, screenshot: first, lod: 'retained', anchor: 'same frame', fov: 'round trip', obsoleteCapture: 'discarded' };
+  }
+
+  main().then(value => { result.textContent = JSON.stringify(value); }).catch(error => { result.textContent = error.stack; });
+</script>

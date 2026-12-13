@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Wide-line clipping regression</title>
+<pre id="results">Rendering wide-line fixtures…</pre>
+<script type="module">
+import {
+  ClippingGroup, Mesh, MeshBasicNodeMaterial, OrthographicCamera, PerspectiveCamera,
+  Plane, PlaneGeometry, RenderTarget, Scene, Vector3, WebGPURenderer,
+} from 'three/webgpu';
+import { LineMaterial, LineSegments2, LineSegmentsGeometry } from '../../src/scene/fat-lines.ts';
+
+// Serve with npm run dev and open /test/rendering/fat-lines.html.
+// The browser prints a summary and exposes window.wideLineResult for automation.
+const size = 128;
+const cases = [
+  { name: 'unbiased line on the clipped side', z: -0.0002, plane: 1, bias: 0, visible: false },
+  { name: 'biased line on the clipped side', z: -0.0002, plane: 1, visible: false },
+  { name: 'biased line on the retained side', z: -0.0002, plane: -1, visible: true },
+  { name: 'unbiased line behind a face', z: 0, blocker: 0.0002, bias: 0, visible: false },
+  { name: 'bias clears the closer face', z: 0, blocker: 0.0002, visible: true },
+  { name: 'farther-forward face still occludes', z: 0, blocker: 0.0006, visible: false },
+  { name: 'biased line on the clipped intersection side', z: -0.0002, plane: 1, intersection: true, visible: false },
+  { name: 'biased line on the retained intersection side', z: -0.0002, plane: -1, intersection: true, visible: true },
+];
+
+async function renderCase(renderer, target, camera, fixture) {
+  const { z, plane, blocker, intersection, bias = 0.0004 } = fixture;
+  const scene = new Scene();
+  const group = new ClippingGroup();
+  if (plane) {
+    group.clippingPlanes = [new Plane(new Vector3(0, 0, plane), 0)];
+    group.clipIntersection = intersection ?? false;
+  }
+  scene.add(group);
+
+  const geometry = new LineSegmentsGeometry().setPositions([-0.004, 0, z, 0.004, 0, z]);
+  const material = new LineMaterial({ color: 0xffffff, linewidth: 6, depthWrite: false, edgeDepthBias: bias });
+  const line = new LineSegments2(geometry, material);
+  line.renderOrder = 1;
+  group.add(line);
+
+  const face = blocker ? new Mesh(
+    new PlaneGeometry(0.03, 0.03),
+    new MeshBasicNodeMaterial({ color: 0x000000 }),
+  ) : undefined;
+  if (face) {
+    face.position.z = blocker;
+    scene.add(face);
+  }
+
+  try {
+    renderer.render(scene, camera);
+    const pixels = await renderer.readRenderTargetPixelsAsync(target, 0, 0, size, size);
+    return pixels[(size * size / 2 + size / 2) * 4] > 127;
+  } finally {
+    geometry.dispose();
+    material.dispose();
+    face?.geometry.dispose();
+    face?.material.dispose();
+  }
+}
+
+async function run() {
+  const checks = [];
+  const skipped = [];
+  for (const forceWebGL of [true, false]) {
+    const renderer = new WebGPURenderer({ forceWebGL, antialias: false });
+    const errors = [];
+    renderer.onError = (error) => errors.push(error.message);
+    await renderer.init();
+    const backend = renderer.backend.isWebGPUBackend ? 'WebGPU' : 'WebGL2';
+    if (!forceWebGL && backend !== 'WebGPU') {
+      skipped.push('Native WebGPU unavailable');
+      renderer.dispose();
+      continue;
+    }
+    const hardwareClipping = forceWebGL
+      ? renderer.backend.extensions.has('WEBGL_clip_cull_distance')
+      : renderer.hasFeature('clip-distances');
+    const target = new RenderTarget(size, size);
+    renderer.setSize(size, size);
+    renderer.setRenderTarget(target);
+
+    try {
+      const cameras = [
+        new PerspectiveCamera(60, 1, 0.001, 1),
+        new OrthographicCamera(-0.009, 0.009, 0.009, -0.009, 0.001, 1),
+      ];
+      for (const camera of cameras) {
+        camera.position.z = 0.015;
+        for (const fixture of cases) {
+          const actual = await renderCase(renderer, target, camera, fixture);
+          checks.push({
+            backend, hardwareClipping, camera: camera.type, name: fixture.name,
+            expected: fixture.visible, actual,
+          });
+        }
+      }
+      if (errors.length) throw new Error(errors.join('\n'));
+    } finally {
+      renderer.setRenderTarget(null);
+      target.dispose();
+      renderer.dispose();
+    }
+  }
+  return { checks, skipped };
+}
+
+const results = document.getElementById('results');
+window.wideLineResult = run().then(({ checks, skipped }) => {
+  const failed = checks.filter(({ actual, expected }) => actual !== expected);
+  const summary = [`${checks.length - failed.length}/${checks.length} checks passed.`, ...skipped];
+  for (const { backend, camera, name, expected, actual } of failed) {
+    summary.push(`${backend} ${camera}: ${name}. Expected ${expected}, got ${actual}.`);
+  }
+  const status = failed.length ? 'fail' : (skipped.length ? 'partial' : 'pass');
+  results.dataset.status = status;
+  results.textContent = summary.join('\n');
+  return { status, checks, skipped };
+}).catch((error) => {
+  results.dataset.status = 'fail';
+  results.textContent = String(error);
+  return { status: 'fail', error: String(error) };
+});
+</script>
+</html>

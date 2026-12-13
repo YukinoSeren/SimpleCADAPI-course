@@ -25,13 +25,19 @@ function fakeView() {
       camera,
       domElement: { getBoundingClientRect: () => ({ left: 0, top: 0, width: 200, height: 200 }) } as unknown as HTMLElement,
       modelRoot,
-      controls: { addEventListener: (_t, l) => listeners.add(l), removeEventListener: (_t, l) => listeners.delete(l) },
+      onBeforeRender(listener) {
+        listeners.add(listener);
+        return () => { listeners.delete(listener); };
+      },
       invalidate: () => void invalidated++,
     },
     nodes: [{ node_id: "n1", component_id: "arm" }],
     nodeObject: (id) => nodeObjects.get(id),
   };
-  return { view, scene, modelRoot, camera, nodeObjects, invalidated: () => invalidated };
+  return { view, scene, modelRoot, camera, nodeObjects, invalidated: () => invalidated,
+    beforeRender: () => { for (const listener of listeners) listener(); },
+    listenerCount: () => listeners.size,
+  };
 }
 
 describe("apparent size", () => {
@@ -81,6 +87,43 @@ describe("ghost pass", () => {
 });
 
 describe("SceneLayerHost", () => {
+  it("updates a matrix-driven anchor immediately before the renderer draws", () => {
+    const { view, modelRoot, nodeObjects, beforeRender, listenerCount } = fakeView();
+    const node = new THREE.Group();
+    node.matrixAutoUpdate = false;
+    modelRoot.add(node);
+    nodeObjects.set("n1", node);
+    const host = new SceneLayerHost(view);
+    const item = host.layer("contours").add({ key: "outline", object: new THREE.Group(), anchor: { nodeId: "n1" } });
+
+    node.matrix.makeTranslation(0.045, 0, 0);
+    beforeRender();
+
+    expect(item.holder.matrix.elements[12]).toBeCloseTo(0.045);
+    host.dispose();
+    expect(listenerCount()).toBe(0);
+  });
+
+  it("refreshes a matrix-driven ancestor before following its nested anchor", () => {
+    const { view, modelRoot, nodeObjects, beforeRender } = fakeView();
+    const parent = new THREE.Group();
+    const node = new THREE.Group();
+    parent.matrixAutoUpdate = false;
+    node.matrixAutoUpdate = false;
+    modelRoot.add(parent);
+    parent.add(node);
+    nodeObjects.set("n1", node);
+    const host = new SceneLayerHost(view);
+    const item = host.layer("contours").add({ key: "outline", object: new THREE.Group(), anchor: { nodeId: "n1" } });
+
+    parent.matrix.makeTranslation(0.03, 0, 0);
+    node.matrix.makeTranslation(0.015, 0, 0);
+    beforeRender();
+
+    expect(item.holder.matrix.elements[12]).toBeCloseTo(0.045, 8);
+    host.dispose();
+  });
+
   it("puts layer roots in the scene (not the model root) with the model's orientation", () => {
     const { view, scene, modelRoot } = fakeView();
     const host = new SceneLayerHost(view);
