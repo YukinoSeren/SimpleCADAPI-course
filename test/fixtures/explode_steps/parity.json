@@ -1,0 +1,238 @@
+{
+  "_comment": "Shared by test/test_explode_steps.py and editor-web/src/lib/explode-steps.test.ts. Offsets are worked out by hand from the step rules in explode_steps.py; only expectedPlanRevision was generated.",
+  "cases": [
+    {
+      "name": "pair: one step moves the lid",
+      "tree": {
+        "rootId": "pair",
+        "leaves": [
+          [
+            "base"
+          ],
+          [
+            "lid"
+          ]
+        ],
+        "diagonalMm": 5.0
+      },
+      "plan": {
+        "format": "simplecadapi.explode",
+        "version": 1,
+        "assemblyId": "pair",
+        "steps": [
+          {
+            "id": "move-lid",
+            "label": "Move the lid",
+            "moves": [
+              {
+                "path": [
+                  "lid"
+                ],
+                "translationMm": [
+                  20,
+                  0,
+                  0
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expectedLeaves": [
+        [
+          "lid"
+        ]
+      ],
+      "expectedOffsetsMm": [
+        [
+          [
+            20,
+            0,
+            0
+          ]
+        ]
+      ],
+      "expectedPlanRevision": "sha256:dceaffde17f86883639456863018c08e2961a9d79a6f52902fe475cd08f8f6d7"
+    },
+    {
+      "name": "rig: parent carries children, child adds, zero clears, others carry forward",
+      "tree": {
+        "rootId": "rig",
+        "leaves": [
+          [
+            "base"
+          ],
+          [
+            "arm",
+            "link"
+          ],
+          [
+            "arm",
+            "tip"
+          ],
+          [
+            "cover"
+          ]
+        ],
+        "diagonalMm": 40.0
+      },
+      "plan": {
+        "format": "simplecadapi.explode",
+        "version": 1,
+        "assemblyId": "rig",
+        "steps": [
+          {
+            "id": "lift-arm",
+            "label": "Lift the arm",
+            "moves": [
+              {
+                "path": [
+                  "arm"
+                ],
+                "translationMm": [
+                  0,
+                  0,
+                  10
+                ]
+              }
+            ]
+          },
+          {
+            "id": "push-tip",
+            "label": "Push the tip",
+            "description": "the tip slides out of the arm",
+            "moves": [
+              {
+                "path": [
+                  "arm",
+                  "tip"
+                ],
+                "translationMm": [
+                  5,
+                  0,
+                  0
+                ]
+              }
+            ]
+          },
+          {
+            "id": "remove-cover",
+            "label": "Remove the cover",
+            "moves": [
+              {
+                "path": [
+                  "cover"
+                ],
+                "translationMm": [
+                  0,
+                  -30,
+                  0
+                ]
+              }
+            ]
+          },
+          {
+            "id": "lower-arm",
+            "label": "Lower the arm",
+            "moves": [
+              {
+                "path": [
+                  "arm"
+                ],
+                "translationMm": [
+                  0,
+                  0,
+                  0
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expectedLeaves": [
+        [
+          "arm",
+          "link"
+        ],
+        [
+          "arm",
+          "tip"
+        ],
+        [
+          "cover"
+        ]
+      ],
+      "expectedOffsetsMm": [
+        [
+          [
+            0,
+            0,
+            10
+          ],
+          [
+            0,
+            0,
+            10
+          ],
+          [
+            0,
+            0,
+            0
+          ]
+        ],
+        [
+          [
+            0,
+            0,
+            10
+          ],
+          [
+            5,
+            0,
+            10
+          ],
+          [
+            0,
+            0,
+            0
+          ]
+        ],
+        [
+          [
+            0,
+            0,
+            10
+          ],
+          [
+            5,
+            0,
+            10
+          ],
+          [
+            0,
+            -30,
+            0
+          ]
+        ],
+        [
+          [
+            0,
+            0,
+            0
+          ],
+          [
+            5,
+            0,
+            0
+          ],
+          [
+            0,
+            -30,
+            0
+          ]
+        ]
+      ],
+      "expectedPlanRevision": "sha256:c620ac54a4b14bf941a97627785d6e928f2916d61317c9d49c215333b45869c0"
+    }
+  ]
+}
