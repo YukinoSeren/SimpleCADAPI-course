@@ -48,7 +48,7 @@ class ParsedPreview:
 
     nodes: list[dict[str, Any]]
     parts: dict[str, Stored]
-    extra: Mapping[str, Any] = field(default=_NO_EXTRA)
+    extra: Mapping[str, Any] = field(default_factory=lambda: _NO_EXTRA)  # a factory: Python < 3.12 refuses a mappingproxy default
     """The header fields that are neither the schema, the parts nor the nodes (read only, a copy of the header's)."""
 
     @property
