@@ -1,0 +1,147 @@
+{
+  "opened": {
+    "schema": "sca-preview-state-2",
+    "server_instance_id": "server-a",
+    "workspace_id": "workspace-1",
+    "notebook_key": "pair.py",
+    "activation_epoch": 1,
+    "kernel_epoch": 0,
+    "transport_seq": 1,
+    "model_publish_id": 0,
+    "model_source": "none",
+    "publish_status": "waiting",
+    "publish_reason": null,
+    "binding_id": null,
+    "binding_status": "none",
+    "plan_status": "waiting",
+    "plan_revision": null,
+    "plan": null,
+    "plan_error": null
+  },
+  "kernel": {
+    "schema": "sca-preview-state-2",
+    "server_instance_id": "server-a",
+    "workspace_id": "workspace-1",
+    "notebook_key": "pair.py",
+    "activation_epoch": 1,
+    "kernel_epoch": 1,
+    "transport_seq": 2,
+    "model_publish_id": 0,
+    "model_source": "none",
+    "publish_status": "waiting",
+    "publish_reason": null,
+    "binding_id": null,
+    "binding_status": "none",
+    "plan_status": "waiting",
+    "plan_revision": null,
+    "plan": null,
+    "plan_error": null
+  },
+  "bound": {
+    "schema": "sca-preview-state-2",
+    "server_instance_id": "server-a",
+    "workspace_id": "workspace-1",
+    "notebook_key": "pair.py",
+    "activation_epoch": 1,
+    "kernel_epoch": 1,
+    "transport_seq": 3,
+    "model_publish_id": 1,
+    "model_source": "kernel",
+    "publish_status": "complete",
+    "publish_reason": null,
+    "binding_id": "server-a:1.1.1",
+    "binding_status": "ready",
+    "plan_status": "ready",
+    "plan_revision": "sha256:d2ce66524c6578ce10c8a16fd24f080afb76d79334c89965e6b7a598bf0662d6",
+    "plan": {
+      "format": "simplecadapi.explode.resolved",
+      "version": 1,
+      "assemblyId": "pair",
+      "planRevision": "sha256:d2ce66524c6578ce10c8a16fd24f080afb76d79334c89965e6b7a598bf0662d6",
+      "leaves": [
+        [
+          "lid"
+        ]
+      ],
+      "steps": [
+        {
+          "id": "move-lid",
+          "label": "move the lid",
+          "offsetsMm": [
+            [
+              20.0,
+              0.0,
+              0.0
+            ]
+          ]
+        }
+      ]
+    },
+    "plan_error": null
+  },
+  "failed": {
+    "schema": "sca-preview-state-2",
+    "server_instance_id": "server-a",
+    "workspace_id": "workspace-1",
+    "notebook_key": "pair.py",
+    "activation_epoch": 1,
+    "kernel_epoch": 1,
+    "transport_seq": 4,
+    "model_publish_id": 2,
+    "model_source": "kernel",
+    "publish_status": "no_product",
+    "publish_reason": "ProductNotFoundError: pair.py: no product yet",
+    "binding_id": null,
+    "binding_status": "display_only",
+    "plan_status": "waiting",
+    "plan_revision": null,
+    "plan": null,
+    "plan_error": null
+  },
+  "partial": {
+    "schema": "sca-preview-state-2",
+    "server_instance_id": "server-a",
+    "workspace_id": "workspace-1",
+    "notebook_key": "pair.py",
+    "activation_epoch": 1,
+    "kernel_epoch": 1,
+    "transport_seq": 5,
+    "model_publish_id": 3,
+    "model_source": "kernel",
+    "publish_status": "partial",
+    "publish_reason": "a cell failed: the model before it is shown",
+    "binding_id": null,
+    "binding_status": "display_only",
+    "plan_status": "waiting",
+    "plan_revision": null,
+    "plan": null,
+    "plan_error": null
+  },
+  "invalid_plan": {
+    "schema": "sca-preview-state-2",
+    "server_instance_id": "server-a",
+    "workspace_id": "workspace-1",
+    "notebook_key": "pair.py",
+    "activation_epoch": 1,
+    "kernel_epoch": 1,
+    "transport_seq": 7,
+    "model_publish_id": 4,
+    "model_source": "kernel",
+    "publish_status": "complete",
+    "publish_reason": null,
+    "binding_id": "server-a:1.1.4",
+    "binding_status": "ready",
+    "plan_status": "invalid",
+    "plan_revision": null,
+    "plan": null,
+    "plan_error": {
+      "code": "unknown-path",
+      "message": "step 1 ('move-lid'), path cover: no occurrence has this path",
+      "step_index": 0,
+      "step_id": "move-lid",
+      "path": [
+        "cover"
+      ]
+    }
+  }
+}

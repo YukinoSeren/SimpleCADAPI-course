@@ -203,7 +203,7 @@ class ServerSendsPagesWhatTheyLackTest(unittest.TestCase):
         scene = scene_of(scad.make_box_rsolid(10, 10, 10))
         state.set_preview(P.encode_preview(scene))
         nodes, keys, data = state.scene_nodes, state.latest_keys, state.latest_preview_bytes
-        self.assertEqual(state._model, (nodes, keys, data))
+        self.assertEqual(state._model, (nodes, keys, data, {}))  # (no header fields beyond parts and nodes)
         self.assertEqual(keys, frozenset(scene.parts))
 
     def test_the_signing_of_a_publish_is_handed_out_once(self) -> None:
