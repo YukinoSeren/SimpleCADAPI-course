@@ -116,6 +116,9 @@ class NotebookRun:
     """One report per cell, in notebook order."""
     dependencies: frozenset[Path]
     """Files outside the cells this run depends on (see :mod:`.deps`)."""
+    reads: frozenset[str] = frozenset()
+    """The names the cells read (:func:`~.projection.product_reads`): with ``values`` it finds the product the way the
+    run does (:func:`~.projection.find_product`), also for a run that did not project one (``product=False``)."""
 
     @property
     def definition(self) -> Definition:
@@ -364,6 +367,7 @@ def _run(
         values=values,
         cells=reports,
         dependencies=dependencies,
+        reads=read,
     )
 
 
