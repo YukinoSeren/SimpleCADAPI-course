@@ -285,8 +285,10 @@ export class SceneView {
     const perPixel = 2 * scale / (bounds.height * camera.projectionMatrix.elements[5]);
     this.raycaster.params.Line.threshold = perPixel * 5;
     this.raycaster.params.Points.threshold = perPixel * 8;
-    const positionVisible = (hit: THREE.Intersection, point = hit.point) =>
-      this.measurementPositionVisible?.(hit.object.userData.nodeId as string, point) ?? true;
+    const positionVisible = (hit: THREE.Intersection, point = hit.point) => {
+      const nodeId: unknown = hit.object.userData.nodeId;
+      return typeof nodeId === 'string' && (this.measurementPositionVisible?.(nodeId, point) ?? true);
+    };
     const meshIsVisible = (hit: THREE.Intersection) =>
       hit.object instanceof THREE.Mesh && hit.object.userData.pickable !== false &&
       this.isEffectivelyVisible(hit.object) && positionVisible(hit);

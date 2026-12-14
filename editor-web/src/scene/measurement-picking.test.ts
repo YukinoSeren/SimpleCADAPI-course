@@ -69,6 +69,21 @@ describe("measurement viewport", () => {
     expect(query().map((c) => c.entityId)).toEqual(["bottom"]);
   });
 
+  it("keeps untagged meshes out of measurement visibility and occlusion checks", () => {
+    const { view, cursor } = testView();
+    const helper = new THREE.Mesh(new THREE.PlaneGeometry(0.05, 0.05));
+    helper.position.z = 0.01;
+    view.engine.modelRoot.add(helper);
+    const visible = vi.fn(() => true);
+    view.measurementPositionVisible = visible;
+
+    const candidates = measurementCandidates(view.pickMeasurementCandidates(cursor), emptyMeasurementSelection());
+
+    expect(candidates.map((candidate) => candidate.entityId)).toEqual(["top", "shoulder"]);
+    expect(visible).toHaveBeenCalledWith("node/plate", expect.any(THREE.Vector3));
+    expect(visible).not.toHaveBeenCalledWith(undefined, expect.anything());
+  });
+
   it("hands geometry, blank and sketch clicks to the active inspection tool once and restores ordinary routing on exit", () => {
     const { view, cursor } = testView();
     const receiver = vi.fn();
