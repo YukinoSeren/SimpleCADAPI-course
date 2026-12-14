@@ -8,12 +8,13 @@ revision says "same model" across kernel restarts, server restarts and machines;
   :func:`.deps.local_modules` finds them), the notebooks it runs with a literal ``use("...")`` and, recursively, what
   those import and run, and every notebook's ``[tool.simplecadapi] inputs``.  Each file is named by its path relative
   to a root (the workspace) and digested (SHA-256 of its bytes);
-* the notebook is then **run once without the cell cache**, and what the run reports it depended on (local modules,
+* the notebook is then **run once without the cell cache**, with the values the editor saved for it and the given
+  overrides applied as the editor kernel applies them (``run_notebook(saved=True)``), and what the run reports it depended on (local modules,
   ``use`` children and theirs: :attr:`.runner.NotebookRun.dependencies`) must lie inside the manifest; the manifest
   is digested again after the run and must not have changed;
 * the **revision** digests, in canonical JSON: the notebook's logical id and path, the manifest (paths, roles,
-  digests), the effective parameter values (the values the editor saved for each notebook of the chain, and the
-  run's overrides), the SDK and contract versions, and the model the run produced (every occurrence's path,
+  digests), the parameters as that same run held them (the saved values, the overrides, and each parameter's value
+  read back from the run, so the parameters and the geometry come from one run), the SDK and contract versions, and the model the run produced (every occurrence's path,
   definition and placement, and the geometry-interface fingerprint of every definition's solid).  A dependency edit
   changes the revision even when the geometry is the same.
 
@@ -23,7 +24,8 @@ the last bit of some coordinates depending on whether it was built in this proce
 built by a worker process, and a BRep round trip is not idempotent, so a byte digest would give one model several
 revisions.
 
-A model is **unverifiable** (no revision is given, with the reasons) when the manifest cannot be complete: a ``use``
+A model is **unverifiable** (no revision is given, with the reasons) when the notebook itself is missing or has no
+valid ``[tool.simplecadapi]`` table, or when the manifest cannot be complete: a ``use``
 with a computed path, a dynamic import (``importlib``, ``__import__``, ``runpy``), a file outside the root or missing,
 a dependency the run reported that is not declared, a file that changed during the run, a run that failed or made no
 product, an override that is not plain data, or an SDK whose version cannot be told.  Reads a notebook makes with
@@ -87,7 +89,8 @@ class SourceManifest:
 
     root: Path
     notebook: str
-    notebook_id: str
+    notebook_id: str | None
+    """``None`` when the notebook itself is missing or not a SimpleCAD notebook (see ``problems``)."""
     files: tuple[ManifestFile, ...]
     """Sorted by path; a file listed once with the first role found (a notebook before a module before an input)."""
     notebooks: tuple[str, ...]
@@ -154,19 +157,35 @@ def dynamic_imports(source: str) -> list[str]:
     return found
 
 
+def _entry_config(notebook: Path) -> tuple[NotebookConfig | None, str]:
+    """The notebook's config, or ``None`` and why not."""
+    if not notebook.is_file():
+        return None, "the notebook does not exist (or is not a file)"
+    try:
+        config = read_notebook_config(notebook)
+    except ValueError as error:  # NotebookConfigError: a [tool.simplecadapi] table that does not check out
+        return None, f"the notebook's [tool.simplecadapi] table is not valid ({error})"
+    if config is None:
+        return None, "not a SimpleCAD notebook (its script header has no [tool.simplecadapi] table)"
+    return config, ""
+
+
 def declared_manifest(notebook: str | Path, root: str | Path | None = None) -> SourceManifest:
     """The declared manifest of *notebook*, relative to *root* (default: the notebook's directory).
 
-    Never raises for a notebook that is not fully declarable: what is wrong is listed in ``problems``.
+    Never raises for a notebook that is not fully declarable, the notebook itself included (missing, or without a
+    valid ``[tool.simplecadapi]`` table): what is wrong is listed in ``problems``.
     """
     notebook = Path(notebook).resolve()
     root_path = Path(root).resolve() if root is not None else notebook.parent
     problems: list[Problem] = []
     roles: dict[Path, Role] = {}
     chain: list[str] = []
-    first = read_notebook_config(notebook)
+    entry = _relative(root_path, notebook) or notebook.as_posix()
+    first, why = _entry_config(notebook)
     if first is None:
-        raise ValueError(f"{notebook}: not a SimpleCAD notebook (no [tool.simplecadapi] table)")
+        code = "missing" if not notebook.is_file() else "not-a-notebook"
+        return SourceManifest(root_path, entry, None, (), (), (Problem(code, why, entry),))
 
     def add(path: Path, role: Role) -> None:
         resolved = path.resolve()
@@ -181,9 +200,10 @@ def declared_manifest(notebook: str | Path, root: str | Path | None = None) -> S
             continue
         seen.add(current)
         relative = _relative(root_path, current) or current.as_posix()
-        config: NotebookConfig | None = first if current == notebook else read_notebook_config(current)
+        config, why = (first, "") if current == notebook else _entry_config(current)
         if config is None:
-            problems.append(Problem("not-a-notebook", "a used file is not a SimpleCAD notebook", relative))
+            code = "missing" if not current.is_file() else "not-a-notebook"
+            problems.append(Problem(code, f"a used notebook: {why}", relative))
             continue
         chain.append(relative)
         add(current, "notebook")
@@ -228,7 +248,7 @@ def declared_manifest(notebook: str | Path, root: str | Path | None = None) -> S
     files.sort(key=lambda entry: entry.path)
     return SourceManifest(
         root=root_path,
-        notebook=_relative(root_path, notebook) or notebook.as_posix(),
+        notebook=entry,
         notebook_id=first.id,
         files=tuple(files),
         notebooks=tuple(chain),
@@ -318,18 +338,36 @@ def software_versions() -> dict[str, Any]:
     return {"generator": dict(generator_profile()), "marimo": marimo.__version__, "contract": REVISION_VERSION}
 
 
-def effective_parameters(manifest: SourceManifest, overrides: Mapping[str, Any] | None) -> dict[str, Any]:
-    """The values the editor saved for each notebook of the chain, and the run's overrides."""
-    from .params import read_saved_params
+def _plain_value(value: Any) -> Any:
+    """A parameter's value as data: a ``scad.var`` is its value (its default), anything else as it is."""
+    from simplecadapi._cpp import Var
 
-    saved: dict[str, Any] = {}
-    for relative in manifest.notebooks:
-        config = read_notebook_config(manifest.root / relative)
-        if config is not None:
-            values = read_saved_params(config)
-            if values:
-                saved[relative] = dict(sorted(values.items()))
-    return {"saved": saved, "overrides": dict(sorted((overrides or {}).items()))}
+    return float(value.default) if isinstance(value, Var) else value
+
+
+def effective_parameters(
+    config: NotebookConfig, values: Mapping[str, Any], overrides: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    """The parameters of the run that built the model, read back from that run.
+
+    ``saved``: the values the editor saved for the notebook (the run applied them, as the editor kernel does);
+    ``overrides``: the run's overrides; ``values``: what each parameter, saved name and override held after the run,
+    which is what the model was built from.  ``use`` children take no saved values, in the editor either, so only the
+    notebook's own are listed.
+    """
+    from .params import list_parameters, read_saved_params
+
+    saved = read_saved_params(config)
+    try:
+        declared = {spec.name for spec in list_parameters(config.path)}
+    except OSError:
+        declared = set()
+    names = declared | saved.keys() | set(overrides or {})
+    return {
+        "saved": dict(sorted(saved.items())),
+        "overrides": dict(sorted((overrides or {}).items())),
+        "values": {name: _plain_value(values[name]) for name in sorted(names) if name in values},
+    }
 
 
 def model_revision(
@@ -337,31 +375,34 @@ def model_revision(
     *,
     root: str | Path | None = None,
     overrides: Mapping[str, Any] | None = None,
-    run: Any = None,
 ) -> ModelRevision:
     """Check *notebook*'s declared inputs against a run of it and give its stable revision.
 
-    *run* is a :class:`~.runner.NotebookRun` already made of it; by default the notebook is run here, without the
-    cell cache and without projecting a durable definition (the revision is of the model the notebook builds, as the
-    editor shows it; an assembly of inline parts has no durable definition and still has a model).  See the module
-    docstring for when a model is unverifiable.
+    The notebook is run here, once, with the values the editor saved for it and *overrides* applied the way the
+    editor kernel applies them, without the cell cache and without projecting a durable definition (the revision is
+    of the model the notebook builds, as the editor shows it; an assembly of inline parts has no durable definition
+    and still has a model).  The parameters digested are read back from that same run, so the revision and the
+    geometry cannot disagree.  A run made elsewhere is never reused: whether it took the same inputs and parameters
+    cannot be told from it.  See the module docstring for when a model is unverifiable.
     """
     before = declared_manifest(notebook, root)
+    if before.notebook_id is None:  # the notebook itself is missing or not one: nothing to run
+        return ModelRevision("unverifiable", None, before, before.problems)
     problems = list(before.problems)
     if overrides and not _plain(dict(overrides)):
         problems.append(Problem("override", "an override is not plain data: it cannot be digested"))
     versions = software_versions()
     if versions["generator"].get("simplecadapi_version") == _UNKNOWN_VERSION:
         problems.append(Problem("sdk-version", "the SimpleCAD SDK's version cannot be told (no package metadata)"))
-    if run is None:
-        from .runner import run_notebook
+    from .runner import run_notebook
 
-        try:
-            run = run_notebook(Path(notebook), overrides=dict(overrides or {}), cache=False, product=False)
-        except Exception as error:  # noqa: BLE001 (any failure of the user's notebook makes the model unverifiable)
-            problems.append(Problem("run-failed", f"{type(error).__name__}: {error}"))
-            run = None
+    try:
+        run = run_notebook(Path(notebook), overrides=dict(overrides or {}), cache=False, product=False, saved=True)
+    except Exception as error:  # noqa: BLE001 (any failure of the user's notebook makes the model unverifiable)
+        problems.append(Problem("run-failed", f"{type(error).__name__}: {error}"))
+        run = None
     model: dict[str, Any] | None = None
+    parameters: dict[str, Any] | None = None
     if run is not None:
         declared = before.paths()
         for path in sorted(run.dependencies):
@@ -373,7 +414,7 @@ def model_revision(
         from .projection import ProductNotFoundError, find_product
 
         try:
-            product = run.product if run.product is not None else find_product(run.config, run.values, run.reads)
+            product = find_product(run.config, run.values, run.reads)
         except ProductNotFoundError as error:
             problems.append(Problem("no-product", f"the run made no product ({error})"))
         else:
@@ -381,6 +422,9 @@ def model_revision(
                 model = model_digest(product)
             except ValueError as error:
                 problems.append(Problem("model", str(error)))
+        parameters = effective_parameters(run.config, run.values, overrides)
+        if not _plain(parameters["values"]):
+            problems.append(Problem("override", "a parameter's value is not plain data: it cannot be digested"))
     after = declared_manifest(notebook, root)
     if after.files != before.files:
         was = {f.path: f for f in before.files}
@@ -395,7 +439,7 @@ def model_revision(
         "notebook_id": before.notebook_id,
         "notebook": before.notebook,
         "files": [{"path": f.path, "role": f.role, "sha256": f.sha256} for f in before.files],
-        "parameters": effective_parameters(before, overrides),
+        "parameters": parameters,
         "software": versions,
         "model": model,
     }

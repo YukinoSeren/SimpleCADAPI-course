@@ -69,6 +69,7 @@ def gap_notebook(extra: str = "", body: str = "") -> str:
 
 @app.cell
 def _():
+    # ---- params ----
     gap = 3.0
     return (gap,)
 
@@ -101,6 +102,26 @@ def cold(notebook: Path) -> dict:
     if not reply.stdout:
         raise AssertionError(reply.stderr[-2000:])
     return json.loads(reply.stdout)
+
+
+def cli(notebook: Path) -> tuple[int, dict]:
+    """The CLI's exit status and JSON reply for *notebook* (which need not exist)."""
+    reply = subprocess.run(
+        [sys.executable, "-m", "simplecadapi.runtime.provenance", str(notebook)],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=600,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)},
+    )
+    if not reply.stdout:
+        raise AssertionError(reply.stderr[-2000:])
+    return reply.returncode, json.loads(reply.stdout)
+
+
+def lid_origin(result) -> list[float]:
+    """Where a revision's model put the lid of a gap or pair notebook."""
+    return next(o["placement"]["origin"] for o in result.payload["model"]["occurrences"] if o["path"] == ["lid"])
 
 
 class Workspace(unittest.TestCase):
@@ -199,15 +220,55 @@ class RevisionTest(Workspace):
         self.assertEqual((plain.status, moved.status), ("verified", "verified"))
         self.assertNotEqual(plain.payload["model"], moved.payload["model"])
         self.assertNotEqual(plain.revision, moved.revision)
-        occurrences = {tuple(o["path"]): o["placement"]["origin"] for o in moved.payload["model"]["occurrences"]}
-        self.assertEqual(occurrences, {("base",): [0.0, 0.0, 0.0], ("lid",): [4.0, 0.0, 0.0]})
+        self.assertEqual(lid_origin(moved), [4.0, 0.0, 0.0])
+        self.assertEqual(moved.payload["parameters"], {"saved": {}, "overrides": {"gap": 4.0}, "values": {"gap": 4.0}})
+        self.assertEqual(model_revision(notebook, overrides={"gap": object()}).problems[0].code, "override")
+
+    def test_a_saved_value_other_than_the_default_builds_the_model_it_signs(self) -> None:
+        # the reviewer's case: the default gap is 3 mm, the editor saved 4 mm
+        notebook = self.write("gap.py", gap_notebook())
+        default = model_revision(notebook)
+        self.assertEqual((lid_origin(default), default.payload["parameters"]["values"]), ([3.0, 0.0, 0.0], {"gap": 3.0}))
         config = read_notebook_config(notebook)
         assert config is not None
-        write_saved_params(config, {"gap": 3.0})  # what the editor saves
+        write_saved_params(config, {"gap": 4.0})  # what the editor saves
         saved = model_revision(notebook)
-        self.assertEqual(saved.payload["parameters"]["saved"], {"gap.py": {"gap": 3.0}})
-        self.assertNotEqual(saved.revision, plain.revision)
-        self.assertEqual(model_revision(notebook, overrides={"gap": object()}).problems[0].code, "override")
+        self.assertEqual(saved.status, "verified", saved.problems)
+        self.assertEqual(lid_origin(saved), [4.0, 0.0, 0.0])  # the run took the saved value...
+        self.assertEqual(saved.payload["parameters"], {"saved": {"gap": 4.0}, "overrides": {}, "values": {"gap": 4.0}})
+        self.assertNotEqual(saved.revision, default.revision)  # ...and the revision says so
+        # the same parameters and geometry reached by an override give the same model, but not the same revision:
+        # where the value came from is part of what the record was made against
+        overridden = model_revision(notebook, overrides={"gap": 4.0})
+        self.assertEqual(overridden.payload["model"], saved.payload["model"])
+        self.assertEqual(overridden.payload["parameters"]["values"], {"gap": 4.0})
+        # an override wins over a saved value, as in the editor
+        both = model_revision(notebook, overrides={"gap": 5.0})
+        self.assertEqual((lid_origin(both), both.payload["parameters"]["values"]), ([5.0, 0.0, 0.0], {"gap": 5.0}))
+
+    def test_a_run_made_elsewhere_cannot_be_passed_in(self) -> None:
+        # the reviewer's other case: a 3 mm run passed with overrides={"gap": 4.0} gave a verified 4 mm revision.  The
+        # revision now makes its own run, with the parameters it digests; there is no way to hand it another one.
+        from simplecadapi.runtime.runner import run_notebook
+
+        notebook = self.write("gap.py", gap_notebook())
+        stale = run_notebook(notebook, cache=False, product=False)
+        with self.assertRaises(TypeError):
+            model_revision(notebook, overrides={"gap": 4.0}, run=stale)  # type: ignore[call-arg]
+        fresh = model_revision(notebook, overrides={"gap": 4.0})
+        self.assertEqual((lid_origin(fresh), fresh.payload["parameters"]["values"]), ([4.0, 0.0, 0.0], {"gap": 4.0}))
+
+    def test_a_headless_run_takes_saved_values_only_when_asked_and_never_with_the_cache(self) -> None:
+        from simplecadapi.runtime.runner import run_notebook
+
+        notebook = self.write("gap.py", gap_notebook())
+        config = read_notebook_config(notebook)
+        assert config is not None
+        write_saved_params(config, {"gap": 4.0})
+        self.assertEqual(run_notebook(notebook, cache=False, product=False).values["gap"], 3.0)
+        self.assertEqual(run_notebook(notebook, cache=False, product=False, saved=True).values["gap"], 4.0)
+        with self.assertRaises(ValueError):
+            run_notebook(notebook, saved=True)
 
     def test_a_declared_input_is_digested_and_an_undeclared_one_refuses_the_proof(self) -> None:
         reads = (
@@ -255,6 +316,39 @@ class RevisionTest(Workspace):
         self.assertEqual([p.code for p in model_revision(failing).problems], ["run-failed"])
         empty = self.write("empty.py", HEADER.format(id="empty", extra="") + "\n\n@app.cell\ndef _():\n    x = 1\n    return (x,)\n")
         self.assertEqual([p.code for p in model_revision(empty).problems], ["no-product"])
+
+
+class EntryTest(Workspace):
+    def entries(self) -> dict[str, Path]:
+        return {
+            "missing": self.root / "missing.py",
+            "not-a-notebook": self.write("invalid.py", "x = 1\n"),
+            "bad-table": self.write("bad.py", '# /// script\n# [tool.simplecadapi]\n# kind = "nonsense"\n# ///\nx = 1\n'),
+        }
+
+    def test_a_missing_or_invalid_notebook_is_unverifiable_not_an_exception(self) -> None:
+        expected = {"missing": "missing", "not-a-notebook": "not-a-notebook", "bad-table": "not-a-notebook"}
+        for name, path in self.entries().items():
+            with self.subTest(name):
+                result = model_revision(path)
+                self.assertEqual((result.status, result.revision), ("unverifiable", None))
+                self.assertEqual([(p.code, p.file) for p in result.problems], [(expected[name], path.name)])
+                self.assertIsNone(result.manifest.notebook_id)
+                self.assertEqual(result.to_wire()["model_revision"], None)
+                self.assertEqual(declared_manifest(path).problems, result.problems)
+
+    def test_the_cli_prints_the_same_refusal_and_exits_non_zero(self) -> None:
+        for name, path in self.entries().items():
+            with self.subTest(name):
+                code, reply = cli(path)
+                self.assertEqual(code, 1)
+                self.assertEqual((reply["status"], reply["model_revision"]), ("unverifiable", None))
+                self.assertEqual(reply["problems"], [p.to_wire() for p in model_revision(path).problems])
+
+    def test_a_used_notebook_that_is_missing_is_named(self) -> None:
+        result = model_revision(self.write("top.py", gap_notebook(body='    _child = scad.use("gone.py")\n')))
+        self.assertEqual(result.status, "unverifiable")
+        self.assertIn(("missing", "gone.py"), [(p.code, p.file) for p in result.problems])
 
 
 class RecordGateTest(Workspace):
