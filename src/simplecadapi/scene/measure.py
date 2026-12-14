@@ -204,7 +204,7 @@ def _plane_measurements(
         "mm",
         math.dist(left_point, right_point),
         (left.anchor("first", left_point), right.anchor("second", right_point)),
-        approximate=angle > 0,
+        approximate=angle > 1e-12,  # Ignore floating-point noise in plane normals.
     )
     return gap, angle_item
 

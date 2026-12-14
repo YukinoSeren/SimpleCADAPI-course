@@ -173,10 +173,17 @@ def _rotate_x(angle, origin=(0, 0, 0)):
 
 
 @pytest.mark.parametrize(
-    "angle,has_gap",
-    [(30.0, False), (0.00005, True), (0.0001, True), (0.00010000001, False), (0.0002, False)],
+    "angle,has_gap,approximate",
+    [
+        (30.0, False, False),
+        (1e-13, True, False),
+        (0.00005, True, True),
+        (0.0001, True, True),
+        (0.00010000001, False, False),
+        (0.0002, False, False),
+    ],
 )
-def test_planar_angles_and_unrounded_parallel_threshold(angle, has_gap):
+def test_planar_angles_and_unrounded_parallel_threshold(angle, has_gap, approximate):
     model = BRepModel.from_shape(box((-2, -1, -1), (4, 2, 1)))
     first = _face(model, "lower", 0)
     second = replace(first, occurrence_key="upper", placement=_rotate_x(angle, (0, 0, 8)))
@@ -186,7 +193,7 @@ def test_planar_angles_and_unrounded_parallel_threshold(angle, has_gap):
         assert ("parallel_plane_distance" in {item.id for item in items}) is has_gap
         if has_gap:
             gap = _measurement(items, "parallel_plane_distance", 8, "mm")
-            assert gap.approximate
+            assert gap.approximate is approximate
             points = {a.occurrence_key: a.point_mm for a in gap.anchors}
             assert points["lower"][2] == pytest.approx(0)
             _, y, z = points["upper"]
