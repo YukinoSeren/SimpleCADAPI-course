@@ -139,6 +139,7 @@ def run_notebook(
     through: int | None = None,
     product: bool = True,
     timeout: float | None = None,
+    saved: bool = False,
 ) -> NotebookRun:
     """Run the notebook at *path* and project its product.
 
@@ -154,6 +155,13 @@ def run_notebook(
     ``product=False`` the run does not look for the notebook's product at
     all.  *timeout* (seconds) fails the run with :class:`TimeoutError` when
     it takes longer; ``None`` (the default) runs unbounded.
+
+    ``saved=True`` applies the values the editor saved for this notebook
+    (:func:`~.params.apply_saved_params`) as the editor kernel does: each
+    replaces its variable when the defining cell finishes, and an override
+    wins over it.  ``use`` children still take only their overrides, as in
+    the editor.  It needs ``cache=False``: the digests of a headless run's
+    cell cache do not cover saved values.
     """
 
     config = read_notebook_config(path)
@@ -164,6 +172,8 @@ def run_notebook(
         )
     if id is not None:
         config = replace(config, id=validate_logical_id(id, "/run/id"))
+    if saved and cache:
+        raise ValueError("saved=True needs cache=False: the cell cache's digests do not cover saved values")
     values = dict(overrides or {})
 
     def run() -> NotebookRun:
@@ -174,7 +184,7 @@ def run_notebook(
         # module shares (lazy.py's record shows its file name, "lazy", which
         # is not the logger's name).
         with suppress_warnings_logs("marimo"), exclusive(config, enabled=cache):
-            return _run(config, values, cache=cache, through=through, product=product)
+            return _run(config, values, cache=cache, through=through, product=product, saved=saved)
 
     # marimo keeps its runtime context per thread, and a notebook run needs
     # one of its own; a run started from a cell (``use``) gets a thread.
@@ -229,6 +239,7 @@ def _run(
     cache: bool,
     through: int | None = None,
     product: bool = True,
+    saved: bool = False,
 ) -> NotebookRun:
     started = time.perf_counter()
     given = dict(overrides)  # (``overrides`` becomes the run's values below)
@@ -272,7 +283,7 @@ def _run(
     with isolated_recording(), _importable(config.directory), recording_dependencies() as used:
         glbls: MutableGlobals | None = None
         try:
-            glbls = _execute(internal, scope, overrides, progress, cell_cache)
+            glbls = _execute(internal, scope, overrides, progress, cell_cache, saved=saved)
         except MarimoRescheduleError:
             # A cell reads a value the cache could not restore, and the
             # script runner cannot reschedule the cell that makes it.
@@ -297,7 +308,7 @@ def _run(
                 cell_cache = CellCache(internal.graph, root, lambda cell: digests.digest(cell.cell_id))
                 progress = _Progress()
                 try:
-                    glbls = _execute(internal, scope, overrides, progress, cell_cache)
+                    glbls = _execute(internal, scope, overrides, progress, cell_cache, saved=saved)
                 except MarimoRescheduleError:
                     glbls = None
                 finally:
@@ -306,7 +317,7 @@ def _run(
             if glbls is None or _holds_stub(glbls, ordered):
                 # Still unusable: run every cell again, without the cache.
                 progress = _Progress()
-                glbls = _execute(internal, scope, overrides, progress)
+                glbls = _execute(internal, scope, overrides, progress, saved=saved)
                 restored = set()
 
     values = {
@@ -407,8 +418,10 @@ def _execute(
     overrides: dict[str, Any],
     progress: _Progress,
     cell_cache: CellCache | None = None,
+    *,
+    saved: bool = False,
 ) -> MutableGlobals:
-    glbls = {**_run_setup(internal, scope, progress), **overrides}
+    glbls = {**_run_setup(internal, scope, progress, saved=saved), **overrides}
     runner = AppScriptRunner(internal, str(scope.config.path), glbls)
     # The runner takes neither an executor nor lifecycles; its evaluator is
     # built in __init__ and first used by run().  The progress lifecycle
@@ -416,13 +429,13 @@ def _execute(
     lifecycles: list[ExecutionLifecycle] = [progress]
     if cell_cache is not None:
         lifecycles.insert(0, cell_cache)
-    runner._evaluator = Evaluator(SimpleCadExecutor(scope), lifecycles)
+    runner._evaluator = Evaluator(SimpleCadExecutor(scope, saved=saved), lifecycles)
     _, glbls = runner.run()
     return glbls
 
 
 def _run_setup(
-    internal: InternalApp, scope: NotebookScope, progress: _Progress
+    internal: InternalApp, scope: NotebookScope, progress: _Progress, *, saved: bool = False
 ) -> dict[str, Any]:
     """Run the setup cell (``with app.setup:``) and return its variables.
 
@@ -435,7 +448,7 @@ def _run_setup(
     if setup is None:
         return {}
     glbls: dict[str, Any] = {"__name__": "__main__"}
-    result = Evaluator(SimpleCadExecutor(scope), [progress]).evaluate_sync(setup, glbls)
+    result = Evaluator(SimpleCadExecutor(scope, saved=saved), [progress]).evaluate_sync(setup, glbls)
     error = result.exception
     if isinstance(error, MarimoRuntimeException) and error.__cause__ is not None:
         # As the script runner does: raise the cell's own exception.

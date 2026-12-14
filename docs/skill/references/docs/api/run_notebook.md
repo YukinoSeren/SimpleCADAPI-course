@@ -3,7 +3,7 @@
 ## API Definition
 
 ```python
-def run_notebook(path: str | Path, *, id: str | None = None, overrides: Mapping[str, Any] | None = None, cache: bool = True, through: int | None = None, product: bool = True, timeout: float | None = None) -> NotebookRun
+def run_notebook(path: str | Path, *, id: str | None = None, overrides: Mapping[str, Any] | None = None, cache: bool = True, through: int | None = None, product: bool = True, timeout: float | None = None, saved: bool = False) -> NotebookRun
 ```
 
 *Source: runtime/runner.py*
@@ -28,3 +28,10 @@ validation of a stage the tail does not have to exist for.  With
 ``product=False`` the run does not look for the notebook's product at
 all.  *timeout* (seconds) fails the run with :class:`TimeoutError` when
 it takes longer; ``None`` (the default) runs unbounded.
+
+``saved=True`` applies the values the editor saved for this notebook
+(:func:`~.params.apply_saved_params`) as the editor kernel does: each
+replaces its variable when the defining cell finishes, and an override
+wins over it.  ``use`` children still take only their overrides, as in
+the editor.  It needs ``cache=False``: the digests of a headless run's
+cell cache do not cover saved values.
