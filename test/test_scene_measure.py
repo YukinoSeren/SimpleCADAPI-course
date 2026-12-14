@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import math
 from dataclasses import replace
+from importlib.util import module_from_spec, spec_from_file_location
+from pathlib import Path
 
 import pytest
 
-from examples.course_measurement.baselines import box, build_baselines
 from simplecadapi._cpp.occt.BRep import BRep_Tool
 from simplecadapi._cpp.occt.BRepAdaptor import BRepAdaptor_Curve
 from simplecadapi._cpp.occt.BRepBuilderAPI import (
@@ -23,6 +24,14 @@ from simplecadapi.inspect.brep.model import BRepModel
 from simplecadapi.scene import measure
 from simplecadapi.scene.measure import MeasurementEntity, measure_entities
 from simplecadapi.scene.transforms import compose_rigid_transforms
+
+_BASELINES_FILE = Path(__file__).resolve().parents[1] / "examples" / "course_measurement" / "baselines.py"
+_BASELINES_SPEC = spec_from_file_location("course_measurement_baselines", _BASELINES_FILE)
+assert _BASELINES_SPEC is not None and _BASELINES_SPEC.loader is not None
+_baselines = module_from_spec(_BASELINES_SPEC)
+_BASELINES_SPEC.loader.exec_module(_baselines)
+box = _baselines.box
+build_baselines = _baselines.build_baselines
 
 
 @pytest.fixture(scope="module")

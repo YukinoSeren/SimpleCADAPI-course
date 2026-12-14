@@ -9,10 +9,15 @@ import marimo
 app = marimo.App()
 
 with app.setup:
+    from pathlib import Path
+    from runpy import run_path
+
     import marimo as mo
-    from examples.course_measurement.baselines import build_baselines
+
     from simplecadapi._cpp._native import _from_occt as wrap_solid
     from simplecadapi.inspect.brep.model import BRepModel
+
+    build_baselines = run_path(str(Path(__file__).resolve().with_name("baselines.py")))["build_baselines"]
 
 
 @app.cell
