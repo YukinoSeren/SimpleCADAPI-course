@@ -27,7 +27,7 @@ import { strFromU8 } from 'fflate';
 import { DEFAULT_BASE_COLOR, CAD_EDGE_LINE_WIDTH, cadPointToGltf, disposeObject, materialFor, placementMatrix } from '../cad-three';
 import { PALETTES, type SceneTheme, type ScenePalette } from '../theme';
 import type { PackageFiles } from '../product-package';
-import type { UnbatchReason } from '../../lib/inspection-contracts';
+import type { DisplayMatrixChangeEvent, InspectionDisplayMatrices, UnbatchReason } from '../../lib/inspection-contracts';
 import { parsePreviewParts, type PreviewData, type PreviewPart } from '../../lib/preview';
 import { LOD_LEVELS, cappedLevel, levelFor, mmPerPixel } from '../lod';
 import { accelerate, release } from '../bvh';
@@ -36,6 +36,7 @@ import { installProjectionSwitch, isOrthographic } from '../camera-projection';
 import { GroundGrid } from '../ground-grid';
 import type { Entity, EntitySidecar, FaceGroup, SceneManifest, SceneNode, Vec3 } from '../scene2';
 import { snapshotPixels } from './snapshot-pixels';
+import { DisplayMatrices, type DisplayMatrixUpdate } from './display-matrices';
 
 /** Render layers: faces (0, default) go through lighting + AO; edges (1) and
  * annotation overlays (2) composite AFTER the AO pass so their color is
@@ -175,7 +176,7 @@ export function occludedByAO<M extends THREE.Material>(material: M): M {
   return material;
 }
 
-export class BRepRenderer {
+export class BRepRenderer implements InspectionDisplayMatrices {
   readonly host: HTMLElement;
   readonly threeScene: THREE.Scene;
   readonly camera: THREE.PerspectiveCamera;
@@ -228,6 +229,8 @@ export class BRepRenderer {
   private instanced: THREE.Object3D[] = [];
   private readonly unbatchReasons = new Map<UnbatchReason, ReadonlySet<string>>();
   private readonly beforeRenderListeners = new Set<() => void>();
+  /** Assembled and display matrices of the nodes on screen (see display-matrices.ts). */
+  private readonly poses = new DisplayMatrices();
   private sceneRevision = 0;
   private previewEdgeMaterial: LineMaterial | null = null;
   private geometryListeners = new Set<() => void>();
@@ -658,7 +661,7 @@ export class BRepRenderer {
     if (!sceneBytes) throw new Error('scene.json is missing from the scene files');
     const manifest = JSON.parse(strFromU8(sceneBytes)) as SceneManifest;
     if (manifest.schema_version !== '2.0' && manifest.schema_version !== 're-mode-source-1') throw new Error(`unsupported scene schema: ${manifest.schema_version}`);
-    this.clearScene();
+    this.clearSceneObjects();
     this.files = files;
     this.manifest = manifest;
     const nodesByParent = new Map<string | null, SceneNode[]>();
@@ -682,7 +685,12 @@ export class BRepRenderer {
         await build(object, node.node_id);
       }
     };
-    await build(this.modelRoot, null);
+    try {
+      await build(this.modelRoot, null);
+    } finally {
+      // the nodes built so far are what is on screen, a failed load included
+      this.publishScenePoses();
+    }
     this.setVertexCloudsVisible(false);
     // Re-frame only on the FIRST load; watched reloads (Studio live view,
     // agent artifact iterations) must keep the user's camera pose and zoom.
@@ -695,7 +703,8 @@ export class BRepRenderer {
    * feature-graph payloads entirely). Camera pose is preserved on reloads. */
   loadLiveGeometry(payload: LiveGeometryPayload): void {
     const hadScene = this.modelRoot.children.length > 0;
-    this.clearScene();
+    this.clearSceneObjects();
+    this.publishScenePoses();
     this.files = {};
     this.manifest = null;
     const group = new THREE.Group();
@@ -870,12 +879,67 @@ export class BRepRenderer {
     if (this.unbatchReasons.delete(reason)) this.rebuildInstances();
   }
 
+  // -- assembled and display matrices (E-03) ---------------------------------------------------------
+
+  /** Display nodes away from (or back at) their assembled pose.  Each matrix is the node's display matrix in
+   * modelRoot-local glTF metres, e.g. `displayMatrix(assembled, offset)` from explode-pose.ts (E-01); a matrix equal to the
+   * assembled one puts the node back.  All or nothing: an unknown node or a matrix that is not a finite invertible affine
+   * pose throws and changes nothing.  In one call, in this order: the node objects and their world matrices, the
+   * batches (a displaced node leaves its batch), a repaint, then `onDisplayMatrixChanged` listeners, so whatever they
+   * update (clipping planes, layers, picks) shows in the same frame as the new pose.  Animations call this once per
+   * frame with the absolute pose of that frame, e.g. from an `onBeforeRender` listener. */
+  setNodeDisplayMatrices(matrices: ReadonlyMap<string, THREE.Matrix4>): void {
+    this.publishPoses(this.poses.set(matrices));
+  }
+
+  /** Every node back at its assembled pose; listeners get a full reset (`nodeIds: []`).  Nothing happens when no node
+   * was displaced. */
+  resetNodeDisplayMatrices(): void {
+    this.publishPoses(this.poses.reset());
+  }
+
+  getNodeDisplayMatrix(nodeId: string): THREE.Matrix4 | null {
+    return this.poses.display(nodeId);
+  }
+
+  getNodeAssembledMatrix(nodeId: string): THREE.Matrix4 | null {
+    return this.poses.assembled(nodeId);
+  }
+
+  /** Bumped by every change of a display matrix and every scene replacement (hits and frame snapshots carry it). */
+  get poseRevision(): number {
+    return this.poses.poseRevision;
+  }
+
+  /** Called synchronously after display matrices change (see setNodeDisplayMatrices) and after a scene loads or clears
+   * (`nodeIds: []`).  Returns the unsubscribe function. */
+  onDisplayMatrixChanged(listener: (event: DisplayMatrixChangeEvent) => void): () => void {
+    return this.poses.onChanged(listener);
+  }
+
+  private publishPoses(update: DisplayMatrixUpdate | null): void {
+    if (!update) return;
+    const reasoned = new Set<string>();
+    for (const nodeIds of this.unbatchReasons.values()) for (const nodeId of nodeIds) reasoned.add(nodeId);
+    // a node unbatched for a reason (e.g. the whole plan, registered up front) keeps its draw: no regrouping per frame
+    if (update.displacementChanged.some((nodeId) => !reasoned.has(nodeId))) this.rebuildInstances();
+    this.needsRender = true;
+    this.poses.emit(update.event);
+  }
+
+  /** The nodes now on screen are at their assembled poses: tell the listeners (a full reset). */
+  private publishScenePoses(): void {
+    this.poses.emit(this.poses.capture(this.nodeObjects, this.modelRoot).event);
+  }
+
   /** Draw the parts several nodes share instanced: per part and colour one instanced mesh of its faces, per part one
    * batch of its edges.  The nodes stay (picks, highlights and visibility work on them as on any node); their own faces
    * and edges are just not drawn.  Built again when the nodes, their visibility or the parts' geometry change. */
   private rebuildInstances(): void {
     this.dropInstances();
-    const unbatched = new Set<string>();
+    // a node displayed away from its assembled pose is drawn on its own whatever the reasons say: a batch would draw it
+    // where it was
+    const unbatched = new Set<string>(this.poses.displaced);
     for (const nodeIds of this.unbatchReasons.values()) {
       for (const nodeId of nodeIds) unbatched.add(nodeId);
     }
@@ -1005,7 +1069,7 @@ private buildPreviewPart(part: PreviewPart): BuiltPart {
     // What is on screen is a preview: its nodes go and its parts stay, so the parts this one shares are not built
     // again (building a part's edge lines is most of the time a preview takes to show).  Anything else goes whole.
     if (this.previewSidecars.size > 0) this.clearPreviewNodes();
-    else this.clearScene();
+    else this.clearSceneObjects();
     this.files = {};
     const nodes: SceneNode[] = [];
     const built = this.previewBuilt;
@@ -1084,10 +1148,12 @@ private buildPreviewPart(part: PreviewPart): BuiltPart {
     }
     // a part kept from the last preview keeps its level of detail (and its arrays at that level)
     for (const [key, part] of preview.parts) if (!this.previewParts.has(key)) this.previewParts.set(key, part);
+    this.poses.capture(this.nodeObjects, this.modelRoot);
     this.rebuildInstances();
     this.scheduleLod();
     this.manifest = { schema_version: '2.0', nodes } as unknown as SceneManifest;
     this.setVertexCloudsVisible(false);
+    this.poses.emit({ nodeIds: [], poseRevision: this.poses.poseRevision });
     if (!hadScene) this.pendingFrame = true;
     this.resize();
   }
@@ -1204,6 +1270,7 @@ private buildPreviewPart(part: PreviewPart): BuiltPart {
   /** Drop a preview's nodes and keep its parts' geometry (see :meth:`loadPreview`). */
   private clearPreviewNodes(): void {
     this.sceneRevision++;
+    this.poses.clear();
     this.dropInstances();
     while (this.modelRoot.children.length) {
       const child = this.modelRoot.children[0];
@@ -1218,8 +1285,15 @@ private buildPreviewPart(part: PreviewPart): BuiltPart {
     this.files = null;
   }
 
+  /** Remove the scene; display-matrix listeners hear of it as a full reset. */
   clearScene(): void {
+    this.clearSceneObjects();
+    this.publishScenePoses();
+  }
+
+  private clearSceneObjects(): void {
     this.sceneRevision++;
+    this.poses.clear();
     this.dropInstances();
     this.unbatchReasons.clear();
     this.previewParts.clear();
@@ -1450,7 +1524,8 @@ private buildPreviewPart(part: PreviewPart): BuiltPart {
     this.observer.disconnect();
     this.beforeRenderListeners.clear();
     this.renderer.setAnimationLoop(null);
-    this.clearScene();
+    this.poses.clearListeners();
+    this.clearSceneObjects();
     this.ground.dispose();
     this.gizmoScene.traverse((object) => {
       const mesh = object as THREE.Mesh;
