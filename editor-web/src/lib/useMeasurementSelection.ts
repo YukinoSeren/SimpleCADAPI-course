@@ -6,6 +6,18 @@ import {
   type MeasurementCandidate, type MeasurementFilter, type MeasurementSelection,
 } from "./measure-selection";
 
+export function handleMeasurementEscape(
+  event: Pick<KeyboardEvent, "key" | "defaultPrevented" | "target" | "preventDefault" | "stopImmediatePropagation">,
+  dismiss: () => void,
+): void {
+  if (event.key !== "Escape" || event.defaultPrevented) return;
+  const target = event.target as Element | null;
+  if (target?.closest?.("input, textarea, select, [contenteditable]:not([contenteditable=false]), .cm-editor, [role=dialog]")) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  dismiss();
+}
+
 export function useMeasurementSelection(
   viewRef: RefObject<SceneView | null>, sceneVersion: number, blocked: boolean,
 ) {
@@ -67,13 +79,10 @@ export function useMeasurementSelection(
         setHover((prior) => prior && hit && measurementKey(prior) === measurementKey(hit) ? prior : hit);
       });
     };
-    const key = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented) return;
-      event.preventDefault();
-      event.stopImmediatePropagation();
+    const key = (event: KeyboardEvent) => handleMeasurementEscape(event, () => {
       if (current.current.choices.length) cancelChoices();
       else stop();
-    };
+    });
     view.setInspectionTool((event) => {
       const candidates = query(event);
       update(commitMeasurementClick(current.current, candidates));
