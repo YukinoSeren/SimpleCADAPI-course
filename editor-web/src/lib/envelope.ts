@@ -30,6 +30,7 @@ type Handler = (envelope: Envelope) => void;
 export class EnvelopeSocket {
   private ws: WebSocket | null = null;
   private handlers = new Map<string, Set<Handler>>();
+  private connectionListeners = new Set<(open: boolean) => void>();
   private backoffMs = 500;
   private closed = false;
 
@@ -45,6 +46,16 @@ export class EnvelopeSocket {
     return () => set!.delete(handler);
   }
 
+  /** Hear when the stream opens and when it is lost (a page must not trust what it holds while it is closed). */
+  onConnection(listener: (open: boolean) => void): () => void {
+    this.connectionListeners.add(listener);
+    return () => this.connectionListeners.delete(listener);
+  }
+
+  private tellConnection(open: boolean): void {
+    for (const listener of [...this.connectionListeners]) listener(open);
+  }
+
   connect(): void {
     this.closed = false;
     const ws = new WebSocket(this.url);
@@ -52,6 +63,7 @@ export class EnvelopeSocket {
     this.ws = ws;
     ws.onopen = () => {
       this.backoffMs = 500;
+      this.tellConnection(true);
     };
     ws.onmessage = (event) => {
       let envelope: Envelope | null;
@@ -71,6 +83,7 @@ export class EnvelopeSocket {
       if (anySet) for (const handler of anySet) handler(envelope);
     };
     ws.onclose = () => {
+      this.tellConnection(false);
       if (this.closed) return;
       // Kernel/server restarts must transparently re-attach the UI.
       setTimeout(() => this.connect(), this.backoffMs);
