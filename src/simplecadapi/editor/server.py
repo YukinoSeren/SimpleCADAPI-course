@@ -608,7 +608,7 @@ class WorkspaceState:
         self._plan_stamp = stamp
         with self.publish.lock:
             current = self.publish.current
-            if not current.queryable or self.scene_nodes is None:
+            if not current.bound or self.scene_nodes is None:
                 return  # no model to check it against: the next accepted publish checks it
             composite = self.publish.set_plan(current.binding_id, self._plan_state(self.scene_nodes))
             if composite is not None:
@@ -1072,6 +1072,24 @@ class WorkspaceState:
                 self.hub.broadcast_bytes(preview_frame(envelope, self.latest_preview_bytes))
         else:
             self.hub.broadcast(envelope)
+
+    def confirm_binding(self, binding_id: str) -> bool:
+        """The binding *binding_id* was confirmed queryable (E-02c: the kernel's native instance resolver answered for
+        it): exact queries may run on it once a page shows its model.  False, and nothing changes, when it is not the
+        current pending binding (see :meth:`PublishState.confirm_binding`)."""
+        with self.publish.lock:
+            composite = self.publish.confirm_binding(binding_id)
+            if composite is not None:
+                self.emit_state(composite)
+        return composite is not None
+
+    def revoke_binding(self, binding_id: str, reason: str) -> bool:
+        """The binding *binding_id* cannot be queried: its model stays on screen, display only."""
+        with self.publish.lock:
+            composite = self.publish.revoke_binding(binding_id, reason)
+            if composite is not None:
+                self.emit_state(composite)
+        return composite is not None
 
     def emit_state(self, composite: Composite) -> None:
         """Tell the pages the publish state changed while the model bytes did not (a failure, a new kernel, a plan)."""

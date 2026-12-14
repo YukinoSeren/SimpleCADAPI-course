@@ -237,9 +237,12 @@ class PublishStateTest(unittest.TestCase):
         attempt = publish.begin()
         assert attempt is not None
         first = publish.accept(attempt, partial=False, plan=PlanState("absent"))
+        self.assertEqual((first.binding_status, first.bound, first.queryable), ("pending", True, False))
+        ready = publish.confirm_binding(first.binding_id)
+        assert ready is not None
+        self.assertTrue(ready.queryable)
         again = publish.accept(attempt, partial=False, plan=PlanState("absent"))
-        self.assertTrue(first.queryable)
-        self.assertEqual(first.binding_id, again.binding_id)
+        self.assertEqual((again.binding_id, again.binding_status), (first.binding_id, "ready"))  # the resend keeps both
         self.assertEqual(first.model_publish_id, again.model_publish_id)
         self.assertGreater(again.transport_seq, first.transport_seq)
         newer = publish.begin()
@@ -247,6 +250,31 @@ class PublishStateTest(unittest.TestCase):
         self.assertFalse(publish.is_current(attempt))
         second = publish.accept(newer, partial=False, plan=PlanState("absent"))
         self.assertNotEqual(second.binding_id, first.binding_id)  # a new publish is a new binding, same mesh or not
+
+    def test_a_binding_is_queryable_only_once_that_same_binding_is_confirmed(self) -> None:
+        publish = PublishState("srv", "ws")
+        publish.activate("a.py")
+        publish.adopt_kernel(has_model=False)
+        first = publish.accept(publish.begin(), partial=False, plan=PlanState("absent"))
+        self.assertFalse(first.queryable)  # complete and shown, but nobody confirmed it can be queried
+        self.assertIsNone(publish.confirm_binding("other-srv:1.1.1"))  # another server instance's binding
+        self.assertIsNone(publish.confirm_binding("srv:1.1.2"))  # an attempt that is not the current one
+        second = publish.accept(publish.begin(), partial=False, plan=PlanState("absent"))
+        self.assertIsNone(publish.confirm_binding(first.binding_id))  # a confirmation of the older binding, late
+        self.assertEqual(publish.current, second)
+        ready = publish.confirm_binding(second.binding_id)
+        assert ready is not None
+        self.assertEqual((ready.binding_status, ready.queryable, ready.binding_id), ("ready", True, second.binding_id))
+        self.assertGreater(ready.transport_seq, second.transport_seq)
+        self.assertIsNone(publish.confirm_binding(second.binding_id))  # confirmed already: no new state
+        revoked = publish.revoke_binding(second.binding_id, "the instance resolver refused it")
+        assert revoked is not None
+        self.assertEqual((revoked.binding_status, revoked.binding_id, revoked.queryable), ("display_only", None, False))
+        self.assertIsNone(publish.confirm_binding(second.binding_id))  # revoked: a late confirmation changes nothing
+        third = publish.accept(publish.begin(), partial=False, plan=PlanState("absent"))
+        publish.kernel_lost("restarting")
+        publish.adopt_kernel(has_model=True)
+        self.assertIsNone(publish.confirm_binding(third.binding_id))  # the kernel that made it is gone
 
     def test_an_ordinary_rebuild_keeps_the_binding_until_its_outcome(self) -> None:
         publish = PublishState("srv", "ws")
@@ -332,8 +360,15 @@ class PublishOverRealRoutesTest(ServerCase):
                 (state["server_instance_id"], state["activation_epoch"], state["kernel_epoch"], state["model_publish_id"]),
                 (self.state.instance, 1, 1, 1),
             )
-            self.assertEqual((state["publish_status"], state["binding_status"]), ("complete", "ready"))
-            self.assertEqual(state["binding_id"], f"{self.state.instance}:1.1.1")
+            self.assertEqual((delta["state"]["publish_status"], delta["state"]["binding_status"]), ("complete", "pending"))
+            self.assertEqual(delta["state"]["binding_id"], f"{self.state.instance}:1.1.1")
+            # the confirmation (a test double here; E-02c's instance resolver in the editor) is one state frame
+            self.assertTrue(self.state.confirm_binding(delta["state"]["binding_id"]))
+            confirmed, nothing = page.next_of("preview.state")
+            self.assertIsNone(nothing)
+            state = confirmed["state"]
+            self.assertEqual((state["binding_status"], state["binding_id"]), ("ready", delta["state"]["binding_id"]))
+            self.assertGreater(state["transport_seq"], delta["state"]["transport_seq"])
             self.assertEqual(header_of(data)["root"], {"kind": "assembly", "id": "pair"})
             socket.send_json({"type": "preview.resync"})
             resync, whole = page.next_of("preview")
@@ -389,7 +424,8 @@ class PublishOverRealRoutesTest(ServerCase):
         urls = self.kernel.posted_urls
         self.assertEqual([url.rsplit("=", 1)[-1] for url in urls], ["1.1.1", "1.1.2", "1.1.2"])
         self.assertEqual(self.state.publish.current.model_publish_id, 2)
-        self.assertTrue(self.state.publish.current.queryable)
+        self.assertEqual(self.state.publish.current.binding_status, "pending")
+        self.assertTrue(self.state.publish.current.bound)
 
     def test_posts_of_an_older_attempt_kernel_or_activation_change_nothing(self) -> None:
         self.open()
@@ -432,7 +468,7 @@ class PublishOverRealRoutesTest(ServerCase):
             self.kernel.raise_on_publish = None
             self.settle()
             recovered, _ = page.next_of("preview")
-        self.assertEqual((recovered["state"]["publish_status"], recovered["state"]["binding_status"]), ("complete", "ready"))
+        self.assertEqual((recovered["state"]["publish_status"], recovered["state"]["binding_status"]), ("complete", "pending"))
         self.kernel.scene = None
         self.settle()
         with self.page() as socket:  # a page joining after a failure gets the picture with the current state
@@ -440,6 +476,23 @@ class PublishOverRealRoutesTest(ServerCase):
         self.assertIsNotNone(data)
         self.assertEqual((replay["transport"], replay["state"]["publish_status"]), ("replay", "no_product"))
         self.assertEqual(replay["state"]["binding_status"], "display_only")
+
+    def test_only_a_confirmation_of_the_current_binding_makes_it_queryable(self) -> None:
+        self.open()
+        with self.page() as socket:
+            page = Page(socket)
+            self.settle()
+            first, _ = page.next_of("preview")
+            self.assertFalse(self.state.publish.current.queryable)
+            self.settle()  # a new publish before the first was confirmed
+            second, _ = page.next_of("preview")
+            self.assertFalse(self.state.confirm_binding(first["state"]["binding_id"]))  # late: nothing is sent
+            self.assertFalse(self.state.publish.current.queryable)
+            self.assertTrue(self.state.confirm_binding(second["state"]["binding_id"]))
+            confirmed, _ = page.next_of("preview.state")
+        self.assertEqual((confirmed["state"]["binding_id"], confirmed["state"]["binding_status"]), (second["state"]["binding_id"], "ready"))
+        self.assertTrue(self.state.publish.current.queryable)
+        self.assertEqual(self.client.get("/api/preview/state").json(), confirmed["state"])
 
     def test_a_partial_model_is_shown_but_not_bound(self) -> None:
         self.open()
@@ -564,7 +617,11 @@ def fixture_states() -> dict[str, dict]:
     plan = PlanState(outcome.status, outcome.revision, outcome.plan.to_wire(), None)
     publish = PublishState("server-a", "workspace-1")
     states = {"opened": publish.activate("pair.py").to_wire(), "kernel": publish.adopt_kernel(has_model=False).to_wire()}
-    states["bound"] = publish.accept(publish.begin(), partial=False, plan=plan).to_wire()
+    pending = publish.accept(publish.begin(), partial=False, plan=plan)
+    states["pending"] = pending.to_wire()
+    bound = publish.confirm_binding(pending.binding_id)
+    assert bound is not None
+    states["bound"] = bound.to_wire()
     failed = publish.finish(publish.begin(), "no_product", "ProductNotFoundError: pair.py: no product yet")
     assert failed is not None
     states["failed"] = failed.to_wire()

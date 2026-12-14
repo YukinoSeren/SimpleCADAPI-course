@@ -12,10 +12,13 @@ publish, and of ``simplecadapi/contracts/inspection-http-1.schema.json``).  It s
   model before a failing cell), ``no_product``, ``failed``, ``unknown`` (the server cannot tell whether it was
   accepted) or ``waiting`` (nothing yet in this kernel epoch).
 * the binding: ``binding_id`` names the accepted complete model of the current kernel, new for every accepted attempt
-  even when the geometry is the same.  ``binding_status`` is ``ready`` only for it; a picture from the disk cache, a
+  even when the geometry is the same.  It starts ``pending``: the model is complete and shown, but nobody has yet
+  confirmed that it can be queried.  It becomes ``ready`` only when :meth:`PublishState.confirm_binding` is called
+  with that same id (E-02c calls it when the kernel's native instance resolver answers for the binding; until then a
+  binding stays ``pending``), and :meth:`PublishState.revoke_binding` drops it.  A picture from the disk cache, a
   partial model or a model of an older kernel is ``display_only``; nothing is ``none``.  Exact queries (measure,
   section) are allowed only on a ``ready`` binding of a ``complete`` publish, and a page also waits until its viewport
-  shows that same model.  (E-02c attaches the kernel's instance resolver to the binding.)
+  shows that same model.
 * the plan: ``plan_status`` (``absent``, ``ready``, ``invalid``, or ``waiting`` while there is no ready binding),
   ``plan_revision`` and the resolved plan or its error.  A plan change does not change the model.
 * ``transport_seq``: one counter per server instance, raised by every new state.  A page applies a state only if its
@@ -37,7 +40,7 @@ from typing import Any, Literal
 SCHEMA = "sca-preview-state-2"
 
 PublishStatus = Literal["waiting", "complete", "partial", "no_product", "failed", "unknown"]
-BindingStatus = Literal["none", "display_only", "ready"]
+BindingStatus = Literal["none", "display_only", "pending", "ready"]
 PlanStatus = Literal["waiting", "absent", "ready", "invalid"]
 ModelSource = Literal["none", "cache", "kernel", "external"]
 
@@ -67,6 +70,11 @@ class Composite:
     plan_revision: str | None = None
     plan: Mapping[str, Any] | None = field(default=None, compare=False)
     plan_error: Mapping[str, Any] | None = field(default=None, compare=False)
+
+    @property
+    def bound(self) -> bool:
+        """Whether this is a complete model of the current kernel with a binding, confirmed or not."""
+        return self.publish_status == "complete" and self.binding_status in ("pending", "ready") and self.binding_id is not None
 
     @property
     def queryable(self) -> bool:
@@ -259,8 +267,9 @@ class PublishState:
     def accept(self, attempt: Attempt | None, *, partial: bool, plan: PlanState) -> Composite:
         """The server took the model of *attempt* (``None``: a POST with no token, from a tool and not a settle).
 
-        A complete model of the current attempt gets a binding (a resend of the same attempt keeps it); a partial model
-        or a model nobody asked for is display only.  The caller holds :attr:`lock` and has checked :meth:`is_current`.
+        A complete model of the current attempt gets a ``pending`` binding (a resend of the same attempt keeps the
+        binding and whether it was confirmed); a partial model or a model nobody asked for is display only.  The caller
+        holds :attr:`lock` and has checked :meth:`is_current`.
         """
         with self.lock:
             if attempt is None:
@@ -272,6 +281,7 @@ class PublishState:
                     binding_status="display_only",
                     **_plan_fields(_WAITING_PLAN),
                 )
+            resend = self._accepted == attempt
             self._accepted = attempt
             if partial:
                 return self._commit(
@@ -283,14 +293,44 @@ class PublishState:
                     binding_status="display_only",
                     **_plan_fields(_WAITING_PLAN),
                 )
+            binding_id = f"{self._current.server_instance_id}:{attempt.token}"
+            kept = resend and self._current.binding_id == binding_id and self._current.bound
             return self._commit(
                 model_source="kernel",
                 model_publish_id=attempt.publish_id,
                 publish_status="complete",
                 publish_reason=None,
-                binding_id=f"{self._current.server_instance_id}:{attempt.token}",
-                binding_status="ready",
+                binding_id=binding_id,
+                binding_status=self._current.binding_status if kept else "pending",
                 **_plan_fields(plan),
+            )
+
+    def confirm_binding(self, binding_id: str) -> Composite | None:
+        """The binding *binding_id* was confirmed queryable: it becomes ``ready``.
+
+        ``None`` (nothing changes) unless it is the current binding and still ``pending``: a confirmation of an older
+        attempt, kernel, activation or server instance, or one that arrives after the binding was revoked, is dropped.
+        """
+        with self.lock:
+            current = self._current
+            if current.binding_id != binding_id or current.binding_status != "pending" or not current.bound:
+                return None
+            return self._commit(binding_status="ready")
+
+    def revoke_binding(self, binding_id: str, reason: str) -> Composite | None:
+        """The binding *binding_id* cannot be queried after all: the model stays on screen, display only.
+
+        ``None`` unless it is the current binding (pending or ready).
+        """
+        with self.lock:
+            current = self._current
+            if current.binding_id != binding_id or not current.bound:
+                return None
+            return self._commit(
+                publish_reason=reason,
+                binding_id=None,
+                binding_status="display_only",
+                **_plan_fields(_WAITING_PLAN),
             )
 
     def finish(self, attempt: Attempt | None, status: PublishStatus, reason: str | None) -> Composite | None:
@@ -321,7 +361,7 @@ class PublishState:
         """
         with self.lock:
             current = self._current
-            if not current.queryable or current.binding_id != binding_id:
+            if not current.bound or current.binding_id != binding_id:
                 return None
             if (current.plan_status, current.plan_revision, current.plan_error) == (plan.status, plan.revision, plan.error):
                 return None
