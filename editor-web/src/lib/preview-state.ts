@@ -5,8 +5,13 @@
  * reloading, so an `unchanged` model still moves the state on.
  *
  * Exact queries (measure, section) are allowed only when three things hold for the same model: the server took a
- * complete publish, its binding is ready, and this viewport shows that model.  A lost connection, a state of an older
- * transport sequence, a new kernel or a new activation all close the gate until those hold again.
+ * complete publish, its binding was confirmed queryable (`ready`, not only `pending`), and this viewport shows that
+ * model.  A lost connection, a state of an older transport sequence, a new kernel or a new activation all close the
+ * gate until those hold again.
+ *
+ * A page takes states only from the server instance the current connection's `hello` announced: a frame of an older
+ * connection or of another server process (one that was restarted, or one still answering through a proxy) is
+ * dropped, whatever its counters say, because counters of different instances cannot be compared.
  */
 
 import { parseResolvedPlan, type Checked, type ResolvedExplodePlan } from '@/lib/explode-steps';
@@ -14,7 +19,7 @@ import { parseResolvedPlan, type Checked, type ResolvedExplodePlan } from '@/lib
 export const PREVIEW_STATE_SCHEMA = 'sca-preview-state-2';
 
 export type PublishStatus = 'waiting' | 'complete' | 'partial' | 'no_product' | 'failed' | 'unknown';
-export type BindingStatus = 'none' | 'display_only' | 'ready';
+export type BindingStatus = 'none' | 'display_only' | 'pending' | 'ready';
 export type PlanStatus = 'waiting' | 'absent' | 'ready' | 'invalid';
 export type ModelSource = 'none' | 'cache' | 'kernel' | 'external';
 export type PlanError = { code: string; message: string; stepIndex?: number; stepId?: string; path?: readonly string[] };
@@ -40,7 +45,7 @@ export type PreviewState = {
 };
 
 const PUBLISH: readonly PublishStatus[] = ['waiting', 'complete', 'partial', 'no_product', 'failed', 'unknown'];
-const BINDING: readonly BindingStatus[] = ['none', 'display_only', 'ready'];
+const BINDING: readonly BindingStatus[] = ['none', 'display_only', 'pending', 'ready'];
 const PLAN: readonly PlanStatus[] = ['waiting', 'absent', 'ready', 'invalid'];
 const SOURCE: readonly ModelSource[] = ['none', 'cache', 'kernel', 'external'];
 
@@ -77,8 +82,9 @@ export function parsePreviewState(value: unknown): Checked<PreviewState> {
   if (!oneOf(PUBLISH, v['publish_status'])) return fail('bad publish_status');
   if (!(v['publish_reason'] === null || typeof v['publish_reason'] === 'string')) return fail('bad publish_reason');
   if (!oneOf(BINDING, v['binding_status']) || !isTextOrNull(v['binding_id'])) return fail('bad binding');
-  if ((v['binding_status'] === 'ready') !== (v['binding_id'] !== null)) return fail('a binding id goes with a ready binding, and only with it');
-  if (v['binding_status'] === 'ready' && v['publish_status'] !== 'complete') return fail('only a complete publish is bound');
+  const bound = v['binding_status'] === 'pending' || v['binding_status'] === 'ready';
+  if (bound !== (v['binding_id'] !== null)) return fail('a binding id goes with a pending or ready binding, and only with it');
+  if (bound && v['publish_status'] !== 'complete') return fail('only a complete publish is bound');
   if (!oneOf(PLAN, v['plan_status']) || !isTextOrNull(v['plan_revision'])) return fail('bad plan state');
   const planError = parsePlanError(v['plan_error']);
   if (planError === undefined) return fail('bad plan_error');
@@ -117,9 +123,10 @@ export function parsePreviewState(value: unknown): Checked<PreviewState> {
   };
 }
 
-/** Whether *incoming* may replace *held*: a state of another server instance always may (its counters start over);
- * within one instance an older transport sequence, activation or kernel never does.  The same sequence again (a replay,
- * a resync) is applied: it describes the same model. */
+/** Whether *incoming* may replace *held*: a state of another server instance than *held*'s may (its counters start
+ * over; the store has already checked that the current connection announced that instance); within one instance an
+ * older transport sequence, activation or kernel never does.  The same sequence again (a replay, a resync) is applied:
+ * it describes the same model. */
 export function isNewerOrSame(held: PreviewState | null, incoming: PreviewState): boolean {
   if (held === null || held.serverInstanceId !== incoming.serverInstanceId) return true;
   if (incoming.transportSeq < held.transportSeq) return false;
@@ -135,20 +142,25 @@ export type InspectionGate =
   | { readonly allowed: true; readonly state: PreviewState }
   | { readonly allowed: false; readonly reason: 'disconnected' | 'no-state' | 'publish' | 'binding' | 'viewport' };
 
-export type Arrival = 'applied' | 'stale' | 'invalid' | 'legacy';
+/** `foreign`: a state of a server instance the current connection did not announce (an older connection's, a
+ * restarted server's), or one that came before the connection's `hello`. */
+export type Arrival = 'applied' | 'stale' | 'foreign' | 'invalid' | 'legacy';
 
 /** The page's applied publish state, what its viewport shows, and the gate for exact queries. */
 export class PreviewStateStore {
   private held: PreviewState | null = null;
   private shown: string | null = null;
   private connected = false;
+  /** The server instance the current connection's `hello` announced; `null` before it, and after the stream closes. */
+  private instance: string | null = null;
   private readonly listeners = new Set<() => void>();
 
   get state(): PreviewState | null {
     return this.held;
   }
 
-  /** Take the `state` of a frame.  `stale`: an older frame, nothing of it may be shown; `legacy`: a server that sends
+  /** Take the `state` of a frame.  `stale` or `foreign`: an older frame, or one of another server instance or
+   * connection: nothing of it may be shown; `legacy`: a server that sends
    * no state (the model is shown, nothing is queryable); `invalid`: a state that does not check out (dropped, the gate
    * closes). */
   receive(raw: unknown): Arrival {
@@ -163,6 +175,7 @@ export class PreviewStateStore {
       this.update(this.held, null);
       return 'invalid';
     }
+    if (parsed.value.serverInstanceId !== this.instance) return 'foreign';
     if (!isNewerOrSame(this.held, parsed.value)) return 'stale';
     this.update(parsed.value, this.shown);
     return 'applied';
@@ -179,16 +192,25 @@ export class PreviewStateStore {
   }
 
   /** The event stream opened or closed.  A closed stream closes the gate, and the viewport must be shown the
-   * replayed model again: what changed while it was closed is unknown. */
+   * replayed model again: what changed while it was closed is unknown.  The announced instance is forgotten with the
+   * stream: the next connection announces its own. */
   setConnected(open: boolean): void {
     this.connected = open;
+    if (!open) this.instance = null;
     this.update(this.held, open ? this.shown : null, true);
+  }
+
+  /** The current connection's `hello` named its server instance (`null`: a server that does not say, whose states
+   * are then all refused).  Only states of this instance are taken until the stream closes. */
+  acceptInstance(instance: string | null): void {
+    this.instance = instance;
+    this.update(this.held, this.shown, true);
   }
 
   gate(): InspectionGate {
     const state = this.held;
     if (!this.connected) return { allowed: false, reason: 'disconnected' };
-    if (state === null) return { allowed: false, reason: 'no-state' };
+    if (state === null || state.serverInstanceId !== this.instance) return { allowed: false, reason: 'no-state' };
     if (state.publishStatus !== 'complete') return { allowed: false, reason: 'publish' };
     if (state.bindingStatus !== 'ready' || state.bindingId === null) return { allowed: false, reason: 'binding' };
     if (this.shown !== modelKeyOf(state)) return { allowed: false, reason: 'viewport' };

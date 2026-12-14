@@ -321,6 +321,8 @@ export function App() {
       });
 
     socket.on("hello", (envelope) => {
+      // the server instance whose publish states this connection takes (lib/preview-state.ts)
+      previewState.acceptInstance(typeof envelope["server_instance_id"] === "string" ? envelope["server_instance_id"] : null);
       setNotebook((envelope["notebook"] as string) ?? null);
       setCurrentPath((envelope["path"] as string) ?? null);
       // an empty workspace: the way forward is the workspace tab's "new"
@@ -429,8 +431,10 @@ export function App() {
 
     socket.on("preview", (envelope) => {
       // The publish state first, before anything decides that the bytes need no reload: an unchanged model still moves
-      // it on.  A frame older than the state this page holds (another activation, kernel or attempt) is not shown.
-      if (previewState.receive(envelope["state"]) === "stale") return;
+      // it on.  A frame older than the state this page holds (another activation, kernel or attempt), or of a server
+      // instance this connection's hello did not announce, is not shown.
+      const arrival = previewState.receive(envelope["state"]);
+      if (arrival === "stale" || arrival === "foreign") return;
       const applied = previewState.state;
       setLoading(null);
       const shown = hasModel.current;

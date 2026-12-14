@@ -66,6 +66,8 @@ export class EnvelopeSocket {
       this.tellConnection(true);
     };
     ws.onmessage = (event) => {
+      // a socket this one replaced may still deliver what it had buffered: none of it is about the current connection
+      if (this.ws !== ws) return;
       let envelope: Envelope | null;
       if (event.data instanceof ArrayBuffer) {
         envelope = decodeFrame(event.data);
@@ -83,6 +85,7 @@ export class EnvelopeSocket {
       if (anySet) for (const handler of anySet) handler(envelope);
     };
     ws.onclose = () => {
+      if (this.ws !== ws) return; // an older socket closing late: the current one is unaffected
       this.tellConnection(false);
       if (this.closed) return;
       // Kernel/server restarts must transparently re-attach the UI.

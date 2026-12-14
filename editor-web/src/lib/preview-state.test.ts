@@ -17,6 +17,8 @@ describe("the state the server sends (fixture made by the server's own code)", (
     for (const name of Object.keys(fixture) as (keyof typeof fixture)[]) expect(parsePreviewState(wire(name)).ok, name).toBe(true);
     const bound = state("bound");
     expect([bound.publishStatus, bound.bindingStatus, bound.planStatus]).toEqual(["complete", "ready", "ready"]);
+    const pending = state("pending");
+    expect([pending.publishStatus, pending.bindingStatus, pending.bindingId]).toEqual(["complete", "pending", bound.bindingId]);
     expect(bound.plan?.leaves).toEqual([["lid"]]);
     expect(bound.plan?.steps[0].offsetsMm).toEqual([[20, 0, 0]]);
     expect(state("invalid_plan").planError).toEqual({
@@ -36,6 +38,8 @@ describe("the state the server sends (fixture made by the server's own code)", (
     ["a binding id without a ready binding", { binding_status: "display_only" }],
     ["a ready binding without an id", { binding_id: null }],
     ["a ready binding of a partial publish", { publish_status: "partial" }],
+    ["a pending binding without an id", { binding_status: "pending", binding_id: null }],
+    ["a pending binding of a failed publish", { binding_status: "pending", publish_status: "failed" }],
     ["a plan whose revision differs", { plan_revision: "sha256:other" }],
     ["a ready plan that is not one", { plan: { format: "x" } }],
     ["a waiting plan that carries one", { plan_status: "waiting" }],
@@ -65,18 +69,33 @@ describe("ordering", () => {
   });
 });
 
-describe("the gate for exact queries", () => {
-  function connected(): PreviewStateStore {
-    const store = new PreviewStateStore();
-    store.setConnected(true);
-    return store;
-  }
+const SERVER_A = fixture.bound.server_instance_id;
+const BOUND_SEQ = fixture.bound.transport_seq;
 
-  it("opens only for a complete, bound model that the viewport shows", () => {
+/** A page whose connection is open and whose `hello` announced *instance*. */
+function connected(instance: string = SERVER_A): PreviewStateStore {
+  const store = new PreviewStateStore();
+  store.setConnected(true);
+  store.acceptInstance(instance);
+  return store;
+}
+
+describe("the gate for exact queries", () => {
+  it("opens only for a complete model whose binding was confirmed and that the viewport shows", () => {
     const store = connected();
     expect(store.gate()).toEqual({ allowed: false, reason: "no-state" });
     expect(store.receive(wire("kernel"))).toBe("applied");
     expect(store.gate()).toEqual({ allowed: false, reason: "publish" });
+    expect(store.receive(wire("pending"))).toBe("applied");
+    store.viewportApplied(store.state); // the model is on screen...
+    expect(store.gate()).toEqual({ allowed: false, reason: "binding" }); // ...but its binding is not confirmed
+    expect(store.receive(wire("bound"))).toBe("applied"); // the confirmation: one state frame, same model
+    expect(store.gate()).toMatchObject({ allowed: true, state: { bindingId: fixture.bound.binding_id } });
+  });
+
+  it("waits for the viewport when the confirmation comes first", () => {
+    const store = connected();
+    expect(store.receive(wire("pending"))).toBe("applied");
     expect(store.receive(wire("bound"))).toBe("applied");
     expect(store.gate()).toEqual({ allowed: false, reason: "viewport" }); // the bytes are not on screen yet
     store.viewportApplied(store.state);
@@ -111,7 +130,7 @@ describe("the gate for exact queries", () => {
     store.viewportApplied(bound); // a load that finished for the earlier state
     expect(store.gate()).toEqual({ allowed: false, reason: "publish" });
     // the new complete publish: open once its bytes are shown
-    store.receive(wire("bound", { transport_seq: 8, model_publish_id: 9, binding_id: "server-a:1.1.9" }));
+    store.receive(wire("bound", { transport_seq: 8, model_publish_id: 9, binding_id: `${SERVER_A}:1.1.9` }));
     expect(store.gate()).toEqual({ allowed: false, reason: "viewport" });
     store.viewportApplied(store.state);
     expect(store.gate().allowed).toBe(true);
@@ -123,6 +142,8 @@ describe("the gate for exact queries", () => {
     store.viewportApplied(store.state);
     store.setConnected(false);
     store.setConnected(true);
+    expect(store.gate()).toEqual({ allowed: false, reason: "no-state" }); // no hello on this connection yet
+    store.acceptInstance(SERVER_A); // the same server answers again
     expect(store.gate()).toEqual({ allowed: false, reason: "viewport" });
     expect(store.receive(wire("bound"))).toBe("applied"); // the replay: same sequence
     store.viewportApplied(store.state);
@@ -133,13 +154,15 @@ describe("the gate for exact queries", () => {
     const store = connected();
     store.receive(wire("bound"));
     store.viewportApplied(store.state);
-    store.receive(wire("bound", { transport_seq: 4, plan_status: "absent", plan_revision: null, plan: null }));
+    store.receive(wire("bound", { transport_seq: BOUND_SEQ + 1, plan_status: "absent", plan_revision: null, plan: null }));
     expect(store.gate().allowed).toBe(true);
   });
 
   it("a server that sends no state shows its model and allows nothing", () => {
+    // an older server: its hello names no instance, and its preview frames carry no state
     const store = connected();
-    expect(store.receive(undefined)).toBe("legacy");
+    store.acceptInstance(null);
+    expect(store.receive(undefined)).toBe("legacy"); // App.tsx loads the bytes for anything but stale or foreign
     expect(store.gate()).toEqual({ allowed: false, reason: "no-state" });
   });
 
@@ -148,11 +171,65 @@ describe("the gate for exact queries", () => {
     const listener = vi.fn();
     const stop = store.subscribe(listener);
     store.setConnected(true);
+    store.acceptInstance(SERVER_A);
     store.receive(wire("bound"));
     store.viewportApplied(store.state);
-    expect(listener).toHaveBeenCalledTimes(3);
+    expect(listener).toHaveBeenCalledTimes(4);
     stop();
     store.receive(wire("failed"));
-    expect(listener).toHaveBeenCalledTimes(3);
+    expect(listener).toHaveBeenCalledTimes(4);
+  });
+});
+
+describe("the server instance of the current connection", () => {
+  const SERVER_B = "server-b";
+  const ofB = (name: keyof typeof fixture, changes: Wire = {}): Wire =>
+    wire(name, { server_instance_id: SERVER_B, ...changes, ...(fixture[name].binding_id ? { binding_id: `${SERVER_B}:1.1.1` } : {}) });
+
+  it("keeps server B once B's state is taken, whatever a late frame of server A says", () => {
+    // the reviewer's case: B's valid state, then a late frame of A (with a higher sequence than B's)
+    const store = connected(SERVER_A);
+    store.receive(wire("bound"));
+    store.viewportApplied(store.state);
+    store.setConnected(false); // A went away
+    store.setConnected(true);
+    store.acceptInstance(SERVER_B); // the new connection's hello
+    expect(store.receive(ofB("pending", { transport_seq: 1 }))).toBe("applied");
+    expect(store.receive(ofB("bound", { transport_seq: 2 }))).toBe("applied");
+    const b = store.state;
+    store.viewportApplied(b);
+    expect(store.gate()).toMatchObject({ allowed: true, state: { serverInstanceId: SERVER_B } });
+    expect(store.receive(wire("bound", { transport_seq: 100 }))).toBe("foreign"); // A, late
+    expect(store.receive(wire("failed", { transport_seq: 101 }))).toBe("foreign");
+    expect(store.state).toBe(b);
+    expect(store.gate()).toMatchObject({ allowed: true, state: { serverInstanceId: SERVER_B } });
+  });
+
+  it("takes no state before the connection's hello, nor after the stream closed", () => {
+    const store = new PreviewStateStore();
+    store.setConnected(true);
+    expect(store.receive(wire("bound"))).toBe("foreign"); // no hello yet
+    expect(store.state).toBeNull();
+    store.acceptInstance(SERVER_A);
+    expect(store.receive(wire("bound"))).toBe("applied");
+    store.setConnected(false);
+    expect(store.receive(wire("failed"))).toBe("foreign"); // the old socket's last frame
+    expect(store.state?.publishStatus).toBe("complete");
+  });
+
+  it("closes the gate when the next hello announces another instance, until that instance's model is shown", () => {
+    const store = connected(SERVER_A);
+    store.receive(wire("bound"));
+    store.viewportApplied(store.state);
+    store.setConnected(false);
+    store.setConnected(true);
+    store.acceptInstance(SERVER_B);
+    expect(store.gate()).toEqual({ allowed: false, reason: "no-state" }); // A's state is held, B is announced
+  });
+
+  it("refuses every state of a server whose hello names no instance", () => {
+    const store = connected(SERVER_A);
+    store.acceptInstance(null);
+    expect(store.receive(wire("bound"))).toBe("foreign");
   });
 });
