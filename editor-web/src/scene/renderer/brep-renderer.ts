@@ -78,7 +78,7 @@ export type CameraState = {
   fov_deg: number;
   width: number;
   height: number;
-  /** The projection in use when the state was saved. Older records omit it (keep the current projection). */
+  /** The projection in use when the state was saved. Older records omit it (restore as perspective). */
   projection?: CameraProjection;
 };
 

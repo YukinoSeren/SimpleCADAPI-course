@@ -131,7 +131,7 @@ describe('camera state save and restore', () => {
     },
   );
 
-  it('keeps the current projection when the saved record has none', () => {
+  it('restores a record without projection as perspective, even from an orthographic viewport', () => {
     const { camera, view } = harness(true);
     const legacy: CameraState = {
       position: [0, 0, 5],
@@ -144,7 +144,7 @@ describe('camera state save and restore', () => {
 
     view.setCameraState(legacy);
 
-    expect(isOrthographic(camera)).toBe(true);
+    expect(isOrthographic(camera)).toBe(false);
     expect(camera.fov).toBe(42);
   });
 });

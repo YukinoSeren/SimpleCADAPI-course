@@ -469,9 +469,9 @@ export class SceneView {
     return this.engine.getCameraState();
   }
 
-  /** Restore the saved projection (when the record carries one), framing and field of view within the current viewport. */
+  /** Restore the saved projection (a record without one restores as perspective), framing and field of view within the current viewport. */
   setCameraState({ position, target, up, fov_deg, projection }: CameraState): void {
-    if (projection) this.engine.preferProjection(projection === 'orthographic', true);
+    this.engine.preferProjection(projection === 'orthographic', true);
     this.rig.set({
       position: new THREE.Vector3(...position),
       target: new THREE.Vector3(...target),
