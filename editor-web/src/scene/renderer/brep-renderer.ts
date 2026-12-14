@@ -69,6 +69,8 @@ function painterOrder(a: RenderItem, b: RenderItem, back: boolean): number {
   return n(a.groupOrder) - n(b.groupOrder) || n(a.renderOrder) - n(b.renderOrder) || depth || n(a.id) - n(b.id);
 }
 
+export type CameraProjection = 'perspective' | 'orthographic';
+
 export type CameraState = {
   position: Vec3;
   target: Vec3;
@@ -76,6 +78,8 @@ export type CameraState = {
   fov_deg: number;
   width: number;
   height: number;
+  /** The projection in use when the state was saved. Older records omit it (keep the current projection). */
+  projection?: CameraProjection;
 };
 
 export type BRepRendererOptions = {
@@ -1394,6 +1398,7 @@ private buildPreviewPart(part: PreviewPart): BuiltPart {
       fov_deg: this.camera.fov,
       width: Math.round(bounds.width),
       height: Math.round(bounds.height),
+      projection: isOrthographic(this.camera) ? 'orthographic' : 'perspective',
     };
   }
 
