@@ -5,6 +5,7 @@ import type { ParamValue } from "@/components/ParamControl";
 import { Dock } from "@/components/Dock";
 import { FeatureDialog, type DialogRequest } from "@/components/FeatureDialog";
 import { SelectionBar } from "@/components/SelectionBar";
+import { MeasurementSelectionPanel } from "@/components/MeasurementSelectionPanel";
 import { selectionAnchorMm } from "@/lib/selection-anchor";
 import { SketchScene } from "@/components/SketchScene";
 import { CommandBar } from "@/components/CommandBar";
@@ -38,6 +39,8 @@ import * as THREE from "three";
 import { addConnectorFrame, connectorFrameFromFace, setConnectorsCommand, setRef } from "@/lib/assembly";
 import { useAssemblyEditor, useConnectorDraft } from "@/lib/useAssembly";
 import { useInspectionTools } from "@/lib/useInspectionTools";
+import { useMeasurementSelection } from "@/lib/useMeasurementSelection";
+import { activateMeasurement } from "@/lib/measure-selection";
 import { Header } from "@/components/Header";
 import { Inspector } from "@/components/Inspector";
 import { SketchMode, type FaceCheck, type SketchAfter, type SketchSession } from "@/components/sketch/SketchMode";
@@ -1702,11 +1705,26 @@ export function App() {
       })),
     [livePickedSurfaces, gui.state.bodies],
   );
-  /** What the viewport highlights: the picked entities, and the picked surfaces whole. */
-  const viewportHighlights = useMemo(
-    () => [...selection, ...livePickedSurfaces.map((name) => ({ nodeId: SURFACE_NODE_PREFIX + name, entityId: null }))],
-    [selection, livePickedSurfaces],
-  );
+  const placingHole = dialog?.spec.id === "hole";
+  const otherToolActive = !!(placing || drawing || sketching || session || guiBusy || (dialog && !placingHole));
+  const measurement = useMeasurementSelection(viewRef, sceneVersion, otherToolActive || placingHole);
+  const toggleMeasurement = () => {
+    if (measurement.active) {
+      measurement.stop();
+      return;
+    }
+    activateMeasurement({ blocked: otherToolActive || loading !== null, placingHole }, closeDialog, measurement.start);
+  };
+
+  const viewportHighlights = useMemo(() => {
+    if (!measurement.active) {
+      return [...selection, ...livePickedSurfaces.map((name) => ({ nodeId: SURFACE_NODE_PREFIX + name, entityId: null }))];
+    }
+    const chosen = measurement.state.selected;
+    const hover = measurement.hover;
+    if (!hover || chosen.some((hit) => hit.nodeId === hover.nodeId && hit.entityId === hover.entityId)) return chosen;
+    return [...chosen, hover];
+  }, [selection, livePickedSurfaces, measurement.active, measurement.state.selected, measurement.hover]);
   const inspectorPanel = <Inspector selection={selection} sketches={[...inspectedSketches, ...inspectedCurves, ...inspectedSurfaces]} />;
 
   return (
@@ -1780,6 +1798,24 @@ export function App() {
                   onSketchPick={pickSketch}
                   sketching={sketching}
                 />
+                <div className="absolute left-2 top-2 z-10">
+                  <Button size="sm" variant={measurement.active ? "default" : "outline"}
+                    aria-pressed={measurement.active}
+                    disabled={!measurement.active && (otherToolActive || loading !== null)}
+                    onClick={toggleMeasurement}>
+                    {measurement.active ? t("Exit measurement") : t("Measure")}
+                  </Button>
+                  {measurement.active && (
+                    <MeasurementSelectionPanel
+                      state={measurement.state}
+                      onFilter={measurement.filter}
+                      onHover={measurement.setHover}
+                      onChoose={measurement.choose}
+                      onCancelChoices={measurement.cancelChoices}
+                      onClear={measurement.clear}
+                    />
+                  )}
+                </div>
                 <SketchScene
                   viewRef={viewRef}
                   infos={sketchList}
