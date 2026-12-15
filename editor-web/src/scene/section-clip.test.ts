@@ -126,12 +126,19 @@ describe('section-clip plane math and shared boundary', () => {
 });
 
 describe('section-clip material cloning and controller lifecycle', () => {
-  it('clones face material as DoubleSide with frontFacing interior tint and preserves AO mask', () => {
-    const src = new MeshStandardNodeMaterial({ color: new THREE.Color(0.72, 0.75, 0.78), side: THREE.FrontSide });
+  it('clones face material via source.clone() as DoubleSide with frontFacing interior tint, preserving AO mask and extra material fields', () => {
+    const src = new MeshStandardNodeMaterial({
+      color: new THREE.Color(0.72, 0.75, 0.78),
+      side: THREE.FrontSide,
+      flatShading: true,
+      blending: THREE.CustomBlending,
+    });
     const cloned = cloneClippedFaceMaterial(src);
 
     expect(cloned).not.toBe(src);
     expect(cloned.side).toBe(THREE.DoubleSide);
+    expect(cloned.flatShading).toBe(true);
+    expect(cloned.blending).toBe(THREE.CustomBlending);
     expect(cloned.colorNode).toBeTruthy();
     expect(cloned.mrtNode).toBeTruthy();
     expect(cloned.userData.sectionCloned).toBe(true);
@@ -140,7 +147,7 @@ describe('section-clip material cloning and controller lifecycle', () => {
     src.dispose();
   });
 
-  it('clones LineMaterial while preserving edgeDepthBias, resolution, and theme role', () => {
+  it('clones LineMaterial via source.clone() while preserving edgeDepthBias, resolution, and theme role', () => {
     const src = new LineMaterial({ color: '#3a414d', linewidth: 2.4, edgeDepthBias: 0.0004 });
     src.resolution.set(1280, 720);
     src.userData.role = 'edge';
@@ -154,6 +161,47 @@ describe('section-clip material cloning and controller lifecycle', () => {
     expect(cloned.userData.sectionCloned).toBe(true);
     cloned.dispose();
     src.dispose();
+  });
+
+  it('skips cloning entity-overlay materials so deselecting during sectioning does not leak original materials', () => {
+    const R = modelRootWorld();
+    const D = new THREE.Matrix4();
+    const sharedEdge = new LineMaterial({ color: '#3a414d', linewidth: 2.4, edgeDepthBias: 0.0004 });
+    const part = makePartNode('node/root/part', sharedEdge);
+
+    // Attach an existing selection overlay inside the target visual group before clipping.
+    const overlayMat = new THREE.MeshBasicMaterial({ color: '#ff5c5c', transparent: true, opacity: 0.72 });
+    const overlay = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.02, 0.02), overlayMat);
+    overlay.name = 'entity-overlay';
+    part.visualGroup.add(overlay);
+
+    const controller = new SectionClipController();
+    controller.apply({
+      nodeId: 'node/root/part',
+      nodeObject: part.nodeObject,
+      excludedChildren: new Set(),
+      localOriginMm: [0, 0, 10],
+      localNormal: [0, 0, 1],
+      modelRootMatrixWorld: R,
+      nodeDisplayMatrix: D,
+      poseRevision: 1,
+    });
+
+    // Overlay stays inside ClippingGroup (still clipped), but keeps its own unshared material.
+    expect(overlay.parent).toBe(part.visualGroup);
+    expect(part.visualGroup.parent).toBe(controller.clippingGroup);
+    expect(overlay.material).toBe(overlayMat);
+
+    // Simulate SceneView clearing selection while clipped: remove overlay and dispose its material.
+    overlay.parent?.remove(overlay);
+    overlay.geometry.dispose();
+    overlayMat.dispose();
+
+    // Detaching later does not touch the removed overlay and restores part's own materials cleanly.
+    expect(controller.detach()).toBe(true);
+    expect(overlay.parent).toBeNull();
+    expect(part.faces.material).toBe(part.faceMat);
+    expect(part.visualEdges.material).toBe(sharedEdge);
   });
 
   it('attaches ClippingGroup inside target node only, isolates child nodes, updates in place, and restores cleanly on detach', () => {

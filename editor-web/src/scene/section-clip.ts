@@ -124,6 +124,7 @@ function interiorTintFor(base: THREE.Color): THREE.Color {
 
 /**
  * Clone a `MeshStandardNodeMaterial` for the clipped target part:
+ * - uses `source.clone()` so future material fields (`blending`, `flatShading`, maps, etc.) are preserved;
  * - switches to `THREE.DoubleSide` so exposed inner walls render cleanly;
  * - tints backfaces via TSL `frontFacing` so cut cavities read clearly;
  * - preserves the `aoMask` MRT output so GTAO stays aligned with the clipped surface.
@@ -131,51 +132,21 @@ function interiorTintFor(base: THREE.Color): THREE.Color {
 export function cloneClippedFaceMaterial(source: MeshStandardNodeMaterial): MeshStandardNodeMaterial {
   const frontColor = source.color.clone();
   const backColor = interiorTintFor(frontColor);
-  const cloned = new MeshStandardNodeMaterial({
-    color: frontColor,
-    metalness: source.metalness,
-    roughness: source.roughness,
-    side: THREE.DoubleSide,
-    transparent: source.transparent,
-    opacity: source.opacity,
-    depthTest: source.depthTest,
-    depthWrite: source.depthWrite,
-    polygonOffset: source.polygonOffset,
-    polygonOffsetFactor: source.polygonOffsetFactor,
-    polygonOffsetUnits: source.polygonOffsetUnits,
-  });
-  cloned.visible = source.visible;
+  const cloned = source.clone();
+  cloned.side = THREE.DoubleSide;
   cloned.colorNode = select(frontFacing, tslColor(frontColor), tslColor(backColor));
-  // Preserve ambient occlusion mask so GTAO applies cleanly to the clipped faces only.
-  cloned.mrtNode = mrt({ aoMask: float(1) });
+  if (!cloned.mrtNode) cloned.mrtNode = mrt({ aoMask: float(1) });
   cloned.userData = { ...source.userData, sectionCloned: true };
   return cloned;
 }
 
 /**
- * Clone a `LineMaterial` while preserving `edgeDepthBias` (which `Line2NodeMaterial.clone()`
- * would otherwise reset to 0) and `userData.role` (so `setTheme` recolors clipped edges).
+ * Clone a `LineMaterial` via `source.clone()` so `edgeDepthBias`, `userData.role`,
+ * and any future `Line2NodeMaterial` fields stay intact without duplicating constructor args.
  */
 export function cloneClippedEdgeMaterial(source: LineMaterial): LineMaterial {
-  const bias = (source as unknown as { edgeDepthBias?: number }).edgeDepthBias ?? 0;
-  const cloned = new LineMaterial({
-    color: source.color.getHex(),
-    linewidth: source.linewidth,
-    worldUnits: source.worldUnits,
-    transparent: source.transparent,
-    opacity: source.opacity,
-    depthTest: source.depthTest,
-    depthWrite: source.depthWrite,
-    polygonOffset: source.polygonOffset,
-    polygonOffsetFactor: source.polygonOffsetFactor,
-    polygonOffsetUnits: source.polygonOffsetUnits,
-    ...(source.dashed !== undefined ? { dashed: source.dashed } : {}),
-    ...(source.dashSize !== undefined ? { dashSize: source.dashSize } : {}),
-    ...(source.gapSize !== undefined ? { gapSize: source.gapSize } : {}),
-    edgeDepthBias: bias,
-  });
+  const cloned = source.clone();
   cloned.resolution.copy(source.resolution);
-  cloned.visible = source.visible;
   cloned.userData = { ...source.userData, sectionCloned: true };
   return cloned;
 }
@@ -192,6 +163,20 @@ type MaterialOwner = THREE.Object3D & { material: THREE.Material | THREE.Materia
 
 function isMaterialOwner(object: THREE.Object3D): object is MaterialOwner {
   return 'material' in object && Boolean((object as { material?: unknown }).material);
+}
+
+function isInsideEntityOverlay(object: THREE.Object3D, stopAt: THREE.Object3D): boolean {
+  for (let current: THREE.Object3D | null = object; current && current !== stopAt; current = current.parent) {
+    if (current.name === 'entity-overlay') return true;
+  }
+  return false;
+}
+
+function isDescendantOf(object: THREE.Object3D, ancestor: THREE.Object3D): boolean {
+  for (let current: THREE.Object3D | null = object.parent; current; current = current.parent) {
+    if (current === ancestor) return true;
+  }
+  return false;
 }
 
 /**
@@ -329,6 +314,7 @@ export class SectionClipController {
     const ownerNode = this.targetObject;
 
     for (const [owner, original] of this.originalMaterials) {
+      if (!isDescendantOf(owner, this.clipGroup)) continue;
       owner.material = original;
       if (edgeColorToSync) {
         const list = Array.isArray(original) ? original : [original];
@@ -395,7 +381,9 @@ export class SectionClipController {
 
     for (const child of toWrap) {
       child.traverse((object) => {
-        if (!isMaterialOwner(object)) return;
+        // Selection overlays already own unshared materials managed by SceneView/Viewport;
+        // leave them uncloned so deselecting while sectioned disposes them cleanly without leaks.
+        if (!isMaterialOwner(object) || isInsideEntityOverlay(object, this.clipGroup)) return;
         const original = object.material;
         this.originalMaterials.set(object, original);
         if (Array.isArray(original)) {
