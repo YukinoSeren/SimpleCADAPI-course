@@ -37,6 +37,12 @@ import { GroundGrid } from '../ground-grid';
 import type { Entity, EntitySidecar, FaceGroup, SceneManifest, SceneNode, Vec3 } from '../scene2';
 import { snapshotPixels } from './snapshot-pixels';
 import { DisplayMatrices, type DisplayMatrixUpdate } from './display-matrices';
+import {
+  SectionClipController,
+  normalizeLocalSectionPlane,
+  type SectionClipInput,
+  type SectionClipState,
+} from '../section-clip';
 
 /** Render layers: faces (0, default) go through lighting + AO; edges (1) and
  * annotation overlays (2) composite AFTER the AO pass so their color is
@@ -235,6 +241,10 @@ export class BRepRenderer implements InspectionDisplayMatrices {
   private readonly beforeRenderListeners = new Set<() => void>();
   /** Assembled and display matrices of the nodes on screen (see display-matrices.ts). */
   private readonly poses = new DisplayMatrices();
+  /** Single-target section clip controller (S-02). */
+  private readonly sectionClip = new SectionClipController();
+  private pendingSectionRebind: SectionClipInput | null = null;
+  private readonly sectionClipListeners = new Set<(state: SectionClipState | null) => void>();
   private sceneRevision = 0;
   private previewEdgeMaterial: LineMaterial | null = null;
   private geometryListeners = new Set<() => void>();
@@ -928,12 +938,138 @@ export class BRepRenderer implements InspectionDisplayMatrices {
     // a node unbatched for a reason (e.g. the whole plan, registered up front) keeps its draw: no regrouping per frame
     if (update.displacementChanged.some((nodeId) => !reasoned.has(nodeId))) this.rebuildInstances();
     this.needsRender = true;
+    this.syncSectionForPoseUpdate(update.event);
     this.poses.emit(update.event);
   }
 
   /** The nodes now on screen are at their assembled poses: tell the listeners (a full reset). */
   private publishScenePoses(): void {
-    this.poses.emit(this.poses.capture(this.nodeObjects, this.modelRoot).event);
+    const event = this.poses.capture(this.nodeObjects, this.modelRoot).event;
+    this.reconcileSectionAfterSceneReset();
+    this.poses.emit(event);
+  }
+
+  // -- single-target section clipping (S-02) -------------------------------------------------
+
+  /** Clip one target node against a part-local CAD mm plane (`localNormal` points to the kept side). */
+  setSectionClip(input: SectionClipInput): SectionClipState {
+    const normalized = normalizeLocalSectionPlane(input.localOriginMm, input.localNormal);
+    const nodeObject = this.nodeObjects.get(input.nodeId);
+    const displayMatrix = this.poses.display(input.nodeId);
+    if (!nodeObject || !displayMatrix) {
+      throw new Error(`no node ${input.nodeId} on screen`);
+    }
+    this.pendingSectionRebind = null;
+    this.modelRoot.updateMatrixWorld(false);
+    const needsAttach = this.sectionClip.activeNodeId !== input.nodeId || this.sectionClip.activeObject !== nodeObject;
+    if (needsAttach) {
+      if (this.sectionClip.activeNodeId) {
+        this.sectionClip.detach(this.palette.edge);
+      }
+      // Unbatch the target before cloning its face/edge materials so `material.visible` is true.
+      this.setUnbatchNodes('section', new Set([input.nodeId]));
+    }
+    const excludedChildren = new Set<THREE.Object3D>(this.nodeObjects.values());
+    const state = this.sectionClip.apply({
+      nodeId: input.nodeId,
+      nodeObject,
+      excludedChildren,
+      localOriginMm: normalized.localOriginMm,
+      localNormal: normalized.localNormal,
+      modelRootMatrixWorld: this.modelRoot.matrixWorld,
+      nodeDisplayMatrix: displayMatrix,
+      poseRevision: this.poses.poseRevision,
+    });
+    this.needsRender = true;
+    this.emitSectionClip(state);
+    return state;
+  }
+
+  /** Re-derive the world clipping plane from the target node's current display matrix (same-frame follow). */
+  syncSectionTransform(nodeId?: string): SectionClipState | null {
+    const activeId = this.sectionClip.activeNodeId;
+    if (!activeId) return null;
+    if (nodeId !== undefined && nodeId !== activeId) return this.sectionClip.snapshot();
+    const nodeObject = this.nodeObjects.get(activeId);
+    const displayMatrix = this.poses.display(activeId);
+    if (!nodeObject || !displayMatrix) {
+      this.clearSectionClip();
+      return null;
+    }
+    // Idempotent check: if the scene rebuilt this node object, re-register unbatch + re-attach cleanly.
+    if (this.sectionClip.activeObject !== nodeObject) {
+      const spec = this.sectionClip.localSpec()!;
+      return this.setSectionClip(spec);
+    }
+    this.modelRoot.updateMatrixWorld(false);
+    const state = this.sectionClip.syncTransform(
+      this.modelRoot.matrixWorld,
+      displayMatrix,
+      this.poses.poseRevision,
+    );
+    this.needsRender = true;
+    this.emitSectionClip(state);
+    return state;
+  }
+
+  /** Clear the active section clip, restore original materials, and release only the `section` unbatch reason. */
+  clearSectionClip(): void {
+    this.pendingSectionRebind = null;
+    const wasActive = this.sectionClip.detach(this.palette.edge);
+    const hadReason = this.unbatchReasons.has('section');
+    if (hadReason) this.clearUnbatchReason('section');
+    if (wasActive || hadReason) this.needsRender = true;
+    if (wasActive) this.emitSectionClip(null);
+  }
+
+  /** Immutable snapshot of the active section clip, or null when sectioning is inactive. */
+  getSectionClip(): SectionClipState | null {
+    return this.sectionClip.snapshot();
+  }
+
+  /** Subscribe to section clip activation, plane/pose updates, and clearing. */
+  onSectionClipChanged(listener: (state: SectionClipState | null) => void): () => void {
+    this.sectionClipListeners.add(listener);
+    return () => { this.sectionClipListeners.delete(listener); };
+  }
+
+  private emitSectionClip(state: SectionClipState | null): void {
+    for (const listener of [...this.sectionClipListeners]) {
+      listener(state ? { ...state, localOriginMm: [...state.localOriginMm], localNormal: [...state.localNormal], planeWorld: state.planeWorld.clone() } : null);
+    }
+  }
+
+  private syncSectionForPoseUpdate(event: DisplayMatrixChangeEvent): void {
+    const activeId = this.sectionClip.activeNodeId;
+    if (!activeId) return;
+    if (event.nodeIds.length === 0 || event.nodeIds.includes(activeId)) {
+      this.syncSectionTransform(activeId);
+    }
+  }
+
+  /** Detach cloned materials before scene teardown so original materials dispose cleanly, while
+   * remembering the active target spec so reloads that keep the target re-unbatch and re-attach. */
+  private detachSectionBeforeSceneDestroy(): void {
+    const spec = this.sectionClip.localSpec();
+    if (!spec) return;
+    this.pendingSectionRebind = spec;
+    this.sectionClip.detach();
+  }
+
+  /** Reconcile a remembered section clip after scene load/reload/clear: re-unbatch + re-attach if
+   * the target node still exists (including after `clearSceneObjects()`), or clear if it disappeared. */
+  private reconcileSectionAfterSceneReset(): void {
+    const pending = this.pendingSectionRebind;
+    if (!pending) return;
+    this.pendingSectionRebind = null;
+    if (this.nodeObjects.has(pending.nodeId) && this.poses.display(pending.nodeId)) {
+      this.setSectionClip(pending);
+      return;
+    }
+    if (this.unbatchReasons.has('section')) {
+      this.clearUnbatchReason('section');
+    }
+    this.emitSectionClip(null);
   }
 
   /** Draw the parts several nodes share instanced: per part and colour one instanced mesh of its faces, per part one
@@ -1157,6 +1293,7 @@ private buildPreviewPart(part: PreviewPart): BuiltPart {
     this.scheduleLod();
     this.manifest = { schema_version: '2.0', nodes } as unknown as SceneManifest;
     this.setVertexCloudsVisible(false);
+    this.reconcileSectionAfterSceneReset();
     this.poses.emit({ nodeIds: [], poseRevision: this.poses.poseRevision });
     if (!hadScene) this.pendingFrame = true;
     this.resize();
@@ -1273,6 +1410,7 @@ private buildPreviewPart(part: PreviewPart): BuiltPart {
 
   /** Drop a preview's nodes and keep its parts' geometry (see :meth:`loadPreview`). */
   private clearPreviewNodes(): void {
+    this.detachSectionBeforeSceneDestroy();
     this.sceneRevision++;
     this.poses.clear();
     this.dropInstances();
@@ -1296,6 +1434,7 @@ private buildPreviewPart(part: PreviewPart): BuiltPart {
   }
 
   private clearSceneObjects(): void {
+    this.detachSectionBeforeSceneDestroy();
     this.sceneRevision++;
     this.poses.clear();
     this.dropInstances();
@@ -1529,6 +1668,9 @@ private buildPreviewPart(part: PreviewPart): BuiltPart {
     this.observer.disconnect();
     this.beforeRenderListeners.clear();
     this.renderer.setAnimationLoop(null);
+    this.pendingSectionRebind = null;
+    this.sectionClipListeners.clear();
+    this.sectionClip.detach();
     this.poses.clearListeners();
     this.clearSceneObjects();
     this.ground.dispose();

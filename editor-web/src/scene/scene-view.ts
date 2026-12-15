@@ -13,9 +13,9 @@ import { disposeObject } from './cad-three';
 import { CameraRig } from './camera-rig';
 import { isOrthographic, rayThrough } from './camera-projection';
 import type { MeasurementCandidate } from '../lib/measure-selection';
-import { BRepRenderer, OVERLAY_LAYER, type CameraState, type LiveGeometryPayload } from './renderer';
+import { BRepRenderer, OVERLAY_LAYER, type CameraState, type LiveGeometryPayload, type SectionClipInput, type SectionClipState } from './renderer';
 
-export type { LiveGeometryPayload };
+export type { LiveGeometryPayload, SectionClipInput, SectionClipState };
 import type { PackageFiles } from './product-package';
 import { SURFACE_NODE_PREFIX, type PreviewData } from '../lib/preview';
 import type { Entity, EntitySidecar, FaceGroup, SceneNode } from './scene2';
@@ -528,6 +528,33 @@ export class SceneView {
     return this.marks.some((mark) => mark.key === `${nodeId}::${entityId ?? 'component'}`);
   }
 
+  // -- single-target section clipping (S-02) -----------------------------------
+
+  /** Clip one target node against a part-local CAD mm plane. */
+  setSectionClip(input: SectionClipInput): SectionClipState {
+    return this.engine.setSectionClip(input);
+  }
+
+  /** Re-derive the world clipping plane from the target node's current display matrix. */
+  syncSectionTransform(nodeId?: string): SectionClipState | null {
+    return this.engine.syncSectionTransform(nodeId);
+  }
+
+  /** Clear the active section clip and restore the target node's original materials and batching. */
+  clearSectionClip(): void {
+    this.engine.clearSectionClip();
+  }
+
+  /** Immutable snapshot of the active section clip, or null when inactive. */
+  getSectionClip(): SectionClipState | null {
+    return this.engine.getSectionClip();
+  }
+
+  /** Subscribe to section clip activation, plane/pose updates, and clearing. */
+  onSectionClipChanged(listener: (state: SectionClipState | null) => void): () => void {
+    return this.engine.onSectionClipChanged(listener);
+  }
+
   // -- display options + camera + lifecycle --------------------------------------
 
   setEdgesVisible(visible: boolean): void {
@@ -579,6 +606,7 @@ export class SceneView {
     this.rig.cancelAnimation();
     this.unbindClick?.();
     this.unbindGeometry?.();
+    this.clearSectionClip();
     this.engine.dispose();
   }
 }
