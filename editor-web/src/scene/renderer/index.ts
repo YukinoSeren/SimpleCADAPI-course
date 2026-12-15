@@ -12,6 +12,7 @@ export {
   FACE_LAYER,
   OVERLAY_LAYER,
   type BRepRendererOptions,
+  type CameraProjection,
   type CameraState,
   type LiveGeometryPayload,
 } from './brep-renderer';
