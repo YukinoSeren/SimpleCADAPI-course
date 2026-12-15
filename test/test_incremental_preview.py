@@ -59,6 +59,28 @@ class PartStoreTest(unittest.TestCase):
         self.assertNotIn(key, delta.parts)
         self.assertEqual(delta.needed, parsed.needed)
 
+    def test_header_fields_beyond_parts_and_nodes_survive_every_reassembly(self) -> None:
+        scene = scene_of(scad.make_box_rsolid(10, 10, 10), scad.make_cylinder_rsolid(4, 12))
+        full = P.encode_preview(scene)
+        size = int.from_bytes(full[len(P.MAGIC) : len(P.MAGIC) + 4], "little")
+        start = len(P.MAGIC) + 8
+        header = json.loads(full[start : start + size])
+        header["root"] = {"kind": "assembly", "id": "asm"}
+        encoded = json.dumps(header, separators=(",", ":")).encode()
+        encoded += b" " * (-len(encoded) % 8)
+        described = P.MAGIC + len(encoded).to_bytes(4, "little") + b"\0\0\0\0" + encoded + full[start + size :]
+        parsed = parse_preview(described)
+        self.assertEqual(dict(parsed.extra), {"root": {"kind": "assembly", "id": "asm"}})
+        store = PartStore()
+        store.put(parsed.parts)
+        self.assertEqual(store.assemble(parsed.nodes, extra=parsed.extra), described)  # byte for byte
+        everything_left_out = parse_preview(store.assemble(parsed.nodes, omit=set(scene.parts), extra=parsed.extra))
+        self.assertEqual(everything_left_out.parts, {})
+        self.assertEqual(everything_left_out.extra["root"]["id"], "asm")
+        self.assertEqual(parse_preview(full).extra, {})  # a header with nothing else: nothing extra
+        with self.assertRaises(TypeError):
+            parsed.extra["root"] = None  # type: ignore[index]  # read only: a frame cannot change the stored model
+
     def test_the_least_recently_used_part_goes_first_and_the_latest_scene_never(self) -> None:
         store = PartStore(max_bytes=1)
         a, b = (scene_of(scad.make_box_rsolid(w, 5, 5)) for w in (10, 20))
@@ -181,7 +203,7 @@ class ServerSendsPagesWhatTheyLackTest(unittest.TestCase):
         scene = scene_of(scad.make_box_rsolid(10, 10, 10))
         state.set_preview(P.encode_preview(scene))
         nodes, keys, data = state.scene_nodes, state.latest_keys, state.latest_preview_bytes
-        self.assertEqual(state._model, (nodes, keys, data))
+        self.assertEqual(state._model, (nodes, keys, data, {}))  # (no header fields beyond parts and nodes)
         self.assertEqual(keys, frozenset(scene.parts))
 
     def test_the_signing_of_a_publish_is_handed_out_once(self) -> None:

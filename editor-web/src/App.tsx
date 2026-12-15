@@ -51,6 +51,7 @@ import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/componen
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { deleteNotebook, getWorkspace, newNotebook, openNotebook, postViewport, type ModuleRow, type NotebookRow } from "@/lib/api";
 import { SURFACE_NODE_PREFIX, isSurfaceNode, parsePreview, previewSummary, type PreviewPart } from "@/lib/preview";
+import { PreviewStateStore } from "@/lib/preview-state";
 import { closedLoop, gordonFamilies, loopNormal } from "@/lib/curve-net";
 import { EnvelopeSocket, type Envelope } from "@/lib/envelope";
 import { emptyDoc, normalizeDoc } from "@/lib/sketch";
@@ -264,16 +265,22 @@ export function App() {
   const framedNotebook = useRef<string | null>(null);
   // The parts of the preview on screen, by key: a frame leaves out the ones a page has (see lib/preview.ts).
   const partCache = useRef<Map<string, PreviewPart>>(new Map());
+  // The publish state the server sent with the model (session, binding, plan) and the gate for exact queries: the
+  // tools that query the kernel's model read it (lib/preview-state.ts).
+  const [previewState] = useState(() => new PreviewStateStore());
+  // Whether the viewport shows the model the server last sent (its last load worked): an unchanged model is then shown.
+  const viewportCurrent = useRef(false);
 
-  const loadPreviewBytes = useCallback(async (buffer: ArrayBuffer, name: string | null) => {
+  /** Show a model; true when it is on screen (false: it failed, or the frame lacked parts and the whole model was asked for). */
+  const loadPreviewBytes = useCallback(async (buffer: ArrayBuffer, name: string | null): Promise<boolean> => {
     const view = viewRef.current;
-    if (!view) return;
+    if (!view) return false;
     try {
       const preview = parsePreview(buffer, partCache.current);
       if (preview.missing.length) {
         // The frame left out parts this page does not hold: ask for the whole model.
         socketRef.current?.send({ type: "preview.resync" });
-        return;
+        return false;
       }
       partCache.current = preview.parts; // the parts on screen: the next frame may leave them out
       view.loadPreview(preview);
@@ -296,8 +303,10 @@ export function App() {
           ? surfaceNodes.length ? t("{{count}} surfaces shown, no solid yet", { count: surfaceNodes.length }) : t("no solid yet")
           : t("model shown: {{summary}}", { summary: previewSummary(preview.nodes) }),
       );
+      return true;
     } catch (error) {
       log.push("error", error instanceof Error ? error.message : t("unable to open the preview"));
+      return false;
     }
   }, [log.push]);
 
@@ -315,6 +324,8 @@ export function App() {
       });
 
     socket.on("hello", (envelope) => {
+      // the server instance whose publish states this connection takes (lib/preview-state.ts)
+      previewState.acceptInstance(typeof envelope["server_instance_id"] === "string" ? envelope["server_instance_id"] : null);
       setNotebook((envelope["notebook"] as string) ?? null);
       setCurrentPath((envelope["path"] as string) ?? null);
       // an empty workspace: the way forward is the workspace tab's "new"
@@ -334,6 +345,8 @@ export function App() {
     socket.on("opening", (envelope) => {
       hasModel.current = false;
       viewRef.current?.clearScene();
+      viewportCurrent.current = false;
+      previewState.viewportCleared();
       framedNotebook.current = null;
       setCells([]);
       setParams([]);
@@ -420,6 +433,12 @@ export function App() {
     socket.on("curves", (envelope) => setCurves(parseCurves(envelope["curves"])));
 
     socket.on("preview", (envelope) => {
+      // The publish state first, before anything decides that the bytes need no reload: an unchanged model still moves
+      // it on.  A frame older than the state this page holds (another activation, kernel or attempt), or of a server
+      // instance this connection's hello did not announce, is not shown.
+      const arrival = previewState.receive(envelope["state"]);
+      if (arrival === "stale" || arrival === "foreign") return;
+      const applied = previewState.state;
       setLoading(null);
       const shown = hasModel.current;
       hasModel.current = true;
@@ -435,14 +454,26 @@ export function App() {
       // The kernel published the model that is already on screen: nothing to
       // reload.  (A page that has none yet, a refresh replaying this envelope, needs it.)
       if (envelope["unchanged"] && shown) {
+        if (viewportCurrent.current) previewState.viewportApplied(applied);
         log.modelShown();
         return;
       }
       // The model came with the event (one binary frame); a bare envelope without it is only a notice.
       const bytes = envelope["bytes"];
-      if (bytes instanceof ArrayBuffer) void loadPreviewBytes(bytes, (envelope["name"] as string) ?? null);
+      if (bytes instanceof ArrayBuffer) {
+        void loadPreviewBytes(bytes, (envelope["name"] as string) ?? null).then((ok) => {
+          viewportCurrent.current = ok;
+          if (ok) previewState.viewportApplied(applied);
+        });
+      }
       log.modelShown();
     });
+
+    // Only the publish state changed (a failure, a new kernel or activation, a plan edit): the model on screen stays.
+    socket.on("preview.state", (envelope) => {
+      previewState.receive(envelope["state"]);
+    });
+    socket.onConnection((open) => previewState.setConnected(open));
 
     // The details of a picked entity (a preview carries none), asked for when it was picked.
     socket.on("entity.info", (envelope) => {
@@ -484,7 +515,7 @@ export function App() {
 
     socket.connect();
     return () => socket.close();
-  }, [loadPreviewBytes, refreshFeatures, log.push, log.cellStatus, log.knowCells, log.resetBatch, log.modelShown]);
+  }, [loadPreviewBytes, previewState, refreshFeatures, log.push, log.cellStatus, log.knowCells, log.resetBatch, log.modelShown]);
 
   // -- selection -------------------------------------------------------------------
 

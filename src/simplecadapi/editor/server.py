@@ -28,7 +28,7 @@ import uuid
 import webbrowser
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, Mapping, NamedTuple
 
 import uvicorn
 from starlette.applications import Starlette
@@ -56,7 +56,9 @@ from .kernel import MarimoKernel
 from .selection import MARKER, selection_cell_code, variable_names
 from .templates import create_notebook
 from ..scene.preview import MAGIC, PreviewError
+from .explode_sidecar import part_bounds_gltf, plan_for_model, sidecar_name
 from .preview_parts import PartStore, parse_preview
+from .publish_state import Attempt, Composite, PlanState, PublishState, workspace_id_of
 from .ws import WsHub, preview_frame
 
 
@@ -87,11 +89,13 @@ def pick_notebook(workspace: Path, prefer: Path | None = None) -> Path | None:
 
 
 class _Model(NamedTuple):
-    """The model the pages show, as one value: what it is made of, the part keys, and the bytes of all of it."""
+    """The model the pages show, as one value: what it is made of, the part keys, the bytes of all of it, and the rest
+    of its header (``root``, ``definitions``, ...: written back into every frame made of it)."""
 
     nodes: list[dict] | None
     keys: frozenset[str]
     data: bytes | None
+    extra: Mapping[str, Any] = {}
 
 
 class _Signing:
@@ -137,6 +141,9 @@ class WorkspaceState:
         # Who this editor is: a url can be reused by another process, an id is not.  It is in the
         # health answer and the record, and ``sca cell`` pins to it.
         self.instance = uuid.uuid4().hex[:12]
+        # Which session the model belongs to and whether it can be queried (sent with every frame of the model).
+        self.publish = PublishState(self.instance, workspace_id_of(str(self.workspace)))
+        self._plan_stamp: tuple[int, int, int] | None = None  # the plan file as last read (see _watch_plan)
         self.lock = threading.Lock()
         self.latest: dict[str, dict] = {}
         self._workplanes: list[dict] | None = None  # the frames last sent (see _push_workplanes)
@@ -239,22 +246,40 @@ class WorkspaceState:
             self._generation += 1
             return self._generation
 
-    def _begin_switch(self, target: Path, generation: int) -> bool:
+    def _begin_switch(self, target: Path, generation: int, *, activate: bool = True) -> bool:
         """Make *target* the notebook being opened, superseding any open in flight.
 
         The list of notebooks shows it as the current one from now on, not
         once its kernel is up; whatever an older open is still doing (booting a
         kernel, publishing) is cancelled: it notices it was superseded.
+
+        Opening a notebook (even the one already open) is a new activation; restarting a lost kernel (*activate*
+        false) keeps the activation and only drops the kernel's binding.
         """
         with self._switch_lock:
             if generation != self._generation:
                 return False
             self.notebook = target
             # Let the webuis drop the old model now; commands have no kernel until the new one is up.
-            self.latest.clear()
-            self._model = _Model(None, frozenset(), None)
+            with self.publish.lock:
+                self.latest.clear()
+                self._model = _Model(None, frozenset(), None)
+                if activate:
+                    composite = self.publish.activate(self._notebook_key(target))
+                else:
+                    composite = self.publish.kernel_lost("the kernel is restarting")
+            self.emit_state(composite)
             self._drop_kernel()
         return True
+
+    def _notebook_key(self, notebook: Path | None) -> str | None:
+        """The workspace-relative posix path of *notebook* (the session's ``notebook_key``)."""
+        if notebook is None:
+            return None
+        try:
+            return notebook.relative_to(self.workspace).as_posix()
+        except ValueError:
+            return notebook.name
 
     def _superseded(self, generation: int) -> bool:
         return generation != self._generation
@@ -267,17 +292,19 @@ class WorkspaceState:
             if kernel is not None:
                 kernel.stop()
 
-    def start_kernel(self, notebook: Path, *, restored: bool = False, generation: int | None = None) -> None:
+    def start_kernel(
+        self, notebook: Path, *, restored: bool = False, generation: int | None = None, restart: bool = False
+    ) -> None:
         """Boot a marimo kernel for *notebook*, adopt it, and publish its product.
 
-        Shared by server boot, open_notebook, and the auto-heal watch.  With
-        *restored* the notebook's last model and cells are already on screen.
+        Shared by server boot, open_notebook, and the auto-heal watch (*restart*: the same activation, a new kernel).
+        With *restored* the notebook's last model and cells are already on screen.
         An open that is superseded while it boots (the person opened another
         notebook meanwhile) ends quietly: its kernel is stopped, nothing is shown.
         """
         if generation is None:
             generation = self.reserve_switch()
-            if not self._begin_switch(notebook, generation):
+            if not self._begin_switch(notebook, generation, activate=not restart):
                 return
             restored = self._restore(notebook, generation)
         self._workplanes = None  # a new notebook: its workplanes are sent on its first settle, whatever they are
@@ -308,11 +335,16 @@ class WorkspaceState:
             self.selection_items = []
             self.viewport_png = None
             self._last_publish_error = ""
-            if not restored:
-                self.latest.clear()
-                self._model = _Model(None, frozenset(), None)
-                self.cells = []
-                self.specs = {}
+            with self.publish.lock:
+                if not restored:
+                    self.latest.clear()
+                    self._model = _Model(None, frozenset(), None)
+                    self.cells = []
+                    self.specs = {}
+                # A new kernel epoch: no binding until this kernel's own model is taken.
+                composite = self.publish.adopt_kernel(has_model=self._model.data is not None)
+            self.emit_state(composite)
+            self._plan_stamp = self._sidecar_stamp()
             self._watched = self._watched_files()[0]
             self._setup_code = _setup_code_of(notebook)
             self.hub.broadcast(self.hello())
@@ -427,23 +459,26 @@ class WorkspaceState:
             return False
         self.notebook = notebook
         self._publish_cells(_static_cells(notebook))
-        try:
-            self.set_preview(data)
-        except (KeyError, PreviewError) as error:
-            print(f"[sca edit] the kept model of {notebook.name} is not usable ({error}); building it again", file=sys.stderr)
-            return False
-        self.preview_revision += 1
-        self.emit(
-            {
-                "type": "preview",
-                "revision": self.preview_revision,
-                "step": notebook.stem,
-                "name": notebook.stem,
-                "size": len(data),
-                "cached": True,
-                "partial": None,  # only a whole model is filed
-            }
-        )
+        with self.publish.lock:
+            try:
+                self.set_preview(data)
+            except (KeyError, PreviewError) as error:
+                print(f"[sca edit] the kept model of {notebook.name} is not usable ({error}); building it again", file=sys.stderr)
+                return False
+            composite = self.publish.cached()  # a picture until the kernel publishes: nothing can be queried on it
+            self.preview_revision += 1
+            self.emit(
+                {
+                    "type": "preview",
+                    "revision": self.preview_revision,
+                    "step": notebook.stem,
+                    "name": notebook.stem,
+                    "size": len(data),
+                    "cached": True,
+                    "partial": None,  # only a whole model is filed
+                    "state": composite.to_wire(),
+                }
+            )
         self.hub.broadcast({"type": "status", "info": "restored from the last run; the kernel is starting…"})
         return True
 
@@ -473,7 +508,7 @@ class WorkspaceState:
             failures = 0
             try:
                 assert self.notebook is not None
-                self.start_kernel(self.notebook)
+                self.start_kernel(self.notebook, restart=True)
                 self.hub.broadcast({"type": "status", "recovered": self.notebook.name})
             except Exception as exc:
                 self.hub.broadcast({"type": "status", "error": f"kernel restart failed: {exc}"})
@@ -545,8 +580,56 @@ class WorkspaceState:
                 self._watched = current
                 if changed:
                     self._files_changed(changed)
+                self._watch_plan()
             except Exception as exc:
                 self.hub.broadcast({"type": "status", "error": f"refresh failed: {str(exc)[-200:]}"})
+
+    # -- the explode plan next to the notebook ------------------------------------------
+
+    def _sidecar_stamp(self) -> tuple[int, int, int] | None:
+        """The plan file's (mtime, size, inode) without following a link; ``None`` when there is none."""
+        key = self._notebook_key(self.notebook)
+        if key is None:
+            return None
+        try:
+            info = os.lstat(self.workspace / sidecar_name(key))
+        except OSError:
+            return None
+        return info.st_mtime_ns, info.st_size, info.st_ino
+
+    def _watch_plan(self) -> None:
+        """The plan file was created, edited, replaced or deleted: check it again against the current model.
+
+        Only the plan changes: the model, its binding and its revision stay; the page gets one state frame.
+        """
+        stamp = self._sidecar_stamp()
+        if stamp == self._plan_stamp:
+            return
+        self._plan_stamp = stamp
+        with self.publish.lock:
+            current = self.publish.current
+            if not current.bound or self.scene_nodes is None:
+                return  # no model to check it against: the next accepted publish checks it
+            composite = self.publish.set_plan(current.binding_id, self._plan_state(self.scene_nodes))
+            if composite is not None:
+                self.emit_state(composite)
+
+    def _bounds_of(self, key: str):
+        stored = self.part_store.get(key)
+        return None if stored is None else part_bounds_gltf(stored.meta, stored.data)
+
+    def _plan_state(self, nodes: list[dict]) -> PlanState:
+        """The plan of the open notebook checked against the model drawn by *nodes* (all of it, or the reason)."""
+        key = self._notebook_key(self.notebook)
+        if key is None:
+            return PlanState("absent")
+        outcome = plan_for_model(self.workspace, key, nodes, self._bounds_of)
+        return PlanState(
+            outcome.status,
+            outcome.revision,
+            outcome.plan.to_wire() if outcome.plan is not None else None,
+            outcome.error_wire(),
+        )
 
     def _files_changed(self, paths: set[Path], *, announce: bool = True) -> None:
         """Files the notebook depends on changed: reload / rerun what reads them."""
@@ -976,17 +1059,41 @@ class WorkspaceState:
 
     def emit(self, envelope: dict) -> None:
         self.remember(envelope)
+        if envelope.get("type") == "preview":
+            envelope = {**envelope, "transport": "delta"}  # (a replay or a resync of it says so instead)
         if envelope.get("type") == "preview" and not envelope.get("unchanged") and self.latest_preview_bytes:
             if self.scene_nodes is not None:
-                nodes, store = self.scene_nodes, self.part_store
+                nodes, store, extra = self.scene_nodes, self.part_store, self._model.extra
                 # Each page gets the parts it lacks, together with the event that announces the model.
                 self.hub.broadcast_preview(
-                    lambda known: preview_frame(envelope, store.assemble(nodes, omit=known)), self.latest_keys
+                    lambda known: preview_frame(envelope, store.assemble(nodes, omit=known, extra=extra)), self.latest_keys
                 )
             else:
                 self.hub.broadcast_bytes(preview_frame(envelope, self.latest_preview_bytes))
         else:
             self.hub.broadcast(envelope)
+
+    def confirm_binding(self, binding_id: str) -> bool:
+        """The binding *binding_id* was confirmed queryable (E-02c: the kernel's native instance resolver answered for
+        it): exact queries may run on it once a page shows its model.  False, and nothing changes, when it is not the
+        current pending binding (see :meth:`PublishState.confirm_binding`)."""
+        with self.publish.lock:
+            composite = self.publish.confirm_binding(binding_id)
+            if composite is not None:
+                self.emit_state(composite)
+        return composite is not None
+
+    def revoke_binding(self, binding_id: str, reason: str) -> bool:
+        """The binding *binding_id* cannot be queried: its model stays on screen, display only."""
+        with self.publish.lock:
+            composite = self.publish.revoke_binding(binding_id, reason)
+            if composite is not None:
+                self.emit_state(composite)
+        return composite is not None
+
+    def emit_state(self, composite: Composite) -> None:
+        """Tell the pages the publish state changed while the model bytes did not (a failure, a new kernel, a plan)."""
+        self.hub.broadcast({"type": "preview.state", "transport": "state", "state": composite.to_wire()})
 
     @property
     def latest_preview_bytes(self) -> bytes | None:
@@ -1031,17 +1138,60 @@ class WorkspaceState:
             raise KeyError(sorted(missing))
         self.part_store.put(parsed.parts, keep=parsed.needed)
         self.part_store.touch(parsed.needed)
-        full = self.part_store.assemble(parsed.nodes)
+        full = self.part_store.assemble(parsed.nodes, extra=parsed.extra)
         unchanged = self.latest_preview_bytes == full
-        self._model = _Model(parsed.nodes, frozenset(parsed.needed), full)
+        self._model = _Model(parsed.nodes, frozenset(parsed.needed), full, parsed.extra)
         return unchanged
 
-    def full_preview_frame(self, envelope: dict) -> bytes | None:
-        """The frame that gives a page the whole model with *envelope*, else ``None`` (no model yet)."""
-        data = self.latest_preview_bytes
+    def full_preview_frame(self, envelope: dict, transport: str = "replay") -> bytes | None:
+        """The frame that gives a page the whole model with *envelope*, else ``None`` (no model yet).
+
+        It carries the current publish state (read with the model, under the same lock): the state may have moved on
+        since *envelope* was made (a failure, a new kernel, a plan), the model bytes have not.
+        """
+        with self.publish.lock:
+            data = self.latest_preview_bytes
+            state = self.publish.current.to_wire()
         if envelope.get("type") != "preview" or not data:
             return None
-        return preview_frame({**envelope, "unchanged": False}, data)
+        return preview_frame({**envelope, "unchanged": False, "state": state, "transport": transport}, data)
+
+    def state_envelope(self, transport: str = "replay") -> dict:
+        """The current publish state as a ``preview.state`` envelope (a page that joins when there is no model)."""
+        return {"type": "preview.state", "transport": transport, "state": self.publish.current.to_wire()}
+
+    def accept_publish(self, attempt: Attempt | None, data: bytes, partial: dict | None, step: str) -> dict | None:
+        """Take the model a kernel posted for *attempt* (``None``: a POST with no token) and tell the pages.
+
+        The check that the attempt is still the latest one of the current activation and kernel, the model swap and
+        the new publish state happen under one lock: a POST of an older kernel or activation that raced a switch
+        changes nothing and ``None`` is returned.  Raises like :meth:`set_preview` for bytes that cannot be taken.
+        """
+        with self.publish.lock:
+            if attempt is not None and not self.publish.is_current(attempt):
+                return None
+            unchanged = self.set_preview(data)
+            whole = attempt is not None and partial is None
+            plan = self._plan_state(self.scene_nodes) if whole and self.scene_nodes is not None else PlanState()
+            if whole:
+                self._plan_stamp = self._sidecar_stamp()
+            composite = self.publish.accept(attempt, partial=partial is not None, plan=plan)
+            self.partial = partial
+            self.preview_revision += 1
+            envelope = {
+                "type": "preview",
+                "revision": self.preview_revision,
+                "step": step,
+                "name": self.notebook.stem if self.notebook else None,
+                "size": len(self.latest_preview_bytes or b""),
+                # The model on screen is this model: nothing to reload (the state still moves on).
+                "unchanged": unchanged,
+                # A cell failed: this is the model before it ({failed, skipped, shown}); None for the whole product.
+                "partial": partial,
+                "state": composite.to_wire(),
+            }
+            self.emit(envelope)
+            return envelope
 
     def replay(self) -> list[dict]:
         return [self.latest[key] for key in self._REPLAYED if key in self.latest]
@@ -1049,6 +1199,9 @@ class WorkspaceState:
     def hello(self) -> dict:
         return {
             "type": "hello",
+            # pages that read the publish state (``state`` on preview frames, ``preview.state``) check the server by it
+            "protocol": 2,
+            "server_instance_id": self.instance,
             "workspace": str(self.workspace),
             "notebook": self.notebook.name if self.notebook else None,
             "path": self.notebook.relative_to(self.workspace).as_posix() if self.notebook else None,
@@ -1154,7 +1307,15 @@ class WorkspaceState:
             # One round trip into the kernel: it lists the cells in the same call that publishes the preview
             # (the kernel keeps what it listed for the push below).
             signed = began
-            result = kernel.publish_preview(self.preview_url, step=self.notebook.stem if self.notebook else "")
+            attempt = self.publish.begin()
+            url = self.preview_url if attempt is None else f"{self.preview_url}?publish={attempt.token}"
+            try:
+                result = kernel.publish_preview(url, step=self.notebook.stem if self.notebook else "")
+            except Exception as error:
+                # The kernel call itself failed (it timed out, the kernel went away): whether the model was taken is
+                # what the server recorded, and if it recorded nothing it cannot tell.
+                self._finish_publish(attempt, "unknown", f"the kernel did not answer the publish ({type(error).__name__})")
+                raise
             published = time.perf_counter()
             if isinstance(result.get("kinds"), dict):
                 self.value_kinds = {str(k): str(v) for k, v in result["kinds"].items()}
@@ -1172,6 +1333,8 @@ class WorkspaceState:
                     flush=True,
                 )
             if result.get("ok"):
+                # (the server took the model when the kernel posted it; if it did not, it cannot tell why)
+                self._finish_publish(attempt, "unknown", "the kernel reported a publish the server did not take")
                 self._last_publish_error = ""
                 self._stopped = False
                 return
@@ -1180,6 +1343,7 @@ class WorkspaceState:
                 # No product because the notebook's setup failed (a module it imports
                 # does not compile): that is the cause, not the missing product.
                 message = f"setup failed — {kernel.setup_errors[0]}"
+            self._finish_publish(attempt, *self._publish_failure(message, stopped=self._stopped, setup=bool(kernel.setup_errors)))
             if self._stopped:
                 # The person stopped the run: its cells have no product, and that is no fault.
                 self._stopped = False
@@ -1190,6 +1354,27 @@ class WorkspaceState:
             if message != self._last_publish_error:
                 self._last_publish_error = message
                 self.hub.broadcast({"type": "status", "error": message[-300:]})
+
+    def _finish_publish(self, attempt: Attempt | None, status: str, reason: str | None) -> None:
+        """The settle of *attempt* is over: if the server did not take its model, say how it ended (see
+        :meth:`PublishState.finish`)."""
+        composite = self.publish.finish(attempt, status, reason)  # type: ignore[arg-type]
+        if composite is not None:
+            self.emit_state(composite)
+
+    @staticmethod
+    def _publish_failure(message: str, *, stopped: bool, setup: bool) -> tuple[str, str]:
+        """How a publish the kernel reported as failed ended: ``(publish_status, reason)``."""
+        if stopped:
+            return "failed", "stopped"
+        if setup:
+            return "failed", message
+        if message.startswith("ProductNotFoundError"):
+            return "no_product", message
+        if message.startswith("RuntimeError: publishing the preview"):
+            # the POST did not come back: the server may or may not have taken it (its record says, see finish)
+            return "unknown", message
+        return "failed", message
 
     def _push_curves(self, curves: Any) -> None:
         """The notebook's wires and edges, sampled by the kernel (3D paths are not solids: the preview does not draw
@@ -2009,33 +2194,32 @@ def create_app(state: WorkspaceState) -> Starlette:
         (see :func:`.ws.preview_frame`) and are kept for pages that join late;
         ``GET /api/preview/latest`` still serves them to agents and tools.
         """
+        # The publish this POST belongs to is fixed here, before its body is awaited: a kernel of an older activation
+        # or kernel epoch, or an attempt a later settle replaced, changes nothing (checked again under the lock).
+        token = request.query_params.get("publish")
+        attempt = Attempt.parse(token) if token is not None else None
+        if token is not None and attempt is None:
+            return JSONResponse({"ok": False, "error_code": "invalid_request", "error": "bad publish token"}, status_code=400)
+        stale = JSONResponse(
+            {"ok": False, "error_code": "stale_model", "error": "this publish was superseded (another notebook or kernel)"},
+            status_code=410,  # (not 409: the kernel answers a 409 by sending the whole model again)
+        )
+        if attempt is not None and not state.publish.is_current(attempt):
+            return stale
         body = await request.body()
         if not body:
             return JSONResponse({"ok": False, "error": "empty preview"}, status_code=400)
         arrived = time.perf_counter()
+        partial = _partial_header(request.headers.get("X-Preview-Partial"))
         try:
-            unchanged = state.set_preview(bytes(body))
+            envelope = state.accept_publish(attempt, bytes(body), partial, request.headers.get("X-Live-Step", ""))
         except PreviewError as error:
             return JSONResponse({"ok": False, "error": str(error)}, status_code=400)
         except KeyError as missing:
             # Parts the kernel left out are not here (the server was given another model since): it sends them all.
             return JSONResponse({"ok": False, "missing": missing.args[0]}, status_code=409)
-        partial = _partial_header(request.headers.get("X-Preview-Partial"))
-        state.partial = partial
-        state.preview_revision += 1
-        state.emit(
-            {
-                "type": "preview",
-                "revision": state.preview_revision,
-                "step": request.headers.get("X-Live-Step", ""),
-                "name": state.notebook.stem if state.notebook else None,
-                "size": len(state.latest_preview_bytes or b""),
-                # The model on screen is this model: nothing to reload.
-                "unchanged": unchanged,
-                # A cell failed: this is the model before it ({failed, skipped, shown}); None for the whole product.
-                "partial": partial,
-            }
-        )
+        if envelope is None:
+            return stale
         # The pages have the model.  Filing it on disk (and the snapshot an agent reads) wait for nothing: the kernel
         # that posted it is released now and goes on.
         hub.broadcast({"type": "status", "error": ""})  # the model is fine again: clear a stale "no product yet"
@@ -2049,10 +2233,23 @@ def create_app(state: WorkspaceState) -> Starlette:
         return JSONResponse({"ok": True, "revision": state.preview_revision})
 
     async def latest_preview(request: Request) -> Response:
-        """The freshest preview bytes."""
-        if state.latest_preview_bytes:
-            return Response(content=state.latest_preview_bytes, media_type="application/vnd.simplecad.preview")
+        """The freshest preview bytes; ``X-Sca-Preview-State`` is the publish state of exactly these bytes (without the
+        plan, which ``/api/preview/state`` gives)."""
+        with state.publish.lock:
+            data = state.latest_preview_bytes
+            current = state.publish.current.to_wire()
+        if data:
+            current["plan"] = None
+            return Response(
+                content=data,
+                media_type="application/vnd.simplecad.preview",
+                headers={"X-Sca-Preview-State": json.dumps(current, ensure_ascii=True, separators=(",", ":"))},
+            )
         return JSONResponse({"error": "no preview published yet"}, status_code=404)
+
+    async def preview_state(request: Request) -> JSONResponse:
+        """The current publish state, plan included (what a page reconnecting is sent first)."""
+        return JSONResponse(state.publish.current.to_wire())
 
     async def refine_preview(request: Request) -> Response:
         """Level of detail: the parts a page sees up close, tessellated again by the kernel at the tolerances it asks
@@ -2353,13 +2550,18 @@ def create_app(state: WorkspaceState) -> Starlette:
     async def ws_endpoint(websocket) -> None:
         await hub.connect(websocket)
         await websocket.send_json(state.hello())
+        modelled = False
         for envelope in state.replay():
             frame = state.full_preview_frame(envelope)
             if frame is not None:
                 await websocket.send_bytes(frame)  # a page that joins late is given the model itself
                 hub.set_known(websocket, state.latest_keys)
+                modelled = True
             else:
                 await websocket.send_json(envelope)
+        if not modelled and state.publish.current.activation_epoch > 0:
+            # no model to send (none yet, or the publish failed): the page still learns the session and why
+            await websocket.send_json(state.state_envelope())
         settled = state.settled_error()
         if settled is not None:
             await websocket.send_json(settled)
@@ -2369,7 +2571,7 @@ def create_app(state: WorkspaceState) -> Starlette:
                 try:
                     if isinstance(message, dict) and message.get("type") == "preview.resync":
                         # The page lacks a part its delta named: it is given the whole model.
-                        frame = state.full_preview_frame(state.latest.get("preview", {"type": "preview"}))
+                        frame = state.full_preview_frame(state.latest.get("preview", {"type": "preview"}), "resync")
                         if frame is not None:
                             await websocket.send_bytes(frame)
                             hub.set_known(websocket, state.latest_keys)
@@ -2389,6 +2591,7 @@ def create_app(state: WorkspaceState) -> Starlette:
         Route("/api/health", health),
         Route("/api/runtime/preview", push_preview, methods=["POST"]),
         Route("/api/preview/latest", latest_preview, methods=["GET"]),
+        Route("/api/preview/state", preview_state, methods=["GET"]),
         Route("/api/preview/refine", refine_preview, methods=["POST"]),
         Route("/api/runtime/package", push_package, methods=["POST"]),
         Route("/api/package/latest", latest_package, methods=["GET"]),
