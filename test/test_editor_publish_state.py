@@ -109,6 +109,9 @@ class FakeKernel:
         self.extra_root: dict | None = None
         self.raise_on_publish: BaseException | None = None
         self.posted_urls: list[str] = []
+        # Whether the publish reports the binding the kernel made (E-02c), as the real kernel snippet does; off, the
+        # binding of a publish stays pending (the E-02a tests drive confirmation by hand).
+        self.binds = False
         self.alive = True
         self.marimo_url = "http://127.0.0.1:0"
 
@@ -118,7 +121,7 @@ class FakeKernel:
     def stop(self) -> None:
         self.alive = False
 
-    def _post(self, url: str, data: bytes, step: str, delta: bool, timeout: float) -> None:
+    def _post(self, url: str, data: bytes, step: str, delta: bool, timeout: float) -> dict:
         self.posted_urls.append(url)
         if self.extra_root is not None:
             data = with_root(data, self.extra_root)
@@ -127,6 +130,7 @@ class FakeKernel:
         reply = self.client.post(parsed.path + (f"?{parsed.query}" if parsed.query else ""), content=data, headers=headers)
         if reply.status_code >= 300:
             raise urllib.error.HTTPError(url, reply.status_code, reply.text, {}, io.BytesIO(reply.content))  # type: ignore[arg-type]
+        return reply.json()
 
     def publish_preview(self, url: str, step: str = "") -> dict:
         if self.raise_on_publish is not None:
@@ -147,7 +151,14 @@ class FakeKernel:
             return {"ok": False, "error": f"{type(error).__name__}: {str(error).splitlines()[0] if str(error) else ''}"}
         finally:
             live._live_scene, live._post = saved  # type: ignore[assignment]
-        return {"ok": True, **{k: summary[k] for k in ("nodes", "parts", "bytes")}}
+        out = {"ok": True, **{k: summary[k] for k in ("nodes", "parts", "bytes")}}
+        if self.binds and "binding" in summary:
+            out["binding"] = json.loads(json.dumps(summary["binding"]))  # (the snippet prints it as JSON)
+        return out
+
+    def resolve_binding(self, binding_id: str, request: dict) -> dict:
+        """What the real kernel snippet answers (``describe_resolution`` in the kernel, its reply as JSON)."""
+        return json.loads(json.dumps(live.describe_resolution(binding_id, json.loads(json.dumps(request)))))
 
 
 class Page:
@@ -361,7 +372,7 @@ class PublishOverRealRoutesTest(ServerCase):
                 (self.state.instance, 1, 1, 1),
             )
             self.assertEqual((delta["state"]["publish_status"], delta["state"]["binding_status"]), ("complete", "pending"))
-            self.assertEqual(delta["state"]["binding_id"], f"{self.state.instance}:1.1.1")
+            self.assertEqual(delta["state"]["binding_id"], f"{self.state.instance}:1.1.1:1")  # attempt 1.1.1, the first binding
             # the confirmation (a test double here; E-02c's instance resolver in the editor) is one state frame
             self.assertTrue(self.state.confirm_binding(delta["state"]["binding_id"]))
             confirmed, nothing = page.next_of("preview.state")
