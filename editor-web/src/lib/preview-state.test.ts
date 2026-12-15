@@ -80,6 +80,28 @@ function connected(instance: string = SERVER_A): PreviewStateStore {
   return store;
 }
 
+describe("the state the viewport shows", () => {
+  it("is the held state once its model is on screen, whatever its binding, and null otherwise", () => {
+    const store = connected();
+    expect(store.shownState()).toBeNull();
+    store.receive(wire("pending"));
+    expect(store.shownState()).toBeNull(); // the bytes are not on screen yet
+    store.viewportApplied(store.state);
+    expect(store.shownState()).toBe(store.state); // pending: shown, not queryable
+    expect(store.gate()).toEqual({ allowed: false, reason: "binding" });
+    store.receive(wire("bound"));
+    expect(store.shownState()).toBe(store.state);
+    store.receive(wire("bound", { transport_seq: 8, model_publish_id: 9, binding_id: `${SERVER_A}:1.1.9` }));
+    expect(store.shownState()).toBeNull(); // a new model, not shown yet
+    store.viewportApplied(store.state);
+    store.viewportCleared();
+    expect(store.shownState()).toBeNull();
+    store.viewportApplied(store.state);
+    store.acceptInstance("server-b"); // another server announced: its states only
+    expect(store.shownState()).toBeNull();
+  });
+});
+
 describe("the gate for exact queries", () => {
   it("opens only for a complete model whose binding was confirmed and that the viewport shows", () => {
     const store = connected();

@@ -1300,5 +1300,14 @@
   "Measurement candidates": "测量候选",
   "Cancel candidate choice": "取消候选选择",
   "Remove": "取消选中",
-  "Clear measurements": "清空测量选区"
+  "Clear measurements": "清空测量选区",
+  "Explode steps": "拆解步骤",
+  "The explode plan does not match the parts on screen: {{error}}": "拆解方案与当前显示的零件不符：{{error}}",
+  "The explode plan was not applied: {{error}}": "拆解方案未生效：{{error}}",
+  "Assembled {{step}}/{{count}}": "装配态 {{step}}/{{count}}",
+  "Step {{step}}/{{count}}": "第 {{step}}/{{count}} 步",
+  "Reset explode": "复位拆解",
+  "Previous step": "上一步",
+  "Next step": "下一步",
+  "Explode steps wait while another tool is in use.": "其他工具使用期间，拆解步进暂停并保持装配态。"
 }
