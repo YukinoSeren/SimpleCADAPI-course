@@ -1407,17 +1407,25 @@ class WorkspaceState:
         return None
 
     def resolve_query(self, request: Any) -> tuple[int, dict]:
-        """Resolve *request* (a query identity plus ``entities`` or an ``occurrence_key``) on the kernel's binding:
-        ``(HTTP status, reply)``.  The reply echoes the query identity and adds what the binding resolved, or the
-        contract's ``error_code``.  Checked against the current binding before the kernel is asked and again after it
-        answered."""
-        echo = {
-            name: request[name]
-            for name in ("server_instance_id", "activation_epoch", "kernel_epoch", "binding_id", "request_id")
-            if isinstance(request, dict) and name in request
-        }
+        """Resolve *request* (a query identity with its ``request_id``, plus ``entities`` or an ``occurrence_key``) on the
+        kernel's binding: ``(HTTP status, reply)``.  The reply echoes the query identity and adds what the binding
+        resolved, or the contract's ``error_code``.  Checked against the current binding before the kernel is asked and
+        again after it answered."""
+
+        def counter(value: Any) -> bool:
+            return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 9007199254740991
+
+        def identifier(value: Any) -> bool:
+            return isinstance(value, str) and bool(value)
+
+        # Only the correlation values that are well formed are echoed (``inspection-http-1``: what the request could
+        # be read for).
+        valid = {"server_instance_id": identifier, "binding_id": identifier, "activation_epoch": counter, "kernel_epoch": counter, "request_id": counter}
+        echo = {name: request[name] for name, ok in valid.items() if isinstance(request, dict) and name in request and ok(request[name])}
         refusal = self.query_refusal(request)
-        if refusal is None and "entities" not in request and "occurrence_key" not in request:
+        if isinstance(request, dict) and not counter(request.get("request_id")):
+            refusal = ("invalid_request", "request_id must be a counter (an integer from 0 to 2^53 - 1)")
+        elif refusal is None and "entities" not in request and "occurrence_key" not in request:
             refusal = ("invalid_request", "the query names no entities and no occurrence_key")
         if refusal is not None:
             code, message = refusal

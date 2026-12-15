@@ -16,7 +16,9 @@ The two course notebooks (``pair.py`` and the U-shaped motor mount) are bound fr
 
 from __future__ import annotations
 
+import contextlib
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -61,6 +63,26 @@ def subshapes(shape, kind: str) -> list:
         found.append(explorer.Current())
         explorer.Next()
     return found
+
+
+@contextlib.contextmanager
+def own_local_modules(notebook: Path):
+    """Run *notebook* with its directory's local modules (``common``, ``dimensions``, ...) loaded from that directory.
+
+    Other examples have modules of the same names (``examples/integrated_bldc_joint_actuator/common.py``); one a test
+    earlier in the process imported would be found in ``sys.modules`` first.  As S-01's ``u_link_part`` fixture does,
+    they are set aside for the run and put back after it, and what the run imported is dropped.
+    """
+    names = {path.stem for path in notebook.parent.glob("*.py")}
+    saved = {name: sys.modules.pop(name, None) for name in names}
+    try:
+        yield
+    finally:
+        for name, previous in saved.items():
+            if previous is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = previous
 
 
 def refusal(binding: P.SceneBinding, *args: str) -> str:
@@ -250,6 +272,10 @@ class BindingOverRealRoutesTest(ServerCase):
             "no binding": ({k: v for k, v in self.query(state, occurrence_key="occ/twins/left").items() if k != "binding_id"}, 400, "invalid_request"),
             "boolean epoch": ({**self.query(state, occurrence_key="occ/twins/left"), "activation_epoch": True}, 400, "invalid_request"),
             "no target": (self.query(state), 400, "invalid_request"),
+            "no request id": ({k: v for k, v in self.query(state, occurrence_key="occ/twins/left").items() if k != "request_id"}, 400, "invalid_request"),
+            "boolean request id": (self.query(state, occurrence_key="occ/twins/left") | {"request_id": True}, 400, "invalid_request"),
+            "negative request id": (self.query(state, occurrence_key="occ/twins/left") | {"request_id": -1}, 400, "invalid_request"),
+            "text request id": (self.query(state, occurrence_key="occ/twins/left") | {"request_id": "7"}, 400, "invalid_request"),
         }
         for name, (body, code, error) in refused.items():
             with self.subTest(name):
@@ -348,8 +374,9 @@ class CourseNotebookBindingTest(unittest.TestCase):
         from simplecadapi.runtime.runner import run_notebook
 
         # the product the editor previews (not projected onto a definition, as the live kernel does)
-        run = run_notebook(notebook, cache=False, product=False)
-        scene = P.compile_preview(find_product(run.config, run.values, run.reads))
+        with own_local_modules(notebook):
+            run = run_notebook(notebook, cache=False, product=False)
+            scene = P.compile_preview(find_product(run.config, run.values, run.reads))
         return scene, P.bind_scene(scene, "course")
 
     def check_every_token(self, binding: P.SceneBinding) -> None:
