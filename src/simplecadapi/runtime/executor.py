@@ -115,8 +115,9 @@ class SimpleCadExecutor:
 
     name = "simplecadapi"
 
-    def __init__(self, scope: NotebookScope | None = None) -> None:
+    def __init__(self, scope: NotebookScope | None = None, *, saved: bool = False) -> None:
         self._scope = scope
+        self._saved = saved
         self._delegate = DefaultExecutor()
 
     def execute_cell(self, cell: CellImpl, glbls: MutableGlobals) -> Any:
@@ -185,8 +186,9 @@ class SimpleCadExecutor:
         self, scope: NotebookScope, cell: CellImpl, glbls: MutableGlobals
     ) -> None:
         # Only the editor kernel (no scope given) takes the values an editor
-        # saved; a headless run takes the overrides it is passed (see params).
-        if self._scope is None:
+        # saved; a headless run takes the overrides it is passed (see params),
+        # unless it asked for them (``run_notebook(saved=True)``).
+        if self._scope is None or self._saved:
             apply_saved_params(scope.config, set(cell.defs), glbls)
 
     def _cache_for(self, scope: NotebookScope, cell: CellImpl) -> CellCache | None:

@@ -27,9 +27,10 @@ finishes, so the cells that read the variable see the saved value and
 marimo's dataflow reruns exactly those.  A saved value replaces a literal
 and, for a ``scad.var``, the variable's default (its unit, tolerance and
 comment stay).  A headless run (``sca run``, ``run_notebook``, ``use``)
-takes only the overrides it is given, never the saved values: the notebook
+takes only the overrides it is given, not the saved values: the notebook
 file stays the one source of truth, and committing a value is an edit of
-the file.
+the file.  A run that must build what the editor shows asks for them
+(``run_notebook(saved=True)``, as the model revision does).
 """
 
 from __future__ import annotations

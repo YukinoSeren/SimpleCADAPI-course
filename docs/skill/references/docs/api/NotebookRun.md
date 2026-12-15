@@ -3,7 +3,7 @@
 ## Class Definition
 
 ```python
-class NotebookRun(config: NotebookConfig, product: Product | None, values: Mapping[str, Any], cells: tuple[CellReport, ...], dependencies: frozenset[Path])
+class NotebookRun(config: NotebookConfig, product: Product | None, values: Mapping[str, Any], cells: tuple[CellReport, ...], dependencies: frozenset[Path], reads: frozenset[str] = frozenset())
 ```
 
 *Source: runtime/runner.py*
