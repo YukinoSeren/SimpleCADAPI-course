@@ -55,7 +55,7 @@ describe("the frame context", () => {
     expect(frameContextOf(page("bound"), null)).toEqual({
       binding: {
         session: { serverInstanceId: "server-a", workspaceId: "workspace-1", notebookKey: "pair.py", activationEpoch: 1, kernelEpoch: 1, modelPublishId: 1 },
-        bindingId: "server-a:1.1.1",
+        bindingId: fixture.bound.binding_id,
         bindingStatus: "ready",
       },
       explode: null,
