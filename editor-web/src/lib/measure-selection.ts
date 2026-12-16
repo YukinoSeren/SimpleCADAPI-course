@@ -1,4 +1,5 @@
 import type { Vec3 } from "@/scene/scene2";
+import type { InspectionHit } from "./inspection-contracts";
 
 export type MeasurementKind = "vertex" | "edge" | "face";
 export type MeasurementFilter = "auto" | MeasurementKind;
@@ -10,6 +11,8 @@ export type MeasurementCandidate = {
   pointWorld: Vec3;
   screenDistance: number;
   depth: number;
+  /** The shared hit of this same candidate (E-04); absent when the node is not a bound instance. */
+  hit?: InspectionHit;
 };
 
 export type MeasurementSelection = {

@@ -44,7 +44,7 @@ function testView() {
   const view = Object.assign(Object.create(SceneView.prototype) as SceneView, {
     engine: {
       camera, modelRoot, controls: { target: new THREE.Vector3() }, seamsShown: true,
-      nodes: [node], sidecarFor: () => sidecar,
+      nodes: [node], sidecarFor: () => sidecar, nodeOccurrence: () => null,
       domElement: { getBoundingClientRect: () => ({ left: 0, top: 0, width, height }) },
       setVertexCloudsVisible: vi.fn(),
     },
@@ -114,5 +114,33 @@ describe("measurement viewport", () => {
     pick.mockReturnValue({ nodeId: "part", entityId: "edge", entity: null, mode: "edge" });
     view["dispatchViewportClick"]({ ...cursor, ctrlKey: true });
     expect(view.onPick).toHaveBeenCalledWith(expect.objectContaining({ additive: true }));
+  });
+
+  it("returns the edge that passed the seam check, not a hidden seam edge in front of it", () => {
+    const { view } = testView();
+    const modelRoot = new THREE.Group();
+    const nodes: SceneNode[] = [];
+    const sidecars = new Map<string, EntitySidecar>();
+    for (const [name, z, seam] of [["seam", 0.004, true], ["rim", 0.001, false]] as const) {
+      const nodeId = `node/${name}`;
+      const line = new THREE.LineSegments(new THREE.BufferGeometry().setAttribute(
+        "position", new THREE.Float32BufferAttribute([-0.01, 0, z, 0.01, 0, z], 3)));
+      line.userData.nodeId = nodeId;
+      modelRoot.add(line);
+      nodes.push({ node_id: nodeId, definition_kind: "single_solid", display_name: name } as SceneNode);
+      sidecars.set(nodeId, {
+        edge_groups: [{ entity_id: `edge/${name}`, first_index: 0, index_count: 2 }],
+        face_groups: [],
+        entities: [{ entity_id: `edge/${name}`, kind: "edge", properties: { seam } }],
+      } as unknown as EntitySidecar);
+    }
+    Object.assign(view.engine, {
+      modelRoot, nodes, seamsShown: false, entityFor: () => null,
+      sidecarFor: (node: SceneNode | undefined) => sidecars.get(node?.node_id ?? "") ?? null,
+    });
+    view.setSelectionMode("edge");
+
+    // the ray down the middle crosses the hidden seam edge first
+    expect(view.pick({ clientX: 720, clientY: 450 } as PointerEvent)).toMatchObject({ nodeId: "node/rim", entityId: "edge/rim" });
   });
 });

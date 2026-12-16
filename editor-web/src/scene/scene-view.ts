@@ -12,8 +12,10 @@ import { bindClickSelection } from './components/click-selection';
 import { disposeObject } from './cad-three';
 import { CameraRig } from './camera-rig';
 import { isOrthographic, rayThrough } from './camera-projection';
-import type { MeasurementCandidate } from '../lib/measure-selection';
+import { emptyMeasurementSelection, measurementCandidates, type MeasurementCandidate } from '../lib/measure-selection';
+import type { InspectionEntityKind, InspectionHit, InspectionPickReceiver } from '../lib/inspection-contracts';
 import { BRepRenderer, OVERLAY_LAYER, type CameraState, type LiveGeometryPayload, type SectionClipInput, type SectionClipState } from './renderer';
+import { buildInspectionHit, nodeInspectionPose, type NodeInspectionPose } from './inspection-hit';
 
 export type { LiveGeometryPayload, SectionClipInput, SectionClipState };
 import type { PackageFiles } from './product-package';
@@ -28,6 +30,8 @@ export type PickResult = {
   entity: Entity | null;
   /** Ctrl/Cmd was held: add to (or toggle in) the selection instead of replacing it. */
   additive?: boolean;
+  /** The shared hit of the same intersection (E-04); absent when the node is not a bound instance. */
+  hit?: InspectionHit;
 };
 export type { CameraState };
 
@@ -51,6 +55,11 @@ export type SceneViewOptions = {
 };
 
 type Mark = { key: string; color: string; overlays: THREE.Object3D[] };
+
+/** Where vertex *index* of a vertex cloud is (Three world): the vertex itself, not the ray's nearest point. */
+function vertexWorldPoint(points: THREE.Points, index: number): THREE.Vector3 {
+  return new THREE.Vector3().fromBufferAttribute(points.geometry.getAttribute('position'), index).applyMatrix4(points.matrixWorld);
+}
 
 export class SceneView {
   readonly engine: BRepRenderer;
@@ -214,12 +223,14 @@ export class SceneView {
 
   pick(event: PointerEvent): PickResult | null {
     if (this.selectionMode === 'sketch') return null; // sketches are picked by the sketch layer, not by ray
+    this.engine.modelRoot.updateMatrixWorld(true);
     this.pointerRay(event);
     const hits = this.raycaster.intersectObjects(this.engine.modelRoot.children, true).filter((hit) => {
       if (hit.object.userData.pickable === false || !this.isEffectivelyVisible(hit.object)) return false;
       return typeof hit.object.userData.nodeId === 'string';
     });
     const meshHit = hits.find((hit) => hit.object instanceof THREE.Mesh);
+    let edgeOrVertex: THREE.Intersection | undefined;
     if (this.selectionMode === 'component' || this.selectionMode === 'solid' || this.selectionMode === 'face') {
       if (!meshHit) return null;
     } else {
@@ -243,22 +254,28 @@ export class SceneView {
         const occlusionAllowance = this.selectionMode === 'edge' ? this.raycaster.params.Line.threshold : this.raycaster.params.Points.threshold;
         if (candidate.distance > meshHit.distance + occlusionAllowance * 1.5) return null;
       }
+      edgeOrVertex = candidate;
     }
-    const hit = (this.selectionMode === 'edge' || this.selectionMode === 'vertex')
-      ? hits.find((item) => this.selectionMode === 'edge' ? item.object instanceof THREE.LineSegments : item.object instanceof THREE.Points) ?? meshHit
-      : meshHit;
+    // the intersection that passed the checks above is the one returned: never look the list up again (a hidden seam
+    // edge in front of the candidate would answer otherwise)
+    const hit = edgeOrVertex ?? meshHit;
     if (!hit) return null;
     const nodeId = hit.object.userData.nodeId as string;
     const node = this.engine.nodes.find((item) => item.node_id === nodeId);
     const sidecar = this.sidecarFor(node);
+    const shared = (kind: InspectionEntityKind | null, entityId: string | null, point: THREE.Vector3) => {
+      const inspection = buildInspectionHit(this.engine, nodeId, kind, entityId, point);
+      return inspection ? { hit: inspection } : {};
+    };
     if (this.selectionMode === 'component') {
-      return { nodeId, entityId: null, mode: 'component', entity: null };
+      return { nodeId, entityId: null, mode: 'component', entity: null, ...shared(null, null, hit.point) };
     }
     if (this.selectionMode === 'solid') {
       const solid = sidecar?.entities.find((item) => item.kind === 'solid') ?? null;
-      return { nodeId, entityId: solid?.entity_id ?? null, mode: 'solid', entity: solid };
+      return { nodeId, entityId: solid?.entity_id ?? null, mode: 'solid', entity: solid, ...shared(null, solid?.entity_id ?? null, hit.point) };
     }
     let entityId: string | undefined;
+    let point = hit.point;
     if (this.selectionMode === 'face' && hit.object instanceof THREE.Mesh && typeof hit.faceIndex === 'number') {
       const triangleOffset = hit.faceIndex * 3;
       entityId = sidecar?.face_groups.find((group: FaceGroup) => triangleOffset >= group.first_index && triangleOffset < group.first_index + group.index_count)?.entity_id;
@@ -266,9 +283,11 @@ export class SceneView {
       entityId = this.edgeEntityIdForHit(hit, sidecar);
     } else if (this.selectionMode === 'vertex' && hit.object instanceof THREE.Points && typeof hit.index === 'number') {
       entityId = hit.object.userData.vertexEntityIds?.[hit.index];
+      point = vertexWorldPoint(hit.object, hit.index);
     }
     if (!entityId) return null;
-    return { nodeId, entityId, mode: this.selectionMode, entity: this.entityFor(nodeId, entityId) };
+    const mode = this.selectionMode;
+    return { nodeId, entityId, mode, entity: this.entityFor(nodeId, entityId), ...shared(mode, entityId, point) };
   }
 
   /** Candidates for the measurement tool. Both hover and commit use this query. */
@@ -310,7 +329,7 @@ export class SceneView {
       if (object instanceof THREE.Points && hit.index !== undefined && object.userData.vertexEntityIds) {
         kind = 'vertex';
         entityId = object.userData.vertexEntityIds[hit.index];
-        point = new THREE.Vector3().fromBufferAttribute(object.geometry.getAttribute('position'), hit.index).applyMatrix4(object.matrixWorld);
+        point = vertexWorldPoint(object, hit.index);
       } else if (object instanceof THREE.LineSegments) {
         kind = 'edge';
         entityId = this.edgeEntityIdForHit(hit, sidecar);
@@ -338,12 +357,44 @@ export class SceneView {
         const occluder = surfaceRay.intersectObjects(modelRoot.children, true).find(meshIsVisible);
         if (occluder && occluder.distance + 0.000005 < depth) continue;
       }
+      // the shared hit is built from this very candidate, so what a tool is offered is what it gets
+      const shared = buildInspectionHit(this.engine, node.node_id, kind, entityId, point);
       results.push({
         nodeId: node.node_id, entityId, kind, instanceLabel: node.display_name,
         pointWorld: [point.x, point.y, point.z], screenDistance, depth,
+        ...(shared ? { hit: shared } : {}),
       });
     }
     return results;
+  }
+
+  /** The shared hit under a pointer event (E-04): the first candidate of the measurement query (a vertex before an edge
+   * before a face, then the nearest on screen), so a tool and the measurement agree on what a click means.  null when
+   * nothing bound is under the pointer. */
+  pickInspectionHit(event: PointerEvent): InspectionHit | null {
+    return measurementCandidates(this.pickMeasurementCandidates(event), emptyMeasurementSelection()).find((candidate) => candidate.hit)?.hit ?? null;
+  }
+
+  /** A click handler for setInspectionTool that hands *receiver* each shared hit once; a click on nothing bound is
+   * consumed and goes nowhere (the tool still owns the viewport). */
+  inspectionHitReceiver(receiver: InspectionPickReceiver): (event: PointerEvent) => void {
+    return (event) => {
+      const hit = this.pickInspectionHit(event);
+      if (hit) receiver(hit);
+    };
+  }
+
+  /** Whether *hit* was made in the scene on screen now and its node still is that instance.  A tool holding a hit
+   * checks this before it sends the hit on (a model swap or a clear makes every older hit stale). */
+  isHitCurrent(hit: InspectionHit): boolean {
+    return hit.sceneGeneration === this.engine.sceneGeneration &&
+      this.engine.nodeOccurrence(hit.nodeId)?.occurrenceKey === hit.occurrenceKey;
+  }
+
+  /** A node's assembled and display matrices and the model root's now (fresh copies), for re-projecting a local point
+   * with scene/explode-pose.ts or lib/annotation-anchor.ts; null for a node not on screen. */
+  inspectionPose(nodeId: string): NodeInspectionPose | null {
+    return nodeInspectionPose(this.engine, nodeId);
   }
 
   private edgeEntityIdForHit(hit: THREE.Intersection, sidecar: EntitySidecar | null): string | undefined {

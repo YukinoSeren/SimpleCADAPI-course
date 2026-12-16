@@ -77,6 +77,9 @@ function painterOrder(a: RenderItem, b: RenderItem, back: boolean): number {
   return n(a.groupOrder) - n(b.groupOrder) || n(a.renderOrder) - n(b.renderOrder) || depth || n(a.id) - n(b.id);
 }
 
+/** A node's identity in the model's binding (E-02c): the instance, and the definition and raw body it draws. */
+export type NodeOccurrence = { readonly occurrenceKey: string; readonly definitionBindingKey: string };
+
 export type CameraProjection = 'perspective' | 'orthographic';
 
 export type CameraState = {
@@ -1345,6 +1348,11 @@ private buildPreviewPart(part: PreviewPart): BuiltPart {
       object.userData.nodeId = item.nodeId;
       object.userData.definitionId = item.definitionId;
       object.userData.partKey = item.partKey;
+      // the instance a binding resolves (E-02c): read back by shared hits (E-04, see nodeOccurrence)
+      if (item.occurrenceKey !== undefined && item.definitionBindingKey !== undefined) {
+        object.userData.occurrenceKey = item.occurrenceKey;
+        object.userData.definitionBindingKey = item.definitionBindingKey;
+      }
       const group = new THREE.Group();
       group.name = item.displayName;
       const faces = new THREE.Mesh(geometry.faces, material(node));
@@ -1655,6 +1663,19 @@ private buildPreviewPart(part: PreviewPart): BuiltPart {
 
   nodeObject(nodeId: string): THREE.Group | undefined {
     return this.nodeObjects.get(nodeId);
+  }
+
+  /** The binding identity of a node on screen (E-02c keys from the preview); null for a node no binding resolves, or
+   * no such node.  It lives on the node's own object, so a replaced scene never answers with the old instance. */
+  nodeOccurrence(nodeId: string): NodeOccurrence | null {
+    const data = this.nodeObjects.get(nodeId)?.userData;
+    if (typeof data?.occurrenceKey !== 'string' || typeof data.definitionBindingKey !== 'string') return null;
+    return { occurrenceKey: data.occurrenceKey, definitionBindingKey: data.definitionBindingKey };
+  }
+
+  /** The binding the page vouches for as the model on screen now (see setFrameContext); null when none. */
+  get currentBindingId(): string | null {
+    return this.frameContext?.().binding?.bindingId ?? null;
   }
 
   entityFor(nodeId: string, entityId: string): Entity | null {

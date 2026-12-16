@@ -15,5 +15,6 @@ export {
   type CameraProjection,
   type CameraState,
   type LiveGeometryPayload,
+  type NodeOccurrence,
 } from './brep-renderer';
 export type { SectionClipInput, SectionClipState } from '../section-clip';
