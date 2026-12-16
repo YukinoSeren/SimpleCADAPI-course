@@ -37,6 +37,7 @@ import { GroundGrid } from '../ground-grid';
 import type { Entity, EntitySidecar, FaceGroup, SceneManifest, SceneNode, Vec3 } from '../scene2';
 import { snapshotPixels } from './snapshot-pixels';
 import { DisplayMatrices, type DisplayMatrixUpdate } from './display-matrices';
+import type { FrameContext, PresentedFrame } from '../presented-frame';
 
 /** Render layers: faces (0, default) go through lighting + AO; edges (1) and
  * annotation overlays (2) composite AFTER the AO pass so their color is
@@ -95,6 +96,13 @@ export type BRepRendererOptions = {
 };
 
 type Resolution = { width: number; height: number };
+
+/** Each renderer (each canvas) is one viewport generation of the page (see presented-frame.ts). */
+let nextViewportGeneration = 1;
+const NO_FRAME_CONTEXT: FrameContext = Object.freeze({ binding: null, explode: null });
+const vec3 = (v: THREE.Vector3) => Object.freeze([v.x, v.y, v.z] as const);
+const frozenElements = (m: THREE.Matrix4) => Object.freeze([...m.elements]);
+type PreparedFrame = Omit<PresentedFrame, 'camera' | 'viewport'>;
 
 /** Direct geometry channel payload (no .scadpkg container): the authoring
  * runtime tessellates the live solid and ships the render mesh as-is. */
@@ -249,6 +257,12 @@ export class BRepRenderer implements InspectionDisplayMatrices {
   private gizmoHover: GizmoHandle | null = null;
   /** Orthographic projection asked for by the user (the sketch canvas projects orthographically whatever this says). */
   private preferOrthographic = false;
+  /** This canvas's viewport generation: frames of another renderer never compare equal to this one's. */
+  readonly viewportGeneration = nextViewportGeneration++;
+  private frameCounter = 0;
+  private frameContext: (() => FrameContext) | null = null;
+  private latestFrame: PresentedFrame | null = null;
+  private readonly frameListeners = new Set<(frame: PresentedFrame) => void>();
 
   constructor(host: HTMLElement, options: BRepRendererOptions = {}) {
     this.host = host;
@@ -474,6 +488,9 @@ export class BRepRenderer implements InspectionDisplayMatrices {
     if (!target && !moved && !this.needsRender) return;
     if (!target) this.needsRender = false;
     this.ground.update(this.camera, this.controls.target);
+    // an on-screen render is a presented frame: its record is taken now, when everything it draws is in place, and
+    // published once the render was submitted (an offscreen render, e.g. snapshotPng, is not one)
+    const frame = target ? null : this.prepareFrame();
     const previousTarget = this.renderer.getRenderTarget();
     try {
       this.renderGizmo();
@@ -481,6 +498,92 @@ export class BRepRenderer implements InspectionDisplayMatrices {
       this.pipeline.render();
     } finally {
       this.renderer.setRenderTarget(previousTarget);
+    }
+    if (frame) this.publishFrame(frame);
+  }
+
+  // -- presented frames (E-05) ----------------------------------------------------------------------
+
+  /** What the page knows of the model on screen, read when each frame is prepared (session, binding, explode step).
+   * null: frames carry no binding. */
+  setFrameContext(provider: (() => FrameContext) | null): void {
+    this.frameContext = provider;
+  }
+
+  /** The last frame drawn on screen, or null before the first one (and after dispose). */
+  get presentedFrame(): PresentedFrame | null {
+    return this.latestFrame;
+  }
+
+  /** Called after each on-screen render was submitted, with that render's frame.  Returns the unsubscribe function. */
+  onFramePresented(listener: (frame: PresentedFrame) => void): () => void {
+    this.frameListeners.add(listener);
+    return () => { this.frameListeners.delete(listener); };
+  }
+
+  /** Ask for one more presented frame although nothing changed (a consumer waiting for a frame after some event). */
+  requestFrame(): void {
+    this.needsRender = true;
+  }
+
+  /** The frame's identity and the scene state it draws, taken before the render. */
+  private prepareFrame(): PreparedFrame {
+    const context = this.frameContext?.() ?? NO_FRAME_CONTEXT;
+    this.modelRoot.updateWorldMatrix(true, false);
+    return {
+      viewportGeneration: this.viewportGeneration,
+      frameId: ++this.frameCounter,
+      backend: this.backend,
+      binding: context.binding,
+      sceneGeneration: this.sceneRevision,
+      poseRevision: this.poses.poseRevision,
+      root: frozenElements(this.modelRoot.matrixWorld),
+      poses: this.poses.snapshot(),
+      explode: context.explode,
+    };
+  }
+
+  /** The camera and viewport as the render that just ran used them (it may have set the camera's clip space). */
+  private completeFrame(prepared: PreparedFrame): PresentedFrame {
+    const camera = this.camera;
+    camera.updateMatrixWorld();
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    const buffer = this.renderer.getDrawingBufferSize(new THREE.Vector2());
+    return Object.freeze({
+      ...prepared,
+      camera: Object.freeze({
+        projection: isOrthographic(camera) ? 'orthographic' : 'perspective',
+        position: vec3(camera.position),
+        target: vec3(this.controls.target),
+        up: vec3(camera.up),
+        fovDeg: camera.fov,
+        near: camera.near,
+        far: camera.far,
+        matrixWorld: frozenElements(camera.matrixWorld),
+        viewMatrix: frozenElements(camera.matrixWorldInverse),
+        projectionMatrix: frozenElements(camera.projectionMatrix),
+        clipDepth: camera.coordinateSystem === THREE.WebGPUCoordinateSystem ? 'zero-to-one' : 'minus-one-to-one',
+      }),
+      viewport: Object.freeze({
+        originCss: Object.freeze([rect.left, rect.top] as const),
+        widthCss: rect.width,
+        heightCss: rect.height,
+        pixelRatio: this.renderer.getPixelRatio(),
+        drawingBuffer: Object.freeze([buffer.x, buffer.y] as const),
+      }),
+    } satisfies PresentedFrame);
+  }
+
+  private publishFrame(prepared: PreparedFrame): void {
+    if (this.disposed) return;
+    const frame = this.completeFrame(prepared);
+    this.latestFrame = frame;
+    for (const listener of [...this.frameListeners]) {
+      try {
+        listener(frame);
+      } catch (error) {
+        console.error('[renderer] a presented-frame listener failed', error);
+      }
     }
   }
 
@@ -1528,6 +1631,9 @@ private buildPreviewPart(part: PreviewPart): BuiltPart {
     this.disposed = true;
     this.observer.disconnect();
     this.beforeRenderListeners.clear();
+    this.frameListeners.clear();
+    this.frameContext = null;
+    this.latestFrame = null;
     this.renderer.setAnimationLoop(null);
     this.poses.clearListeners();
     this.clearSceneObjects();

@@ -26,6 +26,38 @@ type NodeEntry = {
   placed: THREE.Matrix4 | null;
 };
 
+/** One node's two poses at one moment, as plain column-major numbers (`Matrix4.fromArray` reads them back). */
+export type FrozenNodePose = {
+  readonly assembled: readonly number[];
+  readonly display: readonly number[];
+};
+
+/** The poses of every node on screen at one pose revision.  Never changes: a later pose gets a new table. */
+export type FrozenPoseTable = ReadonlyMap<string, FrozenNodePose>;
+
+const freezeElements = (matrix: THREE.Matrix4): readonly number[] => Object.freeze([...matrix.elements]);
+const sameElements = (frozen: readonly number[], matrix: THREE.Matrix4): boolean =>
+  matrix.elements.every((value, index) => Object.is(value, frozen[index]));
+
+/** A map nobody can change through its own methods (a frame hands it to other modules). */
+class FrozenMap<K, V> extends Map<K, V> {
+  private sealed = false;
+  constructor(entries: Iterable<readonly [K, V]>) {
+    super(entries);
+    this.sealed = true;
+  }
+  override set(key: K, value: V): this {
+    if (this.sealed) throw new TypeError('a frozen pose table cannot change');
+    return super.set(key, value);
+  }
+  override delete(): boolean {
+    throw new TypeError('a frozen pose table cannot change');
+  }
+  override clear(): void {
+    throw new TypeError('a frozen pose table cannot change');
+  }
+}
+
 /** The result of one change: the event to hand to listeners, and whether a node left or reached its assembled pose. */
 export type DisplayMatrixUpdate = {
   event: DisplayMatrixChangeEvent;
@@ -48,6 +80,23 @@ export class DisplayMatrices {
   private readonly listeners = new Set<(event: DisplayMatrixChangeEvent) => void>();
   private revision = 0;
   private readonly scratch = new THREE.Matrix4();
+  private frozen: { revision: number; table: FrozenPoseTable } = { revision: -1, table: new FrozenMap([]) };
+
+  /** The poses of every node at the current revision (E-05 frames carry it).  The same table comes back until a pose
+   * changes; a new table reuses the entries of the nodes that did not move, so an animation frame copies only what
+   * moved. */
+  snapshot(): FrozenPoseTable {
+    if (this.frozen.revision === this.revision) return this.frozen.table;
+    const previous = this.frozen.table;
+    const entries: [string, FrozenNodePose][] = [];
+    for (const [nodeId, entry] of this.entries) {
+      const kept = previous.get(nodeId);
+      const same = kept && sameElements(kept.display, entry.display) && sameElements(kept.assembled, entry.assembled);
+      entries.push([nodeId, same ? kept : Object.freeze({ assembled: freezeElements(entry.assembled), display: freezeElements(entry.display) })]);
+    }
+    this.frozen = { revision: this.revision, table: new FrozenMap(entries) };
+    return this.frozen.table;
+  }
 
   /** Bumped by every change of a display matrix and by every scene replacement. */
   get poseRevision(): number {
@@ -92,6 +141,7 @@ export class DisplayMatrices {
   clear(): void {
     this.entries.clear();
     this.displacedIds.clear();
+    this.frozen = { revision: -1, table: new FrozenMap([]) };
   }
 
   /** modelRoot-local assembled matrix of a node (a copy), or null for a node not on screen. */
