@@ -1335,6 +1335,7 @@ class WorkspaceState:
             if result.get("ok"):
                 # (the server took the model when the kernel posted it; if it did not, it cannot tell why)
                 self._finish_publish(attempt, "unknown", "the kernel reported a publish the server did not take")
+                self._settle_binding(result.get("binding"))
                 self._last_publish_error = ""
                 self._stopped = False
                 return
@@ -1354,6 +1355,98 @@ class WorkspaceState:
             if message != self._last_publish_error:
                 self._last_publish_error = message
                 self.hub.broadcast({"type": "status", "error": message[-300:]})
+
+    def _settle_binding(self, report: Any) -> None:
+        """The kernel bound the model the server took (or could not): confirm that binding, or revoke it with the
+        kernel's reasons (E-02c).  A report of a binding that is no longer current changes nothing; no report (a kernel
+        that binds nothing) leaves the binding pending, so it is never queryable."""
+        if not isinstance(report, dict) or not isinstance(report.get("binding_id"), str):
+            return
+        binding_id = report["binding_id"]
+        if report.get("ok") is True:
+            self.confirm_binding(binding_id)
+            return
+        problems = [str(problem) for problem in report.get("problems") or []] or ["the kernel could not bind the model"]
+        self.revoke_binding(binding_id, "the model cannot be resolved: " + "; ".join(problems)[:300])
+
+    def query_refusal(self, identity: Any) -> tuple[str, str] | None:
+        """Why a formal query naming *identity* may not run now: ``(error_code, message)``, else ``None``.
+
+        *identity* carries the session and binding a page copied from the state it applied: ``server_instance_id``,
+        ``activation_epoch``, ``kernel_epoch`` and ``binding_id`` (``inspection-http-1``'s query identity).  A query of
+        another server instance, activation or kernel, or of a binding that is not the current one, is ``stale_model``;
+        the current binding not yet confirmed (or no complete model) is ``not_ready``.  A route checks before it asks
+        the kernel and again before it answers: the binding may have moved on meanwhile.
+        """
+        if not isinstance(identity, dict):
+            return "invalid_request", "the query is not an object"
+        fields = ("server_instance_id", "activation_epoch", "kernel_epoch", "binding_id")
+        missing = [name for name in fields if name not in identity]
+        if missing:
+            return "invalid_request", "the query lacks " + ", ".join(missing)
+        if not isinstance(identity["binding_id"], str) or not identity["binding_id"]:
+            return "invalid_request", "binding_id must be a non-empty string"
+        if not isinstance(identity["server_instance_id"], str) or not all(
+            isinstance(identity[name], int) and not isinstance(identity[name], bool) and identity[name] >= 0
+            for name in ("activation_epoch", "kernel_epoch")
+        ):
+            return "invalid_request", "server_instance_id is a string and the epochs are counters"
+        with self.publish.lock:
+            current = self.publish.current
+        same_session = (
+            identity["server_instance_id"] == current.server_instance_id
+            and identity["activation_epoch"] == current.activation_epoch
+            and identity["kernel_epoch"] == current.kernel_epoch
+        )
+        if not same_session:
+            return "stale_model", "the query is of another server, notebook activation or kernel"
+        if identity["binding_id"] != current.binding_id:
+            return "stale_model", "the query is of a binding that is not the current one"
+        if not current.queryable:
+            return "not_ready", "the model's binding is not confirmed yet"
+        return None
+
+    def resolve_query(self, request: Any) -> tuple[int, dict]:
+        """Resolve *request* (a query identity with its ``request_id``, plus ``entities`` or an ``occurrence_key``) on the
+        kernel's binding: ``(HTTP status, reply)``.  The reply echoes the query identity and adds what the binding
+        resolved, or the contract's ``error_code``.  Checked against the current binding before the kernel is asked and
+        again after it answered."""
+
+        def counter(value: Any) -> bool:
+            return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 9007199254740991
+
+        def identifier(value: Any) -> bool:
+            return isinstance(value, str) and bool(value)
+
+        # Only the correlation values that are well formed are echoed (``inspection-http-1``: what the request could
+        # be read for).
+        valid = {"server_instance_id": identifier, "binding_id": identifier, "activation_epoch": counter, "kernel_epoch": counter, "request_id": counter}
+        echo = {name: request[name] for name, ok in valid.items() if isinstance(request, dict) and name in request and ok(request[name])}
+        refusal = self.query_refusal(request)
+        if isinstance(request, dict) and not counter(request.get("request_id")):
+            refusal = ("invalid_request", "request_id must be a counter (an integer from 0 to 2^53 - 1)")
+        elif refusal is None and "entities" not in request and "occurrence_key" not in request:
+            refusal = ("invalid_request", "the query names no entities and no occurrence_key")
+        if refusal is not None:
+            code, message = refusal
+            return (400 if code == "invalid_request" else 409), {"ok": False, "error_code": code, "message": message, **echo}
+        kernel = self.kernel
+        if kernel is None or not hasattr(kernel, "resolve_binding"):
+            return 409, {"ok": False, "error_code": "not_ready", "message": "no kernel", **echo}
+        query = {name: request[name] for name in ("entities", "occurrence_key") if name in request}
+        try:
+            answer = kernel.resolve_binding(request["binding_id"], query)
+        except Exception as error:  # noqa: BLE001 - a kernel that does not answer is a transport failure, said as such
+            return 502, {"ok": False, "error_code": "transport_error", "message": f"the kernel did not answer ({type(error).__name__})", **echo}
+        refusal = self.query_refusal(request)  # the binding may have moved on while the kernel worked
+        if refusal is not None:
+            code, message = refusal
+            return 409, {"ok": False, "error_code": code, "message": message, **echo}
+        if not answer.get("ok"):
+            code = str(answer.get("error_code") or "internal_error")
+            status = 400 if code in ("invalid_request", "invalid_selection") else 500 if code == "internal_error" else 409 if code == "stale_model" else 422
+            return status, {"ok": False, "error_code": code, "message": str(answer.get("message") or code), **echo}
+        return 200, {**answer, **echo}
 
     def _finish_publish(self, attempt: Attempt | None, status: str, reason: str | None) -> None:
         """The settle of *attempt* is over: if the server did not take its model, say how it ended (see
@@ -2230,7 +2323,14 @@ def create_app(state: WorkspaceState) -> Starlette:
             name="after-publish",
             daemon=True,
         ).start()
-        return JSONResponse({"ok": True, "revision": state.preview_revision})
+        bound = envelope.get("state") or {}
+        binding = (
+            # the binding the server gave this model: the kernel binds the scene it posted under it (E-02c)
+            {name: bound.get(name) for name in ("binding_id", "server_instance_id", "activation_epoch", "kernel_epoch")}
+            if bound.get("binding_status") in ("pending", "ready")
+            else {}
+        )
+        return JSONResponse({"ok": True, "revision": envelope["revision"], **binding})
 
     async def latest_preview(request: Request) -> Response:
         """The freshest preview bytes; ``X-Sca-Preview-State`` is the publish state of exactly these bytes (without the
@@ -2250,6 +2350,17 @@ def create_app(state: WorkspaceState) -> Starlette:
     async def preview_state(request: Request) -> JSONResponse:
         """The current publish state, plan included (what a page reconnecting is sent first)."""
         return JSONResponse(state.publish.current.to_wire())
+
+    async def resolve_binding(request: Request) -> JSONResponse:
+        """What the current binding resolves a query's instances and entities to (E-02c): the query identity of
+        ``inspection-http-1`` plus ``entities`` (measurement operands) or ``occurrence_key`` (a section target).  The
+        formal measure and section routes resolve the same way inside the kernel; this one says what they would get."""
+        try:
+            body = await request.json()
+        except ValueError:
+            return JSONResponse({"ok": False, "error_code": "invalid_request", "message": "the body is not JSON"}, status_code=400)
+        status, reply = await asyncio.to_thread(state.resolve_query, body)
+        return JSONResponse(reply, status_code=status)
 
     async def refine_preview(request: Request) -> Response:
         """Level of detail: the parts a page sees up close, tessellated again by the kernel at the tolerances it asks
@@ -2593,6 +2704,7 @@ def create_app(state: WorkspaceState) -> Starlette:
         Route("/api/preview/latest", latest_preview, methods=["GET"]),
         Route("/api/preview/state", preview_state, methods=["GET"]),
         Route("/api/preview/refine", refine_preview, methods=["POST"]),
+        Route("/api/binding/resolve", resolve_binding, methods=["POST"]),
         Route("/api/runtime/package", push_package, methods=["POST"]),
         Route("/api/package/latest", latest_package, methods=["GET"]),
         Route("/api/sdk", sdk_index, methods=["GET"]),

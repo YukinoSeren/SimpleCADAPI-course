@@ -12,10 +12,12 @@ publish, and of ``simplecadapi/contracts/inspection-http-1.schema.json``).  It s
   model before a failing cell), ``no_product``, ``failed``, ``unknown`` (the server cannot tell whether it was
   accepted) or ``waiting`` (nothing yet in this kernel epoch).
 * the binding: ``binding_id`` names the accepted complete model of the current kernel, new for every accepted attempt
-  even when the geometry is the same.  It starts ``pending``: the model is complete and shown, but nobody has yet
-  confirmed that it can be queried.  It becomes ``ready`` only when :meth:`PublishState.confirm_binding` is called
-  with that same id (E-02c calls it when the kernel's native instance resolver answers for the binding; until then a
-  binding stays ``pending``), and :meth:`PublishState.revoke_binding` drops it.  A picture from the disk cache, a
+  even when the geometry is the same, and new again when an attempt whose binding was revoked is sent once more (an id
+  is never given out twice, so a confirmation of a revoked binding can never match a later one).  It starts
+  ``pending``: the model is complete and shown, but nobody has yet confirmed that it can be queried.  It becomes
+  ``ready`` only when :meth:`PublishState.confirm_binding` is called with that same id (the server calls it when the
+  kernel reports that its native instance resolver holds that binding, E-02c; until then a binding stays ``pending``),
+  and :meth:`PublishState.revoke_binding` drops it.  A picture from the disk cache, a
   partial model or a model of an older kernel is ``display_only``; nothing is ``none``.  Exact queries (measure,
   section) are allowed only on a ``ready`` binding of a ``complete`` publish, and a page also waits until its viewport
   shows that same model.
@@ -151,6 +153,7 @@ class PublishState:
         self._activation = 0
         self._kernel = 0
         self._publish = 0
+        self._bindings = 0  # every binding id ever given out in this server instance (never reset)
         self._pending: Attempt | None = None  # the attempt the latest settle asked for
         self._accepted: Attempt | None = None  # the attempt whose POST the server took (in this kernel epoch)
         self._current = Composite(server_instance_id, workspace_id, None, 0, 0, 0)
@@ -268,7 +271,8 @@ class PublishState:
         """The server took the model of *attempt* (``None``: a POST with no token, from a tool and not a settle).
 
         A complete model of the current attempt gets a ``pending`` binding (a resend of the same attempt keeps the
-        binding and whether it was confirmed); a partial model or a model nobody asked for is display only.  The caller
+        binding and whether it was confirmed, unless that binding was revoked meanwhile: then it is a new binding); a
+        partial model or a model nobody asked for is display only.  The caller
         holds :attr:`lock` and has checked :meth:`is_current`.
         """
         with self.lock:
@@ -293,8 +297,14 @@ class PublishState:
                     binding_status="display_only",
                     **_plan_fields(_WAITING_PLAN),
                 )
-            binding_id = f"{self._current.server_instance_id}:{attempt.token}"
-            kept = resend and self._current.binding_id == binding_id and self._current.bound
+            # A resend of the attempt whose binding still stands keeps it.  Anything else (a new attempt, a resend after
+            # the binding was revoked) is a new binding with an id never given out before.
+            kept = resend and self._current.bound and self._current.model_publish_id == attempt.publish_id
+            if kept:
+                binding_id = self._current.binding_id
+            else:
+                self._bindings += 1
+                binding_id = f"{self._current.server_instance_id}:{attempt.token}:{self._bindings}"
             return self._commit(
                 model_source="kernel",
                 model_publish_id=attempt.publish_id,

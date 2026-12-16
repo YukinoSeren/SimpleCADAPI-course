@@ -19,9 +19,11 @@ body that feature was applied to, not the last model that built.
 from __future__ import annotations
 
 import json
+import threading
 import time
 import urllib.error
 import urllib.request
+from collections import OrderedDict
 from dataclasses import dataclass
 from collections.abc import Iterable, Mapping, Set as AbstractSet
 from typing import Any
@@ -30,8 +32,13 @@ from ..artifacts.assembly_io import attached_definition
 from ..product.packages import build_product_package, encode_product_package
 from .._cpp import Face, Shell
 from ..scene.preview import (
+    BindingError,
+    BoundEntity,
+    BoundOccurrence,
     PreviewScene,
+    SceneBinding,
     add_surfaces,
+    bind_scene,
     compile_open_bodies,
     compile_preview,
     encode_preview,
@@ -341,14 +348,20 @@ _posted: set[str] = set()
 """The part keys of the preview this kernel last posted: the server holds them (it keeps the parts of its latest model)."""
 
 
-def _post(url: str, data: bytes, step: str, delta: bool, timeout: float) -> None:
+def _post(url: str, data: bytes, step: str, delta: bool, timeout: float) -> dict[str, Any] | None:
+    """POST a preview; the server's JSON reply (``None`` when it sent none)."""
     headers = {"Content-Type": PREVIEW_MEDIA_TYPE, "X-Live-Step": step, "X-Preview-Delta": "1" if delta else "0"}
     if _last_partial is not None:
         # the scene is the model before a failing step: the server tells the pages with the model itself (ASCII JSON)
         headers["X-Preview-Partial"] = json.dumps(_last_partial)
     request = urllib.request.Request(url, data=data, headers=headers, method="POST")
     with urllib.request.urlopen(request, timeout=timeout) as response:
-        response.read()
+        body = response.read()
+    try:
+        reply = json.loads(body) if body else None
+    except ValueError:
+        return None
+    return reply if isinstance(reply, dict) else None
 
 
 def _server_words(error: urllib.error.HTTPError) -> str:
@@ -379,18 +392,145 @@ def publish_preview(url: str, *, step: str = "", timeout: float = 60.0) -> dict[
     posted = time.perf_counter()
     try:
         try:
-            _post(url, data, step, bool(omit), timeout)
+            reply = _post(url, data, step, bool(omit), timeout)
         except urllib.error.HTTPError as error:
             if error.code != 409:
                 raise RuntimeError(f"publishing the preview to {url} failed: {_server_words(error)}") from error
             data = encode_preview(scene)  # the server lacks parts: send it all
-            _post(url, data, step, False, timeout)
+            reply = _post(url, data, step, False, timeout)
     except (urllib.error.URLError, OSError) as error:
         _posted = set()
         raise RuntimeError(f"publishing the preview to {url} failed: {error}") from error
     _posted = set(scene.parts)
     last_timings["post_ms"] = round((time.perf_counter() - posted) * 1000, 1)
-    return {"nodes": len(scene.nodes), "parts": len(scene.parts), "bytes": len(data), **last_timings, "partial": _last_partial}
+    summary: dict[str, Any] = {
+        "nodes": len(scene.nodes),
+        "parts": len(scene.parts),
+        "bytes": len(data),
+        **last_timings,
+        "partial": _last_partial,
+    }
+    binding = _bind_accepted(scene, reply)
+    if binding is not None:
+        summary["binding"] = binding
+    return summary
+
+
+# -- the bindings of this kernel (E-02c) -----------------------------------------------
+#
+# When the server takes a complete model of a publish it asked for, it answers the POST with the binding it gave that
+# model (``binding_id`` and the session it belongs to).  The kernel then binds the very scene it posted under that id
+# (:func:`~simplecadapi.scene.preview.bind_scene`) and reports the binding in the publish's summary; the server confirms
+# it (``ready``) or revokes it on that report.  A partial model, a model nobody asked for and an older kernel's POST get
+# no binding id and nothing is bound.
+#
+# The kernel keeps the latest few bindings: the current one and those a query in flight may still name (the server
+# refuses a query of anything but its current binding; a query that holds a binding object keeps reading it).
+
+_KEEP_BINDINGS = 2
+_bindings: OrderedDict[str, SceneBinding] = OrderedDict()
+_bindings_lock = threading.Lock()
+
+
+def _bind_accepted(scene: PreviewScene, reply: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Bind *scene* under the binding the server's *reply* gave it; the binding's summary (``None``: no binding)."""
+    binding_id = reply.get("binding_id") if isinstance(reply, Mapping) else None
+    if not isinstance(binding_id, str) or not binding_id:
+        return None
+    identity = {name: reply.get(name) for name in ("server_instance_id", "activation_epoch", "kernel_epoch")}  # type: ignore[union-attr]
+    try:
+        binding = bind_scene(scene, binding_id, identity)
+    except Exception as error:  # noqa: BLE001 - a binding that cannot be made is reported, so the server revokes it
+        first = str(error).splitlines()[0] if str(error) else ""
+        return {"binding_id": binding_id, "ok": False, "problems": [f"{type(error).__name__}: {first}"[:300]]}
+    with _bindings_lock:
+        _bindings[binding_id] = binding
+        _bindings.move_to_end(binding_id)
+        while len(_bindings) > _KEEP_BINDINGS:
+            _bindings.popitem(last=False)
+    return binding.summary()
+
+
+def bound_scene(binding_id: str) -> SceneBinding:
+    """The binding *binding_id* this kernel made; :class:`~simplecadapi.scene.preview.BindingError` ``stale_model`` when
+    it holds no such binding (an older one it let go, one of another kernel, one it was never given).
+
+    The server checks a query's session and that *binding_id* is its current ready binding before it asks the kernel;
+    this is the kernel's own check that it resolves on that binding and no other.
+    """
+    with _bindings_lock:
+        binding = _bindings.get(binding_id)
+    if binding is None:
+        raise BindingError("stale_model", f"this kernel holds no binding {binding_id!r}")
+    return binding
+
+
+def resolve_occurrence(binding_id: str, occurrence_key: str) -> BoundOccurrence:
+    """The instance *occurrence_key* of binding *binding_id*: its own raw body and native shape, and A_i (a section).
+
+    Raises :class:`~simplecadapi.scene.preview.BindingError` with the contract's ``error_code``.
+    """
+    return bound_scene(binding_id).occurrence(occurrence_key)
+
+
+def resolve_entities(binding_id: str, operands: Iterable[Mapping[str, Any]]) -> list[BoundEntity]:
+    """Each operand ``{occurrence_key, definition_binding_key, kind, topology_token}`` of binding *binding_id*, resolved
+    in order on its instance's own body (a measurement: ``[e.measurement_entity() for e in ...]``).
+
+    Raises :class:`~simplecadapi.scene.preview.BindingError` for the first operand that is refused.
+    """
+    binding = bound_scene(binding_id)
+    resolved: list[BoundEntity] = []
+    for operand in operands:
+        if not isinstance(operand, Mapping):
+            raise BindingError("invalid_request", "an entity is an object")
+        resolved.append(
+            binding.entity(
+                operand.get("occurrence_key"),  # type: ignore[arg-type]
+                operand.get("definition_binding_key"),  # type: ignore[arg-type]
+                operand.get("kind"),  # type: ignore[arg-type]
+                operand.get("topology_token"),  # type: ignore[arg-type]
+            )
+        )
+    return resolved
+
+
+def describe_resolution(binding_id: str, request: Mapping[str, Any]) -> dict[str, Any]:
+    """JSON of what binding *binding_id* resolves *request* to: ``{"entities": [...]}`` for measurement operands,
+    ``{"occurrence": {...}}`` for a section target (``occurrence_key``), or ``{"error_code", "message"}``.
+
+    What the editor server's resolve route returns, and what an acceptance check compares (the native shapes stay
+    here).
+    """
+    try:
+        binding = bound_scene(binding_id)
+        if "entities" in request:
+            entities = request["entities"]
+            if not isinstance(entities, list) or not entities:
+                raise BindingError("invalid_request", "entities is a non-empty list")
+            return {"ok": True, "entities": [entity.describe() for entity in resolve_entities(binding_id, entities)]}
+        occurrence = binding.occurrence(request.get("occurrence_key"))  # type: ignore[arg-type]
+        return {
+            "ok": True,
+            "occurrence": {
+                "occurrence_key": occurrence.occurrence_key,
+                "definition_binding_key": occurrence.definition_binding_key,
+                "node_id": occurrence.node_id,
+                "kind": occurrence.kind,
+                "definition_id": occurrence.definition_id,
+                "shape_type": str(occurrence.shape.ShapeType()).rsplit("TopAbs_", 1)[-1].lower(),
+                "placement_mm": occurrence.transform,
+                "matrix_mm": occurrence.matrix,
+            },
+        }
+    except BindingError as error:
+        return {"ok": False, **error.to_dict()}
+
+
+def forget_bindings() -> None:
+    """Drop every binding this kernel holds (a test's clean slate)."""
+    with _bindings_lock:
+        _bindings.clear()
 
 
 def workplane_frames(values: dict[str, Any]) -> list[dict[str, Any]]:
@@ -513,6 +653,11 @@ def publish_live(url: str, *, step: str = "", timeout: float = 60.0) -> LivePack
 
 
 __all__ = [
+    "bound_scene",
+    "describe_resolution",
+    "forget_bindings",
+    "resolve_entities",
+    "resolve_occurrence",
     "FailedCell",
     "LiveScope",
     "live_scope",
