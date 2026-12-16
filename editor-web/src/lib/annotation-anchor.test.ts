@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import * as THREE from 'three';
 
 import { placementMatrix } from '../scene/cad-three';
+import { isOrthographic } from '../scene/camera-projection';
 import type { Vec3Mm } from '../scene/explode-pose';
 import { inspectionPose } from '../scene/explode-pose';
 import type { CameraState } from '../scene/renderer';
@@ -158,6 +159,43 @@ describe('anchor projection to CSS pixels', () => {
     const perspective = projectWorldToScreen(cameraFromState(CAMERA), world, VIEWPORT);
     expect(withDefault.x).toBeCloseTo(perspective.x, 9);
     expect(withDefault.y).toBeCloseTo(perspective.y, 9);
+  });
+
+  it('keeps orthographic framing and its projection mark when the projection is refreshed', () => {
+    const orthoState: CameraState = {
+      position: [0.12, -0.09, 0.19],
+      target: [0.015, 0.02, 0.03],
+      up: [0, 0, 1],
+      fov_deg: 42,
+      projection: 'orthographic',
+      width: 800,
+      height: 600,
+    };
+    const world = new THREE.Vector3(0.04, 0.03, 0.06);
+    const camera = cameraFromState(orthoState);
+    expect(isOrthographic(camera)).toBe(true);
+    const before = projectWorldToScreen(camera, world, VIEWPORT);
+
+    camera.updateProjectionMatrix();
+
+    expect(isOrthographic(camera)).toBe(true);
+    const after = projectWorldToScreen(camera, world, VIEWPORT);
+    expect(Math.hypot(after.x - before.x, after.y - before.y)).toBeLessThanOrEqual(2);
+  });
+
+  it('keeps perspective and default-projection framing when the projection is refreshed', () => {
+    const world = new THREE.Vector3(0.04, 0.03, 0.06);
+    for (const state of [CAMERA, { ...CAMERA, projection: undefined }]) {
+      const camera = cameraFromState(state);
+      expect(isOrthographic(camera)).toBe(false);
+      const before = projectWorldToScreen(camera, world, VIEWPORT);
+
+      camera.updateProjectionMatrix();
+
+      expect(isOrthographic(camera)).toBe(false);
+      const after = projectWorldToScreen(camera, world, VIEWPORT);
+      expect(Math.hypot(after.x - before.x, after.y - before.y)).toBeLessThanOrEqual(2);
+    }
   });
 
   it('round-trips screen and depth back to the local anchor within 1e-6 mm and 2 CSS px', () => {

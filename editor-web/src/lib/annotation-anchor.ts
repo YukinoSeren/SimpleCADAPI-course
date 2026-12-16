@@ -10,7 +10,7 @@
 import * as THREE from 'three';
 
 import { CAD_TO_GLTF, GLTF_TO_CAD } from '../scene/cad-three';
-import { applyOrthographic } from '../scene/camera-projection';
+import { installProjectionSwitch } from '../scene/camera-projection';
 import { localCadPointToWorld, worldPointToPose, type InspectionPose, type Vec3Mm } from '../scene/explode-pose';
 import type { CameraState } from '../scene/renderer';
 
@@ -84,7 +84,8 @@ export function worldToDisplayCad(pose: InspectionPose, worldPoint: THREE.Vector
 
 // -- camera and CSS pixel projection -----------------------------------------------------------
 
-/** Build a Three camera at the saved state.  Orthographic uses the renderer's framing. */
+/** Build a Three camera at the saved state.  Orthographic uses the renderer's framing, carries the renderer's
+ *  orthographic mark and installs its projection switch, so a later `updateProjectionMatrix()` keeps the framing. */
 export function cameraFromState(
   state: CameraState,
   viewport?: { readonly width: number; readonly height: number },
@@ -100,12 +101,13 @@ export function cameraFromState(
   const far = Math.max(distance * 1e4, 10);
 
   const camera = new THREE.PerspectiveCamera(state.fov_deg, width / height, near, far);
+  installProjectionSwitch(camera, () => camera.position.distanceTo(target));
   camera.position.copy(position);
   camera.up.copy(up);
   camera.lookAt(target);
   camera.updateMatrixWorld(true);
-  if (state.projection === 'orthographic') applyOrthographic(camera, distance);
-  else camera.updateProjectionMatrix();
+  camera.userData.orthographic = state.projection === 'orthographic';
+  camera.updateProjectionMatrix();
   return camera;
 }
 
