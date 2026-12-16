@@ -259,8 +259,17 @@ function validateCamera(value: unknown, issues: Issues): InspectionRecordCamera 
   const position = readVec3(v.position, 'camera.position', issues);
   const target = readVec3(v.target, 'camera.target', issues);
   const up = readVec3(v.up, 'camera.up', issues);
-  if (up && up[0] === 0 && up[1] === 0 && up[2] === 0) {
-    add(issues, 'invalid-value', 'camera.up', 'camera.up must not be the zero vector');
+  // Three.js normalizes and measures vectors with squared sums: finite components can still overflow or underflow there.
+  for (const [label, vector] of [['camera.position', position], ['camera.target', target], ['camera.up', up]] as const) {
+    if (vector === undefined) continue;
+    const squared = vector[0] * vector[0] + vector[1] * vector[1] + vector[2] * vector[2];
+    if (!Number.isFinite(squared)) add(issues, 'invalid-value', label, `${label} is too large to use as a camera vector`);
+    else if (label === 'camera.up' && squared === 0) {
+      add(issues, 'invalid-value', label, 'camera.up must be a non-zero direction');
+    }
+  }
+  if (position && target && position[0] === target[0] && position[1] === target[1] && position[2] === target[2]) {
+    add(issues, 'invalid-value', 'camera.position', 'camera.position must not coincide with camera.target');
   }
   const fov = readNumber(v.fov_deg, 'camera.fov_deg', issues);
   if (fov !== undefined && (fov <= 0 || fov >= 180)) {
@@ -356,8 +365,12 @@ export function parseInspectionRecord(value: unknown): ParseResult<InspectionRec
     return { ok: false, errors: Object.freeze(issues.map((issue) => Object.freeze(issue))) };
   }
   const v = value;
-  if (v.schema !== undefined && v.schema !== INSPECTION_RECORD_SCHEMA) {
-    add(issues, 'unsupported-schema', 'schema', `unsupported inspection record schema: ${String(v.schema)}`);
+  if (v.schema !== undefined) {
+    if (typeof v.schema !== 'string') {
+      add(issues, 'invalid-type', 'schema', 'schema must be a string');
+    } else if (v.schema !== INSPECTION_RECORD_SCHEMA) {
+      add(issues, 'unsupported-schema', 'schema', `unsupported inspection record schema: ${v.schema}`);
+    }
   }
   const model = v.model === undefined ? null : validateModel(v.model, issues);
   const camera = v.camera === undefined ? null : validateCamera(v.camera, issues);
@@ -369,10 +382,11 @@ export function parseInspectionRecord(value: unknown): ParseResult<InspectionRec
     } else {
       const seenIds = new Set<string>();
       const list: AnnotationRecord[] = [];
-      v.annotations.forEach((item, index) => {
-        const annotation = validateAnnotation(item, index, issues, seenIds);
+      // An index loop (not forEach) visits holes in a sparse array, so they still produce a diagnostic.
+      for (let index = 0; index < v.annotations.length; index++) {
+        const annotation = validateAnnotation(v.annotations[index], index, issues, seenIds);
         if (annotation !== null) list.push(annotation);
-      });
+      }
       if (list.length === v.annotations.length) annotations = Object.freeze(list);
     }
   }

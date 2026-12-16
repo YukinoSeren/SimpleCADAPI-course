@@ -127,9 +127,20 @@ describe('inspection record structure', () => {
     expectInvalid(parseInspectionRecord(withoutSchema), 'missing-field', 'schema');
   });
 
+  it('rejects a non-string schema without throwing, through both entry points', () => {
+    const record = { ...validRecord(), schema: { toString: 0 } };
+    expectInvalid(parseInspectionRecord(record), 'invalid-type', 'schema');
+    expectInvalid(parseInspectionRecordJson(JSON.stringify(record)), 'invalid-type', 'schema');
+  });
+
   it('rejects a non-object document', () => {
     expectInvalid(parseInspectionRecord([]), 'invalid-type', '');
     expectInvalid(parseInspectionRecord('text'), 'invalid-type', '');
+  });
+
+  it('reports a diagnostic for a sparse annotations array', () => {
+    const annotations = new Array(1);
+    expectInvalid(parseInspectionRecord({ ...validRecord(), annotations }), 'invalid-type', 'annotations[0]');
   });
 
   it.each([
@@ -181,6 +192,23 @@ describe('inspection record camera validation', () => {
     ['height negative', { height: -1 }, 'invalid-value', 'camera.height'],
     ['missing fov', { fov_deg: undefined }, 'missing-field', 'camera.fov_deg'],
   ])('rejects %s', (_label, patch, code, path) => {
+    expectInvalid(parseInspectionRecord(camera(patch)), code, path);
+  });
+
+  it.each(['perspective', 'orthographic'] as const)(
+    'rejects a camera whose position coincides with its target (%s)',
+    (projection) => {
+      const record = camera({ position: [0, 0, 0], target: [0, 0, 0], up: [0, 1, 0], projection });
+      expectInvalid(parseInspectionRecord(record), 'invalid-value', 'camera.position');
+      expectInvalid(parseInspectionRecordJson(JSON.stringify(record)), 'invalid-value', 'camera.position');
+    },
+  );
+
+  it.each([
+    ['a tiny up vector', { up: [1e-300, 0, 0] }, 'invalid-value', 'camera.up'],
+    ['a huge up vector', { up: [1e200, 0, 0] }, 'invalid-value', 'camera.up'],
+    ['a huge position', { position: [1e308, 0, 0] }, 'invalid-value', 'camera.position'],
+  ])('rejects %s that cannot be normalized or measured', (_label, patch, code, path) => {
     expectInvalid(parseInspectionRecord(camera(patch)), code, path);
   });
 });
