@@ -27,6 +27,7 @@ vi.mock('three/webgpu', async (importOriginal) => {
     getPixelRatio() { return 1; }
     setSize() {}
     getSize(target: THREE.Vector2) { return target.set(200, 200); }
+    getDrawingBufferSize(target: THREE.Vector2) { return target.set(200, 200); }
     setAnimationLoop() {}
     setRenderTarget() {}
     getRenderTarget() { return null; }

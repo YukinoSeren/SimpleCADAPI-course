@@ -5,6 +5,7 @@ import type { ParamValue } from "@/components/ParamControl";
 import { Dock } from "@/components/Dock";
 import { FeatureDialog, type DialogRequest } from "@/components/FeatureDialog";
 import { SelectionBar } from "@/components/SelectionBar";
+import { ExplodeStepsPanel } from "@/components/ExplodeStepsPanel";
 import { MeasurementSelectionPanel } from "@/components/MeasurementSelectionPanel";
 import { selectionAnchorMm } from "@/lib/selection-anchor";
 import { SketchScene } from "@/components/SketchScene";
@@ -39,6 +40,7 @@ import * as THREE from "three";
 import { addConnectorFrame, connectorFrameFromFace, setConnectorsCommand, setRef } from "@/lib/assembly";
 import { useAssemblyEditor, useConnectorDraft } from "@/lib/useAssembly";
 import { useInspectionTools } from "@/lib/useInspectionTools";
+import { useExplodeSteps } from "@/lib/useExplodeSteps";
 import { useMeasurementSelection } from "@/lib/useMeasurementSelection";
 import { activateMeasurement } from "@/lib/measure-selection";
 import { Header } from "@/components/Header";
@@ -1739,6 +1741,9 @@ export function App() {
   const placingHole = dialog?.spec.id === "hole";
   const otherToolActive = !!(placing || drawing || sketching || session || guiBusy || (dialog && !placingHole));
   const measurement = useMeasurementSelection(viewRef, sceneVersion, otherToolActive || placingHole);
+  // explode steps move parts on screen only; the placing, drawing and sketching tools read positions from the screen,
+  // so the parts go back while one of them is in use (measurement picks entities, not positions: it keeps its routing)
+  const explode = useExplodeSteps(viewRef, previewState, sceneVersion, otherToolActive || placingHole || mode !== "code");
   const toggleMeasurement = () => {
     if (measurement.active) {
       measurement.stop();
@@ -1847,6 +1852,11 @@ export function App() {
                     />
                   )}
                 </div>
+                {mode === "code" && (
+                  <div className="absolute bottom-3 left-1/2 z-10 max-w-[calc(100%-1rem)] -translate-x-1/2">
+                    <ExplodeStepsPanel state={explode.state} notice={explode.notice} onRequest={explode.request} />
+                  </div>
+                )}
                 <SketchScene
                   viewRef={viewRef}
                   infos={sketchList}

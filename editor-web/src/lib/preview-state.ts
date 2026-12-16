@@ -207,6 +207,14 @@ export class PreviewStateStore {
     this.update(this.held, this.shown, true);
   }
 
+  /** The held state, if the viewport shows its model (whatever its binding); null otherwise.  What the viewport may
+   * vouch for: the explode plan it plays and the session its frames name. */
+  shownState(): PreviewState | null {
+    const state = this.held;
+    if (state === null || state.serverInstanceId !== this.instance || this.shown !== modelKeyOf(state)) return null;
+    return state;
+  }
+
   gate(): InspectionGate {
     const state = this.held;
     if (!this.connected) return { allowed: false, reason: 'disconnected' };

@@ -614,6 +614,10 @@ class MarimoKernel:
             "    if _p.get('partial') is not None:\n"
             "        import json as _pjson\n"
             "        print('SCA-PARTIAL', _pjson.dumps(_p['partial']))\n"
+            # the binding the kernel made of the model the server took (E-02c): the server confirms or revokes it
+            "    if _p.get('binding') is not None:\n"
+            "        import json as _bjson\n"
+            "        print('SCA-BINDING', _bjson.dumps(_p['binding']))\n"
             "except Exception as _e:\n"
             "    print('SCA-PREVIEW-ERROR', type(_e).__name__ + ':', str(_e).splitlines()[0] if str(_e) else '')\n"
             # the workplanes ride along, product or not (a notebook mid-edit has workplanes before it has a product)
@@ -675,6 +679,11 @@ class MarimoKernel:
                     out["partial"] = json.loads(line[len("SCA-PARTIAL "):])
                 except ValueError:
                     pass
+            elif line.startswith("SCA-BINDING "):
+                try:
+                    out["binding"] = json.loads(line[len("SCA-BINDING "):])
+                except ValueError:
+                    pass
         return out
 
     @staticmethod
@@ -717,6 +726,29 @@ class MarimoKernel:
                 except json.JSONDecodeError:
                     return None
         return None
+
+    def resolve_binding(self, binding_id: str, request: dict) -> dict:
+        """What the kernel's binding *binding_id* resolves *request* to (``entities`` or an ``occurrence_key``; see
+        :func:`simplecadapi.runtime.live.describe_resolution`): ``{"ok": True, ...}`` or ``{"ok": False, "error_code",
+        "message"}``.  Raises :class:`KernelError` when the kernel gives no answer."""
+        result = self.execute(
+            "import json as _json\n"
+            "from simplecadapi.runtime.live import describe_resolution as _resolve\n"
+            "try:\n"
+            f"    _r = _resolve({binding_id!r}, _json.loads({json.dumps(json.dumps(request))}))\n"
+            "except Exception as _e:\n"
+            "    _r = {'ok': False, 'error_code': 'internal_error', 'message': (type(_e).__name__ + ': ' + (str(_e).splitlines() or [''])[0])[:300]}\n"
+            "print('SCA-RESOLVED', _json.dumps(_r))\n"
+        )
+        for line in (result.get("log") or "").splitlines():
+            if line.startswith("SCA-RESOLVED "):
+                try:
+                    answer = json.loads(line[len("SCA-RESOLVED "):])
+                except ValueError:
+                    break
+                if isinstance(answer, dict):
+                    return answer
+        raise KernelError((result.get("log") or "the kernel gave no resolution").strip()[-300:])
 
     def refine_preview(self, keys: list[str], linear_tolerance: float, angular_tolerance: float) -> bytes | None:
         """The parts *keys* of the scene last previewed, tessellated at the given tolerances (level of detail): an

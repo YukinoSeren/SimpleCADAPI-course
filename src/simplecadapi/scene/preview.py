@@ -28,9 +28,11 @@ import hashlib
 import json
 import struct
 import threading
+import urllib.parse
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, Collection, Mapping
+from types import MappingProxyType
+from typing import Any, Collection, Literal, Mapping
 
 import numpy as np
 
@@ -79,6 +81,35 @@ class PartPreview:
     triangle_count: int
 
 
+OccurrenceKind = Literal["assembly-occurrence", "part-root", "open-body", "loose-surface"]
+"""The kind of a node: an instance in an assembly, the root of a part product, an open solid of a notebook (no product
+yet), a surface value of the notebook."""
+
+
+def _segment(text: str) -> str:
+    """One percent-encoded key segment: ``/``, ``%`` and every other reserved character are encoded."""
+    return urllib.parse.quote(str(text), safe="")
+
+
+def occurrence_key(kind: OccurrenceKind, path: Collection[str]) -> str:
+    """The instance key of a node: ``occ/<root>/<component>...``, ``part/<id>``, ``body/<part>/<name>`` or
+    ``surface/<name>``, each segment percent-encoded, so a surface ``foo`` and a component ``foo`` never meet."""
+    prefix = {"assembly-occurrence": "occ", "part-root": "part", "open-body": "body", "loose-surface": "surface"}[kind]
+    return "/".join([prefix, *(_segment(segment) for segment in path)])
+
+
+def definition_binding_key(kind: OccurrenceKind, definition: Collection[str], part_key: str) -> str:
+    """The key of one definition and its raw body in a binding: ``def/<definition id>@<geometry>`` (an open solid:
+    ``body/<part>/<name>@<geometry>``, a surface: ``surface/<name>@<geometry>``).
+
+    The geometry is the part key (content and tolerance), so two definitions with the same shape (cubeA, cubeB) get two keys although
+    they share one mesh, and two instances of one definition share one key.
+    """
+    prefix = {"assembly-occurrence": "def", "part-root": "def", "open-body": "body", "loose-surface": "surface"}[kind]
+    geometry = part_key.split("/", 1)[0]
+    return "/".join([prefix, *(_segment(segment) for segment in definition)]) + "@" + geometry
+
+
 @dataclass(frozen=True)
 class PreviewNode:
     node_id: str
@@ -90,6 +121,15 @@ class PreviewNode:
     """The display colour (RGB in [0, 1]): the body's colour, else the material's; ``None`` is the viewer's default."""
     opacity: float | None = None
     """The body's display opacity in [0, 1]; ``None`` is opaque."""
+    kind: OccurrenceKind | None = None
+    """What the node is (see :data:`OccurrenceKind`); ``None`` for a node made by hand, which no binding resolves."""
+    occurrence_key: str | None = None
+    """The node's instance identity in a binding (see :func:`occurrence_key`)."""
+    definition_binding_key: str | None = None
+    """The definition and raw body the node draws, as a binding names them (see :func:`definition_binding_key`)."""
+    body: Any = field(default=None, compare=False, repr=False)
+    """The node's own raw solid (or surface), definition-local: what a binding resolves its tokens on.  Two definitions
+    with the same geometry share one part key (and one mesh) but never one body."""
 
 
 @dataclass
@@ -284,6 +324,7 @@ def compile_preview(
         solids.setdefault(preview.key, body)
         definitions.setdefault(preview.key, part.part_id)
         only = part.bodies[0]
+        kind: OccurrenceKind = "part-root" if len(path) == 1 else "assembly-occurrence"
         nodes.append(
             PreviewNode(
                 node_id="node/" + "/".join(path),
@@ -293,6 +334,10 @@ def compile_preview(
                 placement=placement,
                 color=body_display_color(part, only),
                 opacity=only.opacity,
+                kind=kind,
+                occurrence_key=occurrence_key(kind, path),
+                definition_binding_key=definition_binding_key(kind, (part.part_id,), preview.key),
+                body=body,
             )
         )
 
@@ -349,6 +394,10 @@ def compile_open_bodies(
                 definition_id=part_id,
                 display_name=name,
                 placement=identity_placement(),
+                kind="open-body",
+                occurrence_key=occurrence_key("open-body", (part_id, name)),
+                definition_binding_key=definition_binding_key("open-body", (part_id, name), preview.key),
+                body=solid,
             )
         )
     if not nodes:
@@ -391,6 +440,10 @@ def add_surfaces(
                 display_name=name,
                 placement=identity_placement(),
                 color=SURFACE_COLOR,
+                kind="loose-surface",
+                occurrence_key=occurrence_key("loose-surface", (name,)),
+                definition_binding_key=definition_binding_key("loose-surface", (name,), preview.key),
+                body=shape,
             )
         )
     return scene
@@ -471,6 +524,16 @@ def encode_preview(scene: PreviewScene, omit: Collection[str] = ()) -> bytes:
                 # the display colour and opacity, only when known (a viewer draws its default otherwise)
                 **({"color": [float(c) for c in node.color]} if node.color is not None else {}),
                 **({"opacity": float(node.opacity)} if node.opacity is not None else {}),
+                # the instance identity a binding resolves (E-02c): a page sends these back with an entity's token
+                **(
+                    {
+                        "kind": node.kind,
+                        "occurrence_key": node.occurrence_key,
+                        "definition_binding_key": node.definition_binding_key,
+                    }
+                    if node.occurrence_key is not None
+                    else {}
+                ),
             }
             for node in scene.nodes
         ],
@@ -612,18 +675,325 @@ def entity_info(scene: PreviewScene, entity_id: str) -> dict[str, Any] | None:
     return None
 
 
+# -- the binding of a published scene (E-02c) -----------------------------------------
+#
+# A binding is what the kernel holds for one accepted complete publish: for each instance (occurrence key) its own raw
+# body, the body's native shape, its assembly placement A_i and the definition binding it belongs to, and for each
+# definition binding the tokens of its faces, edges and vertices.  It is immutable: a later publish makes a new one, and
+# whoever holds the old one (a query in flight) keeps reading what it was made from.
+
+EntityKind = Literal["face", "edge", "vertex"]
+ENTITY_KINDS: tuple[EntityKind, ...] = ("face", "edge", "vertex")
+
+BindingErrorCode = Literal["invalid_request", "invalid_selection", "stale_model", "target_missing", "target_ambiguous", "binding_mismatch"]
+
+_VERTEX_TOLERANCE_M = 1e-6
+"""How far (glTF metres) a published vertex may sit from the body's own vertex: float32 roundoff, not a misplaced slot."""
+
+
+class BindingError(ValueError):
+    """A request a binding refuses, with the inspection contract's ``error_code`` (``inspection-http-1``)."""
+
+    def __init__(self, code: BindingErrorCode, message: str) -> None:
+        super().__init__(message)
+        self.code: BindingErrorCode = code
+        self.message = message
+
+    def to_dict(self) -> dict[str, str]:
+        return {"error_code": self.code, "message": self.message}
+
+
+@dataclass(frozen=True)
+class BoundDefinition:
+    """One definition and its raw body in a binding: the token of each of its faces, edges and vertices."""
+
+    definition_binding_key: str
+    definition_id: str
+    part_key: str
+    body: Any
+    """The raw body every token was taken from (the first instance's; another instance's own body is used for it)."""
+    tokens: Mapping[EntityKind, tuple[str, ...]]
+    """The tokens of each kind, in the body's traversal order."""
+
+
+@dataclass(frozen=True)
+class BoundOccurrence:
+    """One instance of a binding: its own raw body, the body's native shape and where the instance stands."""
+
+    occurrence_key: str
+    node_id: str
+    kind: OccurrenceKind
+    definition_binding_key: str
+    definition_id: str
+    body: Any
+    """The instance's own raw solid (or surface), definition-local."""
+    placement: Placement
+    """A_i: the instance in the product, CAD millimetres (the published node transform)."""
+
+    @property
+    def shape(self) -> Any:
+        """The native ``TopoDS_Shape`` of the raw body (definition-local: A_i is not applied)."""
+        return self.body._native_wrapped
+
+    @property
+    def transform(self) -> dict[str, list[float]]:
+        """A_i as the rigid transform a measurement takes (``origin``, ``x_axis``, ``y_axis``, ``z_axis``; mm)."""
+        p = self.placement
+        return {
+            "origin": [float(v) for v in p.origin],
+            "x_axis": [float(v) for v in p.x_axis],
+            "y_axis": [float(v) for v in p.y_axis],
+            "z_axis": [float(v) for v in p.z_axis],
+        }
+
+    @property
+    def matrix(self) -> list[list[float]]:
+        """A_i as a row-major 4x4 matrix (axes as columns, origin in millimetres)."""
+        t = self.transform
+        return [[t["x_axis"][r], t["y_axis"][r], t["z_axis"][r], t["origin"][r]] for r in range(3)] + [[0.0, 0.0, 0.0, 1.0]]
+
+
+@dataclass(frozen=True)
+class BoundEntity:
+    """A face, edge or vertex of one instance, resolved from its token."""
+
+    occurrence: BoundOccurrence
+    kind: EntityKind
+    topology_token: str
+    entity: Any
+    """The SDK's face, edge or vertex of the instance's own body."""
+
+    @property
+    def shape(self) -> Any:
+        """The native sub-shape, definition-local (A_i is :attr:`BoundOccurrence.placement`)."""
+        return self.entity._native_wrapped
+
+    def measurement_entity(self) -> Any:
+        """What M-01's :func:`~simplecadapi.scene.measure.measure_entities` takes for this entity."""
+        from .measure import MeasurementEntity
+
+        return MeasurementEntity(self.occurrence.occurrence_key, self.topology_token, self.shape, self.occurrence.transform)
+
+    def local_point_mm(self) -> list[float]:
+        """A point of the entity in the definition's own CAD millimetres (a vertex's position, else its centre)."""
+        if self.kind == "vertex":
+            return [float(v) for v in _vec(self.entity.get_coordinates())]
+        return [float(v) for v in _vec(self.entity.get_center())]
+
+    def describe(self) -> dict[str, Any]:
+        """JSON for a reply: who it is and where (the native shape stays in the kernel)."""
+        occurrence = self.occurrence
+        local = self.local_point_mm()
+        return {
+            "occurrence_key": occurrence.occurrence_key,
+            "definition_binding_key": occurrence.definition_binding_key,
+            "kind": self.kind,
+            "topology_token": self.topology_token,
+            "node_id": occurrence.node_id,
+            "definition_id": occurrence.definition_id,
+            "shape_type": _shape_type(self.shape),
+            "local_point_mm": local,
+            "assembly_point_mm": [float(v) for v in _vec(occurrence.placement.transform_point(tuple(local)))],
+            "placement_mm": occurrence.transform,
+        }
+
+
+def _shape_type(shape: Any) -> str:
+    name = str(shape.ShapeType())
+    return name.rsplit("TopAbs_", 1)[-1].lower()
+
+
+def _body_tokens(body: Any) -> dict[EntityKind, dict[str, Any]]:
+    """Every face, edge and vertex of *body* by token, in the order its own traversal gives them."""
+    iter_faces = getattr(body, "_iter_faces", None)
+    faces = {str(face.topo_id): face for face in (iter_faces() if iter_faces is not None else [body])}  # a face is its own
+    edges = {str(edge.topo_id): edge for edge in body._iter_edges()}
+    vertices: dict[str, Any] = {}
+    for edge in edges.values():
+        for vertex in edge._iter_vertices():
+            vertices.setdefault(str(vertex.topo_id), vertex)
+    return {"face": faces, "edge": edges, "vertex": vertices}
+
+
+def _mesh_problem(body: Any, tokens: Mapping[EntityKind, Mapping[str, Any]], part: PartPreview) -> str | None:
+    """Why the published mesh of *part* cannot stand for *body*'s tokens (``None``: it can).
+
+    The mesh may come from the cache, made from another object with the same content: its face and edge slots and its
+    vertex order are trusted only when they are this body's own tokens and its vertices sit where this body's are.
+    """
+    faces = {topo for topo, _, _ in part.face_groups}
+    if not faces <= tokens["face"].keys():
+        return "its face slots name faces the body does not have"
+    edges = {topo for topo, _, _ in part.edge_groups}
+    if not edges <= tokens["edge"].keys():
+        return "its edge slots name edges the body does not have"
+    if tuple(part.vertex_ids) != tuple(tokens["vertex"]):
+        return "its vertices are not the body's vertices in the body's order"
+    if str(part.solid_topo_id) != str(body.topo_id):
+        return "its solid is not the body"
+    if part.vertex_ids:
+        own = _gltf(np.asarray([list(_vec(v.get_coordinates())) for v in tokens["vertex"].values()], dtype=np.float64).reshape((-1, 3)))
+        if float(np.abs(own - part.vertex_positions.astype(np.float64)).max()) > _VERTEX_TOLERANCE_M:
+            return "its vertices are not where the body's vertices are"
+    return None
+
+
+@dataclass(frozen=True)
+class SceneBinding:
+    """The immutable resolver of one accepted complete publish (see :func:`bind_scene`)."""
+
+    binding_id: str
+    identity: Mapping[str, Any]
+    """The session the binding belongs to: ``server_instance_id``, ``activation_epoch``, ``kernel_epoch``."""
+    occurrences: Mapping[str, BoundOccurrence]
+    definitions: Mapping[str, BoundDefinition]
+    ambiguous: frozenset[str] = frozenset()
+    """Occurrence keys more than one node claimed: refused, never guessed."""
+    problems: tuple[str, ...] = ()
+    """Why some definitions cannot be resolved (a published mesh that does not match its body, a key claimed twice).
+    A binding with problems is reported and revoked, not confirmed."""
+    _tokens: Mapping[int, Mapping[EntityKind, Mapping[str, Any]]] = field(default_factory=dict, repr=False, compare=False)
+
+    @property
+    def ready(self) -> bool:
+        return not self.problems
+
+    def summary(self) -> dict[str, Any]:
+        """JSON the kernel reports for the binding (what the server confirms or revokes on)."""
+        return {
+            "binding_id": self.binding_id,
+            "ok": self.ready,
+            "occurrences": len(self.occurrences),
+            "definitions": len(self.definitions),
+            "problems": list(self.problems),
+        }
+
+    def occurrence(self, key: str) -> BoundOccurrence:
+        """The instance *key*; :class:`BindingError` ``target_ambiguous`` or ``target_missing``."""
+        if not isinstance(key, str) or not key:
+            raise BindingError("invalid_request", "an occurrence key is required")
+        if key in self.ambiguous:
+            raise BindingError("target_ambiguous", f"{key}: more than one instance has this key; choose again")
+        found = self.occurrences.get(key)
+        if found is None:
+            raise BindingError("target_missing", f"{key}: there is no such instance in this model")
+        return found
+
+    def entity(self, occurrence_key: str, definition_binding_key: str, kind: str, token: str) -> BoundEntity:
+        """The entity *token* of kind *kind* of the instance *occurrence_key*, which must be of *definition_binding_key*.
+
+        Refused (:class:`BindingError`): an instance of another definition (``binding_mismatch``), a kind that is not a
+        face, edge or vertex or a token of another kind (``invalid_selection``), a token the body does not have
+        (``target_missing``).  Nothing is guessed from the string.
+        """
+        occurrence = self.occurrence(occurrence_key)
+        if definition_binding_key != occurrence.definition_binding_key:
+            raise BindingError(
+                "binding_mismatch",
+                f"{occurrence_key} is an instance of {occurrence.definition_binding_key}, not of {definition_binding_key}",
+            )
+        if kind not in ENTITY_KINDS:
+            raise BindingError("invalid_selection", f"{kind!r} is not a face, edge or vertex")
+        if not isinstance(token, str) or not token:
+            raise BindingError("invalid_request", "a topology token is required")
+        tokens = self._tokens.get(id(occurrence.body))
+        if tokens is None:  # (never: every occurrence's body is mapped when the binding is made)
+            raise BindingError("target_missing", f"{occurrence_key}: its body is not bound")
+        entity = tokens[kind].get(token)  # type: ignore[index]
+        if entity is None:
+            other = next((k for k in ENTITY_KINDS if k != kind and token in tokens[k]), None)
+            if other is not None:
+                raise BindingError("invalid_selection", f"{token} is a {other} of {definition_binding_key}, not a {kind}")
+            raise BindingError("target_missing", f"{definition_binding_key} has no {kind} {token}")
+        return BoundEntity(occurrence, kind, token, entity)  # type: ignore[arg-type]
+
+
+def bind_scene(scene: PreviewScene, binding_id: str, identity: Mapping[str, Any] | None = None) -> SceneBinding:
+    """The resolver of *scene*, the scene accepted as binding *binding_id*.
+
+    Every node with an occurrence key becomes an instance resolving on its own body.  Each definition binding's tokens
+    come from the body's own traversal, and the published mesh of its part must match them (a cached mesh never grants a
+    binding).  A key two nodes claim, or two bodies under one definition binding key that do not agree, is recorded as a
+    problem; the binding is still made so the problem can be reported with it.
+    """
+    if not isinstance(binding_id, str) or not binding_id:
+        raise ValueError("a binding needs an id")
+    occurrences: dict[str, BoundOccurrence] = {}
+    definitions: dict[str, BoundDefinition] = {}
+    tokens: dict[int, dict[EntityKind, dict[str, Any]]] = {}
+    ambiguous: set[str] = set()
+    problems: list[str] = []
+    checked: dict[tuple[int, str], str | None] = {}
+    for node in scene.nodes:
+        if node.occurrence_key is None or node.definition_binding_key is None or node.kind is None or node.body is None:
+            continue
+        key = node.occurrence_key
+        if key in occurrences or key in ambiguous:
+            occurrences.pop(key, None)
+            if key not in ambiguous:
+                problems.append(f"{key}: more than one node has this occurrence key")
+            ambiguous.add(key)
+            continue
+        body = node.body
+        own = tokens.get(id(body))
+        if own is None:
+            own = tokens[id(body)] = _body_tokens(body)
+        mesh = (id(body), node.part_key)
+        if mesh not in checked:
+            part = scene.parts.get(node.part_key)
+            checked[mesh] = "its part is missing" if part is None else _mesh_problem(body, own, part)
+            if checked[mesh] is not None:
+                problems.append(f"{node.definition_binding_key}: the published mesh does not match the body ({checked[mesh]})")
+        known = definitions.get(node.definition_binding_key)
+        shape = {kind: tuple(own[kind]) for kind in ENTITY_KINDS}
+        if known is None:
+            definitions[node.definition_binding_key] = BoundDefinition(
+                node.definition_binding_key, node.definition_id, node.part_key, body, MappingProxyType(shape)
+            )
+        elif known.definition_id != node.definition_id or dict(known.tokens) != shape:
+            problems.append(f"{node.definition_binding_key}: two bodies with this key do not have the same entities")
+        occurrences[key] = BoundOccurrence(
+            occurrence_key=key,
+            node_id=node.node_id,
+            kind=node.kind,
+            definition_binding_key=node.definition_binding_key,
+            definition_id=node.definition_id,
+            body=body,
+            placement=node.placement,
+        )
+    return SceneBinding(
+        binding_id=binding_id,
+        identity=MappingProxyType(dict(identity or {})),
+        occurrences=MappingProxyType(occurrences),
+        definitions=MappingProxyType(definitions),
+        ambiguous=frozenset(ambiguous),
+        problems=tuple(problems),
+        _tokens=MappingProxyType({k: MappingProxyType({kind: MappingProxyType(v) for kind, v in t.items()}) for k, t in tokens.items()}),
+    )
+
+
 __all__ = [
+    "ENTITY_KINDS",
     "MAGIC",
     "PREVIEW_SCHEMA",
+    "BindingError",
+    "BoundDefinition",
+    "BoundEntity",
+    "BoundOccurrence",
+    "OccurrenceKind",
     "PartPreview",
     "PreviewError",
     "PreviewNode",
     "PreviewScene",
+    "SceneBinding",
+    "bind_scene",
     "clear_preview_cache",
     "compile_preview",
     "decode_preview_header",
+    "definition_binding_key",
     "encode_preview",
     "entity_info",
+    "occurrence_key",
     "part_key",
     "preview_solid",
     "refine_preview",
