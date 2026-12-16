@@ -205,6 +205,15 @@ describe('inspection record camera validation', () => {
   );
 
   it.each([
+    ['a distance that underflows to zero', [0, 0, 1e-300], [0, 0, 0]],
+    ['a distance that overflows to infinity', [0, 0, 1e154], [0, 0, -1e154]],
+  ])('rejects a camera whose eye-to-target distance is not finite and positive (%s)', (_label, position, target) => {
+    const record = camera({ position, target, up: [0, 1, 0] });
+    expectInvalid(parseInspectionRecord(record), 'invalid-value', 'camera.position');
+    expectInvalid(parseInspectionRecordJson(JSON.stringify(record)), 'invalid-value', 'camera.position');
+  });
+
+  it.each([
     ['a tiny up vector', { up: [1e-300, 0, 0] }, 'invalid-value', 'camera.up'],
     ['a huge up vector', { up: [1e200, 0, 0] }, 'invalid-value', 'camera.up'],
     ['a huge position', { position: [1e308, 0, 0] }, 'invalid-value', 'camera.position'],

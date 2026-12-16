@@ -268,8 +268,15 @@ function validateCamera(value: unknown, issues: Issues): InspectionRecordCamera 
       add(issues, 'invalid-value', label, 'camera.up must be a non-zero direction');
     }
   }
-  if (position && target && position[0] === target[0] && position[1] === target[1] && position[2] === target[2]) {
-    add(issues, 'invalid-value', 'camera.position', 'camera.position must not coincide with camera.target');
+  if (position && target) {
+    // Three.js measures the distance as the squared sum of the coordinate differences; it must be finite and positive.
+    const dx = position[0] - target[0];
+    const dy = position[1] - target[1];
+    const dz = position[2] - target[2];
+    const distanceSquared = dx * dx + dy * dy + dz * dz;
+    if (!(Number.isFinite(distanceSquared) && distanceSquared > 0)) {
+      add(issues, 'invalid-value', 'camera.position', 'camera.position and camera.target must be a finite, non-zero distance apart');
+    }
   }
   const fov = readNumber(v.fov_deg, 'camera.fov_deg', issues);
   if (fov !== undefined && (fov <= 0 || fov >= 180)) {
