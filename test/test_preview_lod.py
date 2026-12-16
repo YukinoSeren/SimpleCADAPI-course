@@ -35,30 +35,34 @@ def test_a_finer_level_is_denser_and_names_the_same_entities() -> None:
         pv.refine_preview(scene, [key], linear_tolerance=0.0, angular_tolerance=0.1)
 
 
-def test_the_editor_hands_the_kernels_answer_to_the_page() -> None:
+def test_the_editor_hands_the_kernels_answer_to_the_page(monkeypatch) -> None:
     pytest.importorskip("starlette")
     from starlette.testclient import TestClient
 
+    from kernel_queue_support import InProcessKernel
     from simplecadapi.editor.server import WorkspaceState, create_app
+    from simplecadapi.runtime import live
 
     scene = _cylinder_scene()
     [key] = scene.parts
-    asked: list[tuple] = []
-
-    class Kernel:
-        def refine_preview(self, keys, linear, angular):
-            asked.append((keys, linear, angular))
-            return pv.refine_preview(scene, keys, linear_tolerance=linear, angular_tolerance=angular)
+    monkeypatch.setattr(live, "_last_preview", scene)  # the scene the kernel last previewed
 
     with tempfile.TemporaryDirectory() as tmp:
+        monkeypatch.setattr(tempfile, "tempdir", tmp)  # (where the query's file is made)
         state = WorkspaceState(Path(tmp).resolve())
         client = TestClient(create_app(state))
         body = {"keys": [key], "linear": 0.03, "angular": 0.05}
         assert client.post("/api/preview/refine", json=body).status_code == 409  # no kernel yet
-        state.kernel = Kernel()
-        reply = client.post("/api/preview/refine", json=body)
-        assert reply.status_code == 200
-        assert [part["key"] for part in pv.decode_preview_header(reply.content)["parts"]] == [key]
-        assert asked == [([key], 0.03, 0.05)]
-        for bad in ({"keys": [key], "linear": 0.0001, "angular": 0.05}, {"keys": [], "linear": 0.03, "angular": 0.05}, {"keys": [key]}):
-            assert client.post("/api/preview/refine", json=bad).status_code == 400
+        # the kernel's queue and its real snippet, run in this process
+        kernel = InProcessKernel(Path(tmp))
+        state.kernel = kernel  # type: ignore[assignment]
+        try:
+            reply = client.post("/api/preview/refine", json=body)
+            assert reply.status_code == 200
+            assert [part["key"] for part in pv.decode_preview_header(reply.content)["parts"]] == [key]
+            assert kernel.calls == ["lod.refine"]
+            assert not list(Path(tmp).glob("sca-lod-*"))  # the query's file is gone with it
+            for bad in ({"keys": [key], "linear": 0.0001, "angular": 0.05}, {"keys": [], "linear": 0.03, "angular": 0.05}, {"keys": [key]}):
+                assert client.post("/api/preview/refine", json=bad).status_code == 400
+        finally:
+            kernel.stop()

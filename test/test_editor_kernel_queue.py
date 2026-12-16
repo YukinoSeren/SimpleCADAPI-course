@@ -290,3 +290,105 @@ def test_delayed_preview_caller_cannot_restore_a_stale_cell_listing(bridge, monk
             preview_caller_can_return.set()
         assert preview.result(5)["ok"] is True
     assert bridge.list_cells() == [{"id": "new"}]
+
+
+def _held_queue():
+    """A queue whose first call ("busy") is held until the returned event is set."""
+    from simplecadapi.editor._kernel_queue import KernelExecutionQueue
+
+    queue = KernelExecutionQueue()
+    entered, release = threading.Event(), threading.Event()
+    calls: list[str] = []
+
+    def busy():
+        calls.append("busy")
+        entered.set()
+        assert release.wait(5)
+        return {"log": "busy"}
+
+    queue.enqueue(busy, label="busy")
+    assert entered.wait(5)
+    return queue, release, calls
+
+
+def _call(name, calls):
+    def run():
+        calls.append(name)
+        return {"log": name}
+
+    return run
+
+
+def test_a_late_cancel_of_a_replaced_ticket_only_touches_that_ticket():
+    queue, release, calls = _held_queue()
+    scope = ("page", "binding", "section")
+    a = queue.enqueue(_call("A", calls), section_scope=scope, request_id=1, label="A")
+    b = queue.enqueue(_call("B", calls), section_scope=scope, request_id=2, label="B")
+    assert a.state == "superseded"
+    assert a.cancel("disconnect") == "ended"  # the late disconnect of A
+    assert b.state == "pending"
+    release.set()
+    assert b.result(5)["log"] == "B"
+    with pytest.raises(KernelExecutionSuperseded):
+        a.result(5)
+    assert calls == ["busy", "B"]
+    assert [(e.event, e.detail.get("effect")) for e in queue.events if e.ticket == a.id] == [
+        ("queued", None), ("superseded", None), ("cancel", "ended"),
+    ]
+    queue.close()
+
+
+def test_a_ticket_refused_by_its_check_or_stopped_before_its_send_never_reaches_the_kernel():
+    from simplecadapi.editor._kernel_queue import KernelExecutionRefused, KernelStopped
+
+    queue, release, calls = _held_queue()
+    stale = queue.enqueue(_call("stale", calls), label="stale", validate=lambda: KernelExecutionRefused("stale_model", "moved on"))
+    fresh = queue.enqueue(_call("fresh", calls), label="fresh", validate=lambda: None)
+    release.set()
+    with pytest.raises(KernelExecutionRefused) as refused:
+        stale.result(5)
+    assert refused.value.code == "stale_model"
+    assert fresh.result(5)["log"] == "fresh"
+    assert calls == ["busy", "fresh"]
+    assert stale.inner_id is None and fresh.inner_id is not None
+
+    claimed, go_on = threading.Event(), threading.Event()
+
+    def hold(stage, ticket):
+        if stage == "claimed" and ticket.label == "late":
+            claimed.set()
+            assert go_on.wait(5)
+
+    queue.checkpoint = hold
+    late = queue.enqueue(_call("late", calls), label="late")
+    assert claimed.wait(5)
+    queue.close()  # the kernel stops between the claim and the send authorization
+    go_on.set()
+    with pytest.raises(KernelStopped):
+        late.result(5)
+    assert calls == ["busy", "fresh"]
+
+
+def test_a_timed_out_wait_cancels_a_call_that_was_not_sent(bridge, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def transport(code, timeout):
+        calls.append(code)
+        if code == "active":
+            entered.set()
+            assert release.wait(5)
+        return {"success": True, "output": "", "log": code}
+
+    monkeypatch.setattr(bridge, "_execute", transport)
+    try:
+        active = bridge._submit_execution("active")
+        assert entered.wait(5)
+        with pytest.raises(TimeoutError):
+            bridge.execute("waiting", timeout=0.2)
+    finally:
+        release.set()
+    active.result(5)
+    assert bridge._submit_execution("after").result(5)["log"] == "after"
+    assert calls == ["active", "after"]  # the call whose caller gave up was never sent
+    assert [e.detail["effect"] for e in bridge.execution_log if e.event == "cancel"] == ["removed"]
