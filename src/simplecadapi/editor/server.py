@@ -61,6 +61,7 @@ from .kernel import (
     KernelStopped,
     MarimoKernel,
 )
+from .measure import query_measurements
 from .selection import MARKER, selection_cell_code, variable_names
 from .templates import create_notebook
 from ..scene.preview import MAGIC, PreviewError
@@ -2551,6 +2552,21 @@ def create_app(state: WorkspaceState) -> Starlette:
         status, reply = await state.resolve_query(request, body)
         return JSONResponse(reply, status_code=status)
 
+    async def measure(request: Request) -> Response:
+        """Validate before enqueueing. Measurements never join a replaceable section scope."""
+        try:
+            body = await request.json()
+        except ValueError:
+            return JSONResponse({"ok": False, "error_code": "invalid_request", "message": "the body is not JSON"}, status_code=400)
+
+        async def serve(identity: dict) -> QueryOutcome:
+            return await state.serve_query(request, identity, lambda kernel: kernel.measure_query(identity))
+
+        status, reply = await query_measurements(body, serve)
+        if reply is None:
+            return Response(status_code=status)
+        return JSONResponse(reply, status_code=status)
+
     async def refine_preview(request: Request) -> Response:
         """Level of detail: the parts a page sees up close, tessellated again by the kernel at the tolerances it asks
         for (``{"keys": [...], "linear": mm, "angular": rad}``), as an encoded preview with no nodes.  The parts keep
@@ -2897,6 +2913,7 @@ def create_app(state: WorkspaceState) -> Starlette:
         Route("/api/preview/state", preview_state, methods=["GET"]),
         Route("/api/preview/refine", refine_preview, methods=["POST"]),
         Route("/api/binding/resolve", resolve_binding, methods=["POST"]),
+        Route("/api/measure", measure, methods=["POST"]),
         Route("/api/runtime/package", push_package, methods=["POST"]),
         Route("/api/package/latest", latest_package, methods=["GET"]),
         Route("/api/sdk", sdk_index, methods=["GET"]),

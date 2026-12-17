@@ -789,6 +789,25 @@ class MarimoKernel:
         return self.run_query(self.binding_query(binding_id, request))
 
     @staticmethod
+    def measure_query(request: dict) -> KernelQuery:
+        """Resolve and measure on one binding within a single queued scratch call."""
+
+        def read(result: dict) -> dict:
+            if result.get("success"):
+                for line in (result.get("log") or "").splitlines():
+                    if line.startswith("SCA-MEASURE "):
+                        return json.loads(line.removeprefix("SCA-MEASURE "))
+            raise KernelError("the kernel gave no measurement reply")
+
+        code = (
+            "import json as _json\n"
+            "from simplecadapi.editor.measure import measure_preview as _measure\n"
+            f"_answer = _measure(_json.loads({json.dumps(request, allow_nan=False)!r}))\n"
+            "print('SCA-MEASURE', _json.dumps(_answer, allow_nan=False))\n"
+        )
+        return KernelQuery("measure", code, read)
+
+    @staticmethod
     def refine_query(keys: list[str], linear_tolerance: float, angular_tolerance: float) -> KernelQuery:
         """The parts *keys* of the scene last previewed, tessellated at the given tolerances (level of detail): an
         encoded preview with no nodes, or ``None`` when the kernel has no preview or the call failed.
