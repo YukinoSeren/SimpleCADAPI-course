@@ -33,16 +33,19 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable, Mapping, NamedTuple
 
 import websockets
 
+from ._kernel_queue import ExecutionTicket as ExecutionTicket
 from ._kernel_queue import KernelError as KernelError
+from ._kernel_queue import KernelExecutionCancelled as KernelExecutionCancelled
+from ._kernel_queue import KernelExecutionRefused as KernelExecutionRefused
 from ._kernel_queue import KernelExecutionSuperseded as KernelExecutionSuperseded
-from ._kernel_queue import KernelExecutionQueue, SectionExecutionScope
+from ._kernel_queue import KernelStopped as KernelStopped
+from ._kernel_queue import KernelExecutionQueue, QueueEvent, SectionExecutionScope
 
 SESSION_ID = "sca-runtime"
 _TRACE = bool(os.environ.get("SCA_EDITOR_TRACE"))
@@ -50,6 +53,19 @@ _TRACE = bool(os.environ.get("SCA_EDITOR_TRACE"))
 
 class _SettlingInterrupted(KernelError):
     pass
+
+
+class KernelQuery(NamedTuple):
+    """One query a route puts to the kernel through its queue (:meth:`MarimoKernel.submit_query`).
+
+    *code* is the scratch snippet; *read* turns what the kernel printed (``{success, output, log}``) into the answer, on
+    the worker, right after the inner call; *cleanup* runs once the ticket ended, however it ended (sent or not).
+    """
+
+    label: str
+    code: str
+    read: Callable[[dict], Any]
+    cleanup: Callable[[], None] | None = None
 
 
 def _locked(method):
@@ -170,6 +186,8 @@ class MarimoKernel:
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._executions = KernelExecutionQueue()
+        if _TRACE:
+            self._executions.listener = _trace_event
 
     # -- lifecycle ---------------------------------------------------------------
 
@@ -711,27 +729,51 @@ class MarimoKernel:
         result = self._submit_execution(_CELLS_CODE + self._preview_code(url, step), capture_cells=True).result()
         return self._preview_result(result)
 
-    def entity_info(self, entity_id: str) -> dict | None:
-        """The properties of one entity of the scene last previewed (``None`` if unknown)."""
-        result = self.execute(
+    # -- queries (each a KernelQuery: what a route submits; the method of the same name waits for it) -------------
+
+    @staticmethod
+    def entity_query(entity_id: str) -> KernelQuery:
+        """The properties of one entity of the scene last previewed: a dict, or ``None`` if unknown."""
+
+        def read(result: dict) -> dict | None:
+            for line in (result.get("log") or "").splitlines():
+                if line.startswith("SCA-ENTITY "):
+                    try:
+                        return json.loads(line[len("SCA-ENTITY "):])
+                    except json.JSONDecodeError:
+                        return None
+            return None
+
+        code = (
             "import json as _json\n"
             "from simplecadapi.runtime.live import preview_entity_info as _info\n"
             f"_i = _info({entity_id!r})\n"
             "print('SCA-ENTITY', _json.dumps(_i))\n"
         )
-        for line in (result.get("log") or "").splitlines():
-            if line.startswith("SCA-ENTITY "):
-                try:
-                    return json.loads(line[len("SCA-ENTITY "):])
-                except json.JSONDecodeError:
-                    return None
-        return None
+        return KernelQuery("entity.info", code, read)
 
-    def resolve_binding(self, binding_id: str, request: dict) -> dict:
+    def entity_info(self, entity_id: str) -> dict | None:
+        """The properties of one entity of the scene last previewed (``None`` if unknown)."""
+        return self.run_query(self.entity_query(entity_id))
+
+    @staticmethod
+    def binding_query(binding_id: str, request: dict) -> KernelQuery:
         """What the kernel's binding *binding_id* resolves *request* to (``entities`` or an ``occurrence_key``; see
         :func:`simplecadapi.runtime.live.describe_resolution`): ``{"ok": True, ...}`` or ``{"ok": False, "error_code",
-        "message"}``.  Raises :class:`KernelError` when the kernel gives no answer."""
-        result = self.execute(
+        "message"}``.  Reading raises :class:`KernelError` when the kernel gives no answer."""
+
+        def read(result: dict) -> dict:
+            for line in (result.get("log") or "").splitlines():
+                if line.startswith("SCA-RESOLVED "):
+                    try:
+                        answer = json.loads(line[len("SCA-RESOLVED "):])
+                    except ValueError:
+                        break
+                    if isinstance(answer, dict):
+                        return answer
+            raise KernelError((result.get("log") or "the kernel gave no resolution").strip()[-300:])
+
+        code = (
             "import json as _json\n"
             "from simplecadapi.runtime.live import describe_resolution as _resolve\n"
             "try:\n"
@@ -740,37 +782,45 @@ class MarimoKernel:
             "    _r = {'ok': False, 'error_code': 'internal_error', 'message': (type(_e).__name__ + ': ' + (str(_e).splitlines() or [''])[0])[:300]}\n"
             "print('SCA-RESOLVED', _json.dumps(_r))\n"
         )
-        for line in (result.get("log") or "").splitlines():
-            if line.startswith("SCA-RESOLVED "):
-                try:
-                    answer = json.loads(line[len("SCA-RESOLVED "):])
-                except ValueError:
-                    break
-                if isinstance(answer, dict):
-                    return answer
-        raise KernelError((result.get("log") or "the kernel gave no resolution").strip()[-300:])
+        return KernelQuery("binding.resolve", code, read)
 
-    def refine_preview(self, keys: list[str], linear_tolerance: float, angular_tolerance: float) -> bytes | None:
+    def resolve_binding(self, binding_id: str, request: dict) -> dict:
+        """:meth:`binding_query`, waited for."""
+        return self.run_query(self.binding_query(binding_id, request))
+
+    @staticmethod
+    def refine_query(keys: list[str], linear_tolerance: float, angular_tolerance: float) -> KernelQuery:
         """The parts *keys* of the scene last previewed, tessellated at the given tolerances (level of detail): an
-        encoded preview with no nodes, or ``None`` when the kernel has no preview or the call failed."""
+        encoded preview with no nodes, or ``None`` when the kernel has no preview or the call failed.
+
+        The kernel writes the bytes to a temporary file the query owns: it is removed once the ticket ended, also when
+        the page that asked went away while the kernel was writing it."""
         handle, path = tempfile.mkstemp(prefix="sca-lod-", suffix=".bin")
         os.close(handle)
-        try:
-            result = self.execute(
-                "from simplecadapi.runtime.live import preview_refined as _refined\n"
-                "try:\n"
-                f"    print('SCA-REFINED', _refined({list(keys)!r}, {float(linear_tolerance)!r}, {float(angular_tolerance)!r}, {path!r}))\n"
-                "except Exception as _e:\n"
-                "    print('SCA-REFINED-ERROR', type(_e).__name__ + ':', str(_e).splitlines()[0] if str(_e) else '')\n"
-            )
+
+        def read(result: dict) -> bytes | None:
             if not any(line.startswith("SCA-REFINED ") for line in (result.get("log") or "").splitlines()):
                 return None
             with open(path, "rb") as stream:
                 data = stream.read()
             return data or None
-        finally:
+
+        def cleanup() -> None:
             with contextlib.suppress(OSError):
                 os.unlink(path)
+
+        code = (
+            "from simplecadapi.runtime.live import preview_refined as _refined\n"
+            "try:\n"
+            f"    print('SCA-REFINED', _refined({list(keys)!r}, {float(linear_tolerance)!r}, {float(angular_tolerance)!r}, {path!r}))\n"
+            "except Exception as _e:\n"
+            "    print('SCA-REFINED-ERROR', type(_e).__name__ + ':', str(_e).splitlines()[0] if str(_e) else '')\n"
+        )
+        return KernelQuery("lod.refine", code, read, cleanup)
+
+    def refine_preview(self, keys: list[str], linear_tolerance: float, angular_tolerance: float) -> bytes | None:
+        """:meth:`refine_query`, waited for."""
+        return self.run_query(self.refine_query(keys, linear_tolerance, angular_tolerance))
 
     def references(self, function: str, *args: object) -> object:
         """Call ``simplecadapi.runtime.live_refs.<function>(*args)`` in the kernel; its JSON answer.
@@ -837,11 +887,53 @@ class MarimoKernel:
         the same client session, model binding, and section interaction. The
         replaced caller receives a KernelExecutionSuperseded error.
         """
-        future = self._submit_execution(code, section_scope=section_scope)
+        return self._wait(self._submit_execution(code, section_scope=section_scope), timeout)
+
+    def submit_query(
+        self,
+        query: KernelQuery,
+        *,
+        section_scope: SectionExecutionScope | None = None,
+        request_id: int | None = None,
+        validate: Callable[[], BaseException | None] | None = None,
+        origin: Mapping[str, Any] | None = None,
+    ) -> ExecutionTicket:
+        """Queue *query* without waiting: its ticket (``ticket.future`` gives what ``query.read`` made of the answer).
+
+        This is the entry of the formal query routes (see ``serve_query`` in :mod:`.server`, which supplies the
+        arguments): *section_scope* with *request_id* lets a newer request of the same section session take the place
+        of a pending one, and refuses an older one; *validate* is asked right before the send authorization.  Cancel
+        the ticket when its caller goes away: a ticket not sent yet never reaches the kernel; one already sent runs to
+        its end on the worker.  *origin* names the outer request in the queue's log.
+        """
         try:
-            return future.result(timeout)
+            ticket = self._submit_execution(
+                query.code, section_scope=section_scope, request_id=request_id, validate=validate, label=query.label, read=query.read, origin=origin
+            )
+        except BaseException:
+            if query.cleanup is not None:
+                query.cleanup()  # never queued (the kernel stopped): nothing else will
+            raise
+        if query.cleanup is not None:
+            cleanup = query.cleanup
+            ticket.future.add_done_callback(lambda _: cleanup())
+        return ticket
+
+    def run_query(self, query: KernelQuery, timeout: float | None = None) -> Any:
+        """:meth:`submit_query` and wait for the answer (the kernel methods of the same name)."""
+        return self._wait(self.submit_query(query), timeout)
+
+    @property
+    def execution_log(self) -> list[QueueEvent]:
+        """The latest steps of the kernel's queue, in the order they took effect (evidence, ``SCA_EDITOR_TRACE``)."""
+        return self._executions.events
+
+    @staticmethod
+    def _wait(ticket: ExecutionTicket, timeout: float | None) -> Any:
+        try:
+            return ticket.result(timeout)
         except FutureTimeoutError as error:
-            future.cancel()
+            ticket.cancel("timeout")
             if isinstance(error, TimeoutError):
                 raise
             raise TimeoutError(str(error)) from error
@@ -853,13 +945,34 @@ class MarimoKernel:
         section_scope: SectionExecutionScope | None = None,
         capture_cells: bool = False,
         settle_generation: int | None = None,
-    ) -> Future[dict]:
-        return self._executions.submit(lambda: self._run_execution(code, capture_cells, settle_generation), section_scope)
+        request_id: int | None = None,
+        validate: Callable[[], BaseException | None] | None = None,
+        label: str = "",
+        read: Callable[[dict], Any] | None = None,
+        origin: Mapping[str, Any] | None = None,
+    ) -> ExecutionTicket:
+        if settle_generation is not None:
+            # a parameter rebuild that was interrupted meanwhile is refused at its turn, never sent
+            def validate() -> BaseException | None:
+                if settle_generation != self._current_interrupt_generation():
+                    return _SettlingInterrupted("parameter rebuild interrupted")
+                return None
 
-    def _run_execution(self, code: str, capture_cells: bool, settle_generation: int | None) -> dict:
+        def run() -> Any:
+            result = self._run_execution(code, capture_cells)
+            return read(result) if read is not None else result
+
+        return self._executions.enqueue(
+            run,
+            section_scope=section_scope,
+            request_id=request_id,
+            label=label or _label_of(code),
+            validate=validate,
+            origin=origin,
+        )
+
+    def _run_execution(self, code: str, capture_cells: bool) -> dict:
         with self._lock:
-            if settle_generation is not None and settle_generation != self._interrupt_generation:
-                raise _SettlingInterrupted("parameter rebuild interrupted")
             self._fresh_cells = None  # anything that runs in the kernel may change the cells
             self._own_call_active = True
         started = time.monotonic()
@@ -925,6 +1038,21 @@ class MarimoKernel:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             data = response.read()
         return json.loads(data) if data else {}
+
+
+def _label_of(code: str) -> str:
+    """A short name of a scratch snippet for the queue log: its first line that says something."""
+    for line in code.splitlines():
+        line = line.strip()
+        if line and not line.startswith(("import ", "from ", "#")):
+            return line[:48]
+    return "scratch"
+
+
+def _trace_event(event: QueueEvent) -> None:
+    detail = " ".join(f"{name}={value}" for name, value in event.detail.items())
+    inner = f" i{event.inner}" if event.inner is not None else ""
+    print(f"[sca edit] queue #{event.seq} {event.event:<14} q{event.ticket}{inner} {event.label} {detail}".rstrip(), file=sys.stderr, flush=True)
 
 
 def _run_cells_code(cell_ids: list[str]) -> str:
