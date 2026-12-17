@@ -656,6 +656,53 @@ describe('SectionContourController ordering, drag invalidation, debounce, target
     expect(ctrl.getState().reused_from_plane_revision).toBeNull();
   });
 
+  it('requeries the debounced plane on cancelDrag instead of restoring an older ready plane', async () => {
+    vi.useFakeTimers();
+    const { transport, calls } = createDeferredTransport();
+    const ctrl = new SectionContourController({ binding: BINDING_A, transport, debounceMs: 120 });
+    ctrl.open({ target: TARGET_TUBE, plane: PLANE_Z30 });
+
+    // Commit Z30 -> ready
+    const p30 = ctrl.commit(PLANE_Z30);
+    calls[0].resolve(readyReply(calls[0].request));
+    await p30;
+    expect(ctrl.getState().phase).toBe('ready');
+    expect(calls).toHaveLength(1);
+
+    // Wheel/key nudge to Z35 enters debouncing; 50 ms later (before 120 ms fires) start drag to Z40.
+    ctrl.scheduleCommit(PLANE_Z35);
+    expect(ctrl.getState().phase).toBe('debouncing');
+    const debouncedRev = ctrl.getState().plane_revision;
+    vi.advanceTimersByTime(50);
+    expect(calls).toHaveLength(1);
+
+    ctrl.updateDrag(PLANE_Z40);
+    expect(ctrl.getState().phase).toBe('dragging');
+
+    // Esc cancels drag -> must restore Z35 as pending (fresh query), NEVER Z30 ready!
+    const afterCancel = ctrl.cancelDrag();
+    expect(afterCancel.plane?.origin_mm).toEqual([0, 0, 35]);
+    expect(afterCancel.phase).toBe('pending');
+    expect(afterCancel.contours).toHaveLength(0);
+    expect(afterCancel.reused_from_plane_revision).toBeNull();
+    expect(afterCancel.plane_revision).toBeGreaterThan(debouncedRev);
+    expect(calls).toHaveLength(2);
+    expect(calls[1].request.origin_mm).toEqual([0, 0, 35]);
+
+    // Cancelled debounce timer must not fire a duplicate query later.
+    vi.advanceTimersByTime(500);
+    expect(calls).toHaveLength(2);
+
+    // Fresh Z35 reply resolves cleanly.
+    const z35Contours = [circleContour(0, 20, 35, 'material'), circleContour(1, 12, 35, 'hole')];
+    calls[1].resolve(readyReply(calls[1].request, z35Contours));
+    await flushMicrotasks();
+    expect(ctrl.getState().phase).toBe('ready');
+    expect(ctrl.getState().plane?.origin_mm).toEqual([0, 0, 35]);
+    expect(ctrl.getState().contours).toHaveLength(2);
+    expect(ctrl.getState().reused_from_plane_revision).toBeNull();
+  });
+
   it('debounces rapid wheel/key nudges and cancels pending timers on target switch, binding change, or close', async () => {
     vi.useFakeTimers();
     const { transport, calls } = createDeferredTransport();

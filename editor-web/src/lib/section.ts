@@ -319,7 +319,7 @@ type LastCommitRecord = {
   readonly plane: SectionPlaneLocal;
   readonly sampling: SectionSamplingOptions | undefined;
   readonly plane_revision: number;
-  readonly request_id: number;
+  readonly request_id: number | null;
   outcome: LastCommitOutcome | null;
 };
 
@@ -515,8 +515,8 @@ export class SectionContourController {
    *   with `reused_from_plane_revision` set to the original commit's `plane_revision`.
    * - If the last commit settled with a failure status/error (and `requery` is not set), restores
    *   that plane and its failure state without falling back to an older `ready` contour.
-   * - If the last commit was still pending (unsettled) or `requery` is set, issues a fresh query
-   *   for the last committed plane under a new `plane_revision` and `request_id`.
+   * - If the last commit was still debouncing/pending (unsettled) or `requery` is set, issues a fresh
+   *   query for the last committed plane under a new `plane_revision` and `request_id`.
    */
   cancelDrag(options?: CancelDragOptions): SectionContourState {
     if (this.disposed || !this.state.active || !this.state.target) return this.state;
@@ -604,8 +604,29 @@ export class SectionContourController {
 
     this.cancelPendingWork();
     const nextRevision = this.state.plane_revision + 1;
+    const sessionId = this.binding
+      ? (this.state.section_session_id ?? allocateSessionId(this.sessionPrefix))
+      : this.state.section_session_id;
+    if (this.binding && sessionId !== null) {
+      // Wheel/key nudges count as committed planes immediately on entering `debouncing`: record
+      // `lastCommit` with `outcome: null` so `cancelDrag()` during the 120 ms window re-queries
+      // this plane instead of falling back to an older `ready` contour.
+      this.lastCommit = {
+        binding: this.binding,
+        target: this.state.target,
+        section_session_id: sessionId,
+        plane: nextPlane,
+        sampling: this.sampling,
+        plane_revision: nextRevision,
+        request_id: null,
+        outcome: null,
+      };
+    } else {
+      this.lastCommit = null;
+    }
     this.transition({
       phase: 'debouncing',
+      section_session_id: sessionId,
       plane: nextPlane,
       plane_revision: nextRevision,
       request_id: null,
@@ -799,6 +820,7 @@ export class SectionContourController {
     const nextRevision = bumpRevision ? this.state.plane_revision + 1 : this.state.plane_revision;
 
     if (!this.binding) {
+      this.lastCommit = null;
       return this.transition({
         phase: 'query_error',
         plane: nextPlane,
