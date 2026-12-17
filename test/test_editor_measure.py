@@ -1,10 +1,12 @@
-"""M-02: real publishing, native instance lookup and measurement, with an in-process query queue."""
+"""M-02: HTTP measurements on published native scenes through the shared kernel queue."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import math
+from concurrent.futures import Future
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -13,6 +15,7 @@ import pytest
 pytest.importorskip("starlette")
 
 from test_editor_publish_state import ServerCase
+from test_editor_query_queue import QueryQueueCase
 from test_instance_binding import twins_scene
 
 import simplecadapi as scad
@@ -22,6 +25,7 @@ from simplecadapi.editor.inspection_contracts import (
 )
 from simplecadapi.editor.measure import measure_preview, query_measurements
 from simplecadapi.editor.publish_state import PlanState
+from simplecadapi.editor.server import CLIENT_SESSION_HEADER
 from simplecadapi.runtime import live
 from simplecadapi.scene import measure, preview
 
@@ -52,10 +56,6 @@ def request_for(state, *entities, request_id=7):
     }
 
 
-def round_trip(value):
-    return json.loads(json.dumps(value, allow_nan=False))
-
-
 def readings(reply):
     assert reply["ok"], reply
     result = {item["id"]: item for item in reply["measurements"]}
@@ -83,6 +83,7 @@ class MeasureTest(ServerCase):
         super().setUp()
         self.addCleanup(live.forget_bindings)
         self.kernel.binds = True
+        self.kernel.measure_query = self.kernel.bridge.measure_query
         self.open()
 
     def publish(self, scene):
@@ -90,35 +91,17 @@ class MeasureTest(ServerCase):
         self.settle()
         return self.state.publish.current
 
-    def query(self, request, *, before_send=None, before_reply=None, status=200):
-        # Mirror the queue's three gates using the actual editor state. Only the
-        # kernel call crosses the JSON boundary; an old native table may still exist.
-        def check(identity):
-            if refusal := self.state.query_refusal(identity):
-                code, message = refusal
-                return SimpleNamespace(gone=False, status=409, error_code=code, message=message)
-
-        async def serve(identity):
-            if rejected := check(identity):
-                return rejected
-            if before_send:
-                before_send()
-            if rejected := check(identity):
-                return rejected
-            answer = round_trip(measure_preview(round_trip(identity)))
-            if before_reply:
-                before_reply()
-            return check(identity) or SimpleNamespace(gone=False, error_code=None, answer=answer)
-
-        actual, reply = asyncio.run(query_measurements(request, serve))
-        assert actual == status, reply
-        assert is_inspection_payload("measure_reply", round_trip(reply))
+    def query(self, request, status=200):
+        response = self.client.post("/api/measure", json=request)
+        assert response.status_code == status, response.text
+        reply = response.json()
+        assert is_inspection_payload("measure_reply", reply)
         assert inspection_reply_matches(request, request, reply)
         assert all(reply[key] == value for key, value in request.items())
         return reply
 
-    def refused(self, request, code, status=409, **hooks):
-        reply = self.query(request, status=status, **hooks)
+    def refused(self, request, code, status=409):
+        reply = self.query(request, status=status)
         assert not reply["ok"] and reply["error_code"] == code, reply
         assert "measurements" not in reply
         return reply
@@ -219,20 +202,23 @@ class MeasureTest(ServerCase):
         self.refused(old, "stale_model")
         assert_diameter(self.query(request_for(second, edge)), 8)
 
-    def test_rebinding_before_send_or_reply_retires_success_and_failure(self):
-        first, second = ring_scene(10), ring_scene(8)
-        old = request_for(self.publish(first), operand(first.nodes[0], "edge_3"))
-        with patch("simplecadapi.editor.measure.measure_entities", wraps=measure.measure_entities) as solve:
-            self.refused(old, "stale_model", before_send=lambda: self.publish(second))
-            solve.assert_not_called()
+    def test_bad_json_and_mixed_section_input_are_refused_before_enqueue(self):
+        scene = ring_scene(8)
+        current = request_for(self.publish(scene), operand(scene.nodes[0], "edge_3"))
+        before = self.kernel.bridge.execution_log
+        for payload in (b"{", json.dumps(dict(current, section_session_id="mixed")).encode()):
+            response = self.client.post("/api/measure", content=payload, headers={"Content-Type": "application/json"})
+            assert response.status_code == 400
+            assert response.json()["error_code"] == "invalid_request"
+            assert is_inspection_payload("measure_reply", response.json())
+        assert self.kernel.bridge.execution_log == before
 
-        # Both callbacks run after a complete native answer, including a
-        # selection error. The queue must retire either one on a newer publish.
-        for token in ("edge_3", "edge_999"):
-            late = request_for(self.publish(first), operand(first.nodes[0], token))
-            self.refused(late, "stale_model", before_reply=lambda: self.publish(second))
-            current = request_for(self.state.publish.current, operand(second.nodes[0], "edge_3"))
-            assert_diameter(self.query(current), 8)
+    def test_failed_scratch_execution_is_a_transport_error(self):
+        scene = ring_scene(8)
+        request = request_for(self.publish(scene), operand(scene.nodes[0], "edge_3"))
+        with patch.object(self.kernel.bridge, "_execute", return_value={"success": False, "log": "unavailable"}):
+            self.refused(request, "transport_error", 502)
+        assert_diameter(self.query(request), 8)
 
     def test_partial_publish_and_no_product_never_reuse_the_previous_reading(self):
         scene = ring_scene(10)
@@ -288,6 +274,115 @@ class MeasureTest(ServerCase):
         invalid = measure.Measurement("circle_radius", "mm", math.nan, (anchor,))
         with patch("simplecadapi.editor.measure.measure_entities", return_value=(invalid,)):
             self.refused(request, "internal_error", 500)
+
+
+class MeasurementQueueTest(QueryQueueCase):
+    """Real TCP requests. Only the inner marimo transport runs in this process."""
+
+    def setUp(self):
+        super().setUp()
+        self.kernel.measure_query = self.bridge.measure_query
+
+    def submit(self, number, *entities):
+        body = self.identity(number) | {"entities": list(entities)}
+        return self.send(f"M{number}", body, {CLIENT_SESSION_HEADER: "page-1"}, path="/api/measure")
+
+    def twins(self, number):
+        left, right = self.kernel.scene.nodes[:2]
+        return self.submit(number, operand(left, "vertex_0"), operand(right, "vertex_0"))
+
+    def answer(self, request, expected=200):
+        status, reply = request.answer()
+        assert status == expected, reply
+        assert is_inspection_payload("measure_reply", reply)
+        assert all(reply[key] == value for key, value in request.body.items())
+        if expected != 200:
+            assert reply["error_code"] == "stale_model" and "measurements" not in reply
+        return reply
+
+    def test_pending_measurement_is_refused_before_send_on_rebind(self):
+        release = self.recalc()
+        try:
+            old = self.twins(50)
+            self.settle()
+        finally:
+            release.set()
+        self.answer(old, 409)
+        result = readings(self.answer(self.twins(51)))["vertex_distance"]
+        assert (result["value"], result["unit"]) == (5, "mm")
+        assert self.received() == ["R", "M51"]
+
+    def rebind_before_reply(self, token):
+        self.kernel.scene = ring_scene(10)
+        self.settle()
+        edge = operand(self.kernel.scene.nodes[0], token)
+        # Hold the real native result until the server confirms the next binding.
+        ready, release = Future(), Event()
+
+        def delayed(request):
+            answer = measure_preview(request)
+            ready.set_result(answer)
+            assert release.wait(10)
+            return answer
+
+        with patch("simplecadapi.editor.measure.measure_preview", delayed):
+            try:
+                old = self.submit(60, edge)
+                original = ready.result(timeout=10)
+                self.kernel.scene = ring_scene(8)
+                self.settle()
+            finally:
+                release.set()
+            self.answer(old, 409)
+        current = self.submit(61, operand(self.kernel.scene.nodes[0], "edge_3"))
+        assert_diameter(self.answer(current), 8)
+        return original
+
+    def test_rebind_retires_a_completed_reading(self):
+        assert_diameter(self.rebind_before_reply("edge_3"), 10)
+
+    def test_rebind_retires_a_completed_selection_error(self):
+        assert self.rebind_before_reply("edge_999")["error_code"] == "target_missing"
+
+    def test_section_replacement_leaves_measurements_in_fifo_order(self):
+        release = self.recalc()
+        try:
+            a = self.section("A", 1)
+            first = self.twins(50)
+            b = self.section("B", 2)
+            second = self.twins(51)
+        finally:
+            release.set()
+        assert a.answer()[1]["error_code"] == "superseded"
+        assert b.answer()[0] == 200
+        for pending in (first, second):
+            assert readings(self.answer(pending))["vertex_distance"]["value"] == 5
+        assert self.received() == ["R", "B", "M50", "M51"]
+
+    def test_section_disconnect_allows_following_measurement(self):
+        entered, release = self.holds.hold(lambda label, code: label == "binding.resolve")
+        try:
+            a = self.section("A", 1)
+            assert entered.wait(10)
+            a.disconnect()
+            assert self.wait_event("A", "outer-gone").detail["effect"] == "sent"
+            pending = self.twins(50)
+        finally:
+            release.set()
+        result = readings(self.answer(pending))["vertex_distance"]
+        assert (result["value"], result["unit"]) == (5, "mm")
+        assert self.received() == ["A", "M50"]
+
+    def test_disconnected_measurement_leaves_the_queue_without_execution(self):
+        release = self.recalc()
+        try:
+            self.twins(50).disconnect()
+            assert self.wait_event("M50", "outer-gone").detail["effect"] == "removed"
+            pending = self.twins(51)
+        finally:
+            release.set()
+        self.answer(pending)
+        assert self.received() == ["R", "M51"]
 
 
 @pytest.fixture
