@@ -94,6 +94,8 @@ export type PresentedSectionContourState = {
   readonly section_session_id: string | null;
   readonly plane_revision: number;
   readonly request_id: number | null;
+  /** Original `plane_revision` when `cancelDrag()` reused a prior committed snapshot, else null. */
+  readonly reused_from_plane_revision: number | null;
   readonly section_status: SectionStatus | null;
   readonly contour_count: number;
   readonly closed_contour_count: number;
@@ -159,10 +161,15 @@ export function isPresentedSectionExportEligible(
   if (presented.phase === 'empty' && (presented.raw_edge_count !== 0 || presented.raw_vertex_count !== 0)) {
     return false;
   }
+  if (presented.phase === 'ready' && (presented.nodeId === null || !frame.poses.has(presented.nodeId))) {
+    return false;
+  }
   if (!frame.binding || frame.binding.bindingStatus !== 'ready' || !frame.binding.bindingId) return false;
   return (
     presented.binding_id === frame.binding.bindingId &&
-    presented.server_instance_id === frame.binding.session.serverInstanceId
+    presented.server_instance_id === frame.binding.session.serverInstanceId &&
+    presented.activation_epoch === frame.binding.session.activationEpoch &&
+    presented.kernel_epoch === frame.binding.session.kernelEpoch
   );
 }
 
@@ -176,6 +183,7 @@ const DEFAULT_CLOSED_STATE: SectionContourState = Object.freeze({
   plane: null,
   plane_revision: 0,
   request_id: null,
+  reused_from_plane_revision: null,
   section_status: null,
   contours: Object.freeze([]),
   area_valid: false,
@@ -339,7 +347,11 @@ export class SectionContourLayer {
    */
   bindController(
     controller: SectionContourController,
-    options?: { readonly syncWithSectionClip?: boolean },
+    options?: {
+      readonly syncWithSectionClip?: boolean;
+      /** Resolve a real E-02c `occurrence_key` for `nodeId` (e.g. from E-04 `nodeOccurrence`). */
+      readonly resolveOccurrenceKey?: (nodeId: string) => string | null;
+    },
   ): () => void {
     this.unbindController?.();
     this.unbindClipSync?.();
@@ -358,7 +370,8 @@ export class SectionContourLayer {
           : null;
       if (subscribeClip) {
         this.unbindClipSync = subscribeClip((clip) => {
-          controller.syncFromClipState(clip);
+          const occurrenceKey = clip ? options.resolveOccurrenceKey?.(clip.nodeId) ?? undefined : undefined;
+          controller.syncFromClipState(clip, { occurrenceKey });
         });
       }
     }
@@ -469,6 +482,7 @@ export class SectionContourLayer {
       section_session_id: s.section_session_id,
       plane_revision: s.plane_revision,
       request_id: s.request_id,
+      reused_from_plane_revision: s.reused_from_plane_revision,
       section_status: s.section_status,
       contour_count: this.appliedCounts.total,
       closed_contour_count: this.appliedCounts.closed,

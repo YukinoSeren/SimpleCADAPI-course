@@ -34,6 +34,7 @@ const TARGET_BLOCK: SectionTarget = {
 
 const PLANE_Z30: SectionPlaneLocal = { origin_mm: [0, 0, 30], normal: [0, 0, -1] };
 const PLANE_Z35: SectionPlaneLocal = { origin_mm: [0, 0, 35], normal: [0, 0, -1] };
+const PLANE_Z40: SectionPlaneLocal = { origin_mm: [0, 0, 40], normal: [0, 0, -1] };
 const PLANE_Z15: SectionPlaneLocal = { origin_mm: [0, 0, 15], normal: [0, 0, -1] };
 
 /** Build a circular closed contour of radius `r` mm at local z = `zMm`. */
@@ -528,7 +529,7 @@ describe('SectionContourController ordering, drag invalidation, debounce, target
     expect(ctrl.getState().plane_revision).toBe(req2.plane_revision);
   });
 
-  it('restores last committed snapshot on cancelDrag with a new plane_revision while rejecting prior rounds', async () => {
+  it('restores last committed snapshot on cancelDrag with reused_from_plane_revision while rejecting prior rounds', async () => {
     const { transport, calls } = createDeferredTransport();
     const ctrl = new SectionContourController({ binding: BINDING_A, transport });
     ctrl.open({ target: TARGET_TUBE, plane: PLANE_Z30 });
@@ -538,6 +539,7 @@ describe('SectionContourController ordering, drag invalidation, debounce, target
     await p1;
     const committedRev = ctrl.getState().plane_revision;
     expect(ctrl.getState().phase).toBe('ready');
+    expect(ctrl.getState().reused_from_plane_revision).toBeNull();
 
     // Drag to z=35 then cancel -> restores z=30 contours under a fresh plane_revision.
     ctrl.updateDrag(PLANE_Z35);
@@ -548,8 +550,110 @@ describe('SectionContourController ordering, drag invalidation, debounce, target
     expect(restored.phase).toBe('ready');
     expect(restored.plane?.origin_mm).toEqual([0, 0, 30]);
     expect(restored.plane_revision).toBeGreaterThan(committedRev);
+    expect(restored.reused_from_plane_revision).toBe(committedRev);
     expect(restored.contours).toHaveLength(2);
     expect(calls).toHaveLength(1);
+  });
+
+  it('never falls back to an older ready plane on cancelDrag after a newer failed commit', async () => {
+    const { transport, calls } = createDeferredTransport();
+    const ctrl = new SectionContourController({ binding: BINDING_A, transport });
+    ctrl.open({ target: TARGET_TUBE, plane: PLANE_Z30 });
+
+    // Commit Z30 -> ready
+    const p30 = ctrl.commit(PLANE_Z30);
+    calls[0].resolve(readyReply(calls[0].request));
+    await p30;
+    expect(ctrl.getState().phase).toBe('ready');
+
+    // Commit Z35 -> contact_only (failed)
+    const p35 = ctrl.commit(PLANE_Z35);
+    const req35 = calls[1].request;
+    calls[1].resolve({
+      ...identityOf(req35),
+      ok: false,
+      section_status: 'contact_only',
+      error_code: 'contact_only',
+      message: 'plane touches vertex only',
+      contours: [],
+      area_valid: false,
+      material_area: null,
+      raw_edge_count: 0,
+      raw_vertex_count: 1,
+    });
+    await p35;
+    expect(ctrl.getState().phase).toBe('contact_only');
+
+    // Drag to Z40 then cancel -> must restore Z35 as contact_only, NEVER Z30 ready!
+    ctrl.updateDrag(PLANE_Z40);
+    const restored = ctrl.cancelDrag();
+    expect(restored.plane?.origin_mm).toEqual([0, 0, 35]);
+    expect(restored.phase).toBe('contact_only');
+    expect(restored.section_status).toBe('contact_only');
+    expect(restored.contours).toHaveLength(0);
+    expect(restored.raw_edge_count).toBe(0);
+    expect(restored.raw_vertex_count).toBe(1);
+    expect(restored.plane_revision).toBeGreaterThan(req35.plane_revision);
+    expect(restored.reused_from_plane_revision).toBe(req35.plane_revision);
+    expect(calls).toHaveLength(2);
+
+    // Also verify a client-side invalid_request commit supersedes lastCommit so cancelDrag cannot revert to Z30.
+    const pInvalid = await ctrl.commit(PLANE_Z35, { samples_per_edge: 1 });
+    expect(pInvalid.phase).toBe('query_error');
+    expect(pInvalid.error_code).toBe('invalid_request');
+    ctrl.updateDrag(PLANE_Z40);
+    const restoredAfterInvalid = ctrl.cancelDrag();
+    expect(restoredAfterInvalid.plane?.origin_mm).toEqual([0, 0, 35]);
+    expect(restoredAfterInvalid.phase).toBe('query_error');
+    expect(restoredAfterInvalid.error_code).toBe('invalid_request');
+    expect(restoredAfterInvalid.contours).toHaveLength(0);
+  });
+
+  it('requeries the last pending plane on cancelDrag instead of restoring an older ready plane, dropping stale replies', async () => {
+    const { transport, calls } = createDeferredTransport();
+    const ctrl = new SectionContourController({ binding: BINDING_A, transport });
+    ctrl.open({ target: TARGET_TUBE, plane: PLANE_Z30 });
+
+    // Commit Z30 -> ready
+    const p30 = ctrl.commit(PLANE_Z30);
+    calls[0].resolve(readyReply(calls[0].request));
+    await p30;
+    expect(ctrl.getState().phase).toBe('ready');
+
+    // Commit Z35 (leaves it unsettled / pending)
+    const p35Old = ctrl.commit(PLANE_Z35);
+    const req35Old = calls[1].request;
+
+    // Drag to Z40 -> aborts req35Old
+    ctrl.updateDrag(PLANE_Z40);
+    expect(calls[1].signal.aborted).toBe(true);
+
+    // Cancel drag -> must NOT restore Z30 ready; must issue a fresh Z35 query under a newer revision/request_id.
+    const afterCancel = ctrl.cancelDrag();
+    expect(afterCancel.plane?.origin_mm).toEqual([0, 0, 35]);
+    expect(afterCancel.phase).toBe('pending');
+    expect(afterCancel.contours).toHaveLength(0);
+    expect(afterCancel.reused_from_plane_revision).toBeNull();
+    expect(calls).toHaveLength(3);
+    const req35Fresh = calls[2].request;
+    expect(req35Fresh.origin_mm).toEqual([0, 0, 35]);
+    expect(req35Fresh.plane_revision).toBeGreaterThan(req35Old.plane_revision);
+    expect(req35Fresh.request_id).toBeGreaterThan(req35Old.request_id);
+
+    // Late reply for the earlier Z35 commit (same numerical value, older round) must be discarded.
+    calls[1].resolve(readyReply(req35Old));
+    await p35Old;
+    expect(ctrl.getState().phase).toBe('pending');
+    expect(ctrl.getState().contours).toHaveLength(0);
+
+    // Fresh Z35 reply resolves -> accepted cleanly.
+    const z35Contours = [circleContour(0, 20, 35, 'material'), circleContour(1, 12, 35, 'hole')];
+    calls[2].resolve(readyReply(req35Fresh, z35Contours));
+    await flushMicrotasks();
+    expect(ctrl.getState().phase).toBe('ready');
+    expect(ctrl.getState().plane?.origin_mm).toEqual([0, 0, 35]);
+    expect(ctrl.getState().request_id).toBe(req35Fresh.request_id);
+    expect(ctrl.getState().reused_from_plane_revision).toBeNull();
   });
 
   it('debounces rapid wheel/key nudges and cancels pending timers on target switch, binding change, or close', async () => {
@@ -696,6 +800,27 @@ describe('SectionContourController ordering, drag invalidation, debounce, target
     expect(ctrl.getState().phase).toBe('dragging');
     expect(ctrl.getState().plane_revision).toBe(revBefore + 1);
     expect(ctrl.getState().contours).toHaveLength(0);
+
+    // Switching to another node via syncFromClipState without a real occurrenceKey must NEVER
+    // fabricate occurrence_key from nodeId or issue a query.
+    ctrl.syncFromClipState(
+      {
+        nodeId: TARGET_BLOCK.nodeId,
+        localOriginMm: [0, 0, 10],
+        localNormal: [0, 0, -1],
+      },
+      { mode: 'commit' },
+    );
+    expect(ctrl.getState().target).toBeNull();
+    expect(ctrl.getState().phase).toBe('query_error');
+    expect(ctrl.getState().error_code).toBe('not_ready');
+    expect(calls).toHaveLength(1);
+
+    // Repeated pose-only sync without occurrenceKey while idle must be a no-op (no version churn).
+    ctrl.syncFromClipState({ nodeId: TARGET_BLOCK.nodeId, localOriginMm: [0, 0, 10], localNormal: [0, 0, -1] });
+    const idleVersion = ctrl.getState().state_version;
+    ctrl.syncFromClipState({ nodeId: TARGET_BLOCK.nodeId, localOriginMm: [0, 0, 10], localNormal: [0, 0, -1] });
+    expect(ctrl.getState().state_version).toBe(idleVersion);
 
     // Clearing S-02 clip closes the contour controller.
     ctrl.syncFromClipState(null);

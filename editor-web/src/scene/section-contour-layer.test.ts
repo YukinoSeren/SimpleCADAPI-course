@@ -597,10 +597,16 @@ describe('SectionContourLayer rendering, anchoring, picking isolation, and prese
     expect(rig.layer.presentedState?.drawn).toBe(false);
     expect(isPresentedSectionExportEligible(rig.layer.presentedState, rig.renderer.presentedFrame)).toBe(false);
 
-    // Binding mismatch on frame vs presented contour -> export REJECTED.
+    // Binding or session epoch mismatch on frame vs presented contour -> export REJECTED.
     replyMode = 'ready';
     await ctrl.commit();
     rig.setContext(defaultFrameContext({ ...BINDING, binding_id: 'srv-1:1.1.2:2' }));
+    rig.draw();
+    expect(isPresentedSectionExportEligible(rig.layer.presentedState, rig.renderer.presentedFrame)).toBe(false);
+    rig.setContext(defaultFrameContext({ ...BINDING, kernel_epoch: BINDING.kernel_epoch + 1 }));
+    rig.draw();
+    expect(isPresentedSectionExportEligible(rig.layer.presentedState, rig.renderer.presentedFrame)).toBe(false);
+    rig.setContext(defaultFrameContext({ ...BINDING, activation_epoch: BINDING.activation_epoch + 1 }));
     rig.draw();
     expect(isPresentedSectionExportEligible(rig.layer.presentedState, rig.renderer.presentedFrame)).toBe(false);
 
@@ -634,6 +640,60 @@ describe('SectionContourLayer rendering, anchoring, picking isolation, and prese
     expect(rig.layer.presentedState?.phase).toBe('ready');
     expect(rig.layer.presentedState?.source).toBe('injected');
     expect(rig.layer.presentedState?.drawn).toBe(true);
+    expect(isPresentedSectionExportEligible(rig.layer.presentedState, rig.renderer.presentedFrame)).toBe(false);
+
+    rig.layer.dispose();
+    rig.renderer.dispose();
+  });
+
+  it('records reused_from_plane_revision on cancelDrag snapshot reuse and rejects export when restoring a failed commit', async () => {
+    const rig = createRig();
+    let failNext = false;
+    const ctrl = new SectionContourController({
+      binding: BINDING,
+      source: 'formal',
+      transport: async (req) => {
+        if (!failNext) return makeReadyReply(req);
+        return {
+          ...makeEmptyReply(req),
+          ok: false,
+          section_status: 'contact_only',
+          error_code: 'contact_only',
+          message: 'vertex contact only',
+          raw_edge_count: 0,
+          raw_vertex_count: 1,
+        };
+      },
+    });
+    rig.layer.bindController(ctrl);
+
+    ctrl.open({ target: TARGET_TUBE, plane: PLANE_Z30 });
+    await ctrl.commit(PLANE_Z30);
+    const rev30 = ctrl.getState().plane_revision;
+    rig.draw();
+    expect(rig.layer.presentedState?.reused_from_plane_revision).toBeNull();
+    expect(isPresentedSectionExportEligible(rig.layer.presentedState, rig.renderer.presentedFrame)).toBe(true);
+
+    // Drag then cancel -> reuses Z30 snapshot with reused_from_plane_revision recorded.
+    ctrl.updateDrag({ origin_mm: [0, 0, 35], normal: [0, 0, -1] });
+    ctrl.cancelDrag();
+    rig.draw();
+    expect(rig.layer.presentedState?.phase).toBe('ready');
+    expect(rig.layer.presentedState?.reused_from_plane_revision).toBe(rev30);
+    expect(rig.layer.presentedState?.drawn).toBe(true);
+    expect(isPresentedSectionExportEligible(rig.layer.presentedState, rig.renderer.presentedFrame)).toBe(true);
+
+    // Commit Z35 failing with contact_only, drag to Z40, then cancel -> restores Z35 failure, NOT Z30 ready.
+    failNext = true;
+    await ctrl.commit({ origin_mm: [0, 0, 35], normal: [0, 0, -1] });
+    const rev35 = ctrl.getState().plane_revision;
+    ctrl.updateDrag({ origin_mm: [0, 0, 40], normal: [0, 0, -1] });
+    ctrl.cancelDrag();
+    rig.draw();
+    expect(rig.layer.layer.size).toBe(0);
+    expect(rig.layer.presentedState?.phase).toBe('contact_only');
+    expect(rig.layer.presentedState?.reused_from_plane_revision).toBe(rev35);
+    expect(rig.layer.presentedState?.drawn).toBe(false);
     expect(isPresentedSectionExportEligible(rig.layer.presentedState, rig.renderer.presentedFrame)).toBe(false);
 
     rig.layer.dispose();

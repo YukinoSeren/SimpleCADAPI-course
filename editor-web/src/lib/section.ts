@@ -98,6 +98,12 @@ export type SectionContourState = {
   readonly plane_revision: number;
   /** Request id of the active pending or settled query, or null when no query applies. */
   readonly request_id: number | null;
+  /**
+   * Non-null only when `cancelDrag()` re-associated the previous committed record onto a newer
+   * `plane_revision`, recording the original `plane_revision` that produced `request_id` so IA-06
+   * can distinguish snapshot reuse from a freshly settled reply.
+   */
+  readonly reused_from_plane_revision: number | null;
   /** Validated `section_status` for classified replies (`ready`, `empty`, or failure statuses). */
   readonly section_status: SectionStatus | null;
   readonly contours: readonly SectionContour[];
@@ -285,19 +291,36 @@ type InFlightQuery = {
   readonly controller: AbortController;
 };
 
-type CommittedSnapshot = {
+type LastCommitOutcome =
+  | {
+      readonly kind: 'validated';
+      readonly phase: 'ready' | 'empty';
+      readonly section_status: 'ready' | 'empty';
+      readonly contours: readonly SectionContour[];
+      readonly area_valid: boolean;
+      readonly material_area: number | null;
+      readonly raw_edge_count: number;
+      readonly raw_vertex_count: number;
+    }
+  | {
+      readonly kind: 'failed';
+      readonly phase: SectionFailureStatus | 'query_error' | 'protocol_error';
+      readonly section_status: SectionFailureStatus | null;
+      readonly raw_edge_count: number | null;
+      readonly raw_vertex_count: number | null;
+      readonly error_code: SectionErrorCode;
+      readonly message: string;
+    };
+
+type LastCommitRecord = {
   readonly binding: SectionBindingIdentity;
   readonly target: SectionTarget;
   readonly section_session_id: string;
   readonly plane: SectionPlaneLocal;
-  readonly phase: 'ready' | 'empty';
+  readonly sampling: SectionSamplingOptions | undefined;
+  readonly plane_revision: number;
   readonly request_id: number;
-  readonly section_status: 'ready' | 'empty';
-  readonly contours: readonly SectionContour[];
-  readonly area_valid: boolean;
-  readonly material_area: number | null;
-  readonly raw_edge_count: number;
-  readonly raw_vertex_count: number;
+  outcome: LastCommitOutcome | null;
 };
 
 /**
@@ -316,7 +339,7 @@ export class SectionContourController {
   private state: SectionContourState;
   private inFlight: InFlightQuery | null = null;
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
-  private lastCommitted: CommittedSnapshot | null = null;
+  private lastCommit: LastCommitRecord | null = null;
   private disposed = false;
 
   constructor(options: SectionControllerOptions) {
@@ -335,6 +358,7 @@ export class SectionContourController {
       plane: null,
       plane_revision: 0,
       request_id: null,
+      reused_from_plane_revision: null,
       section_status: null,
       contours: EMPTY_CONTOURS,
       area_valid: false,
@@ -374,7 +398,7 @@ export class SectionContourController {
     }
     this.binding = normalized;
     this.cancelPendingWork();
-    this.lastCommitted = null;
+    this.lastCommit = null;
 
     if (!this.state.active) {
       return this.transition({ binding: this.binding });
@@ -387,6 +411,7 @@ export class SectionContourController {
       section_session_id: nextSessionId,
       plane_revision: this.state.plane_revision + 1,
       request_id: null,
+      reused_from_plane_revision: null,
       section_status: null,
       contours: EMPTY_CONTOURS,
       area_valid: false,
@@ -408,7 +433,7 @@ export class SectionContourController {
     const target = freezeTarget(options.target);
     this.sampling = options.sampling ? Object.freeze({ ...options.sampling }) : undefined;
     this.cancelPendingWork();
-    this.lastCommitted = null;
+    this.lastCommit = null;
 
     const sessionId = allocateSessionId(this.sessionPrefix);
     this.transition({
@@ -420,6 +445,7 @@ export class SectionContourController {
       plane,
       plane_revision: this.state.plane_revision + 1,
       request_id: null,
+      reused_from_plane_revision: null,
       section_status: null,
       contours: EMPTY_CONTOURS,
       area_valid: false,
@@ -467,6 +493,7 @@ export class SectionContourController {
       plane: normalized,
       plane_revision: this.state.plane_revision + 1,
       request_id: null,
+      reused_from_plane_revision: null,
       section_status: null,
       contours: EMPTY_CONTOURS,
       area_valid: false,
@@ -480,40 +507,66 @@ export class SectionContourController {
 
   /**
    * Cancel an in-progress drag (e.g. Esc, blur, pointercancel) per 03 §10.2 item 09.
-   * Always advances to a new `plane_revision` so late responses from both the dragged plane and
-   * earlier rounds with the same numerical value remain invalid. Re-associates the last validated
-   * snapshot when it still belongs to the same binding, target and session (unless `requery` is set).
+   *
+   * Always restores to the LAST committed plane (never an earlier plane whose validated snapshot
+   * was superseded by a newer pending or failed commit) and advances `plane_revision`:
+   * - If the last commit still matches the active binding/target/session AND settled as a
+   *   validated `ready`/`empty` snapshot (and `requery` is not set), re-associates that snapshot
+   *   with `reused_from_plane_revision` set to the original commit's `plane_revision`.
+   * - If the last commit settled with a failure status/error (and `requery` is not set), restores
+   *   that plane and its failure state without falling back to an older `ready` contour.
+   * - If the last commit was still pending (unsettled) or `requery` is set, issues a fresh query
+   *   for the last committed plane under a new `plane_revision` and `request_id`.
    */
   cancelDrag(options?: CancelDragOptions): SectionContourState {
     if (this.disposed || !this.state.active || !this.state.target) return this.state;
     this.cancelPendingWork();
 
-    const cached = this.lastCommitted;
-    const reusable =
-      cached !== null &&
-      sameBindingIdentity(cached.binding, this.binding) &&
-      sameSectionTarget(cached.target, this.state.target) &&
-      cached.section_session_id === this.state.section_session_id;
+    const record = this.lastCommit;
+    const sameContext =
+      record !== null &&
+      sameBindingIdentity(record.binding, this.binding) &&
+      sameSectionTarget(record.target, this.state.target) &&
+      record.section_session_id === this.state.section_session_id;
 
-    if (reusable && !options?.requery) {
-      return this.transition({
-        phase: cached.phase,
-        plane: cached.plane,
-        plane_revision: this.state.plane_revision + 1,
-        request_id: cached.request_id,
-        section_status: cached.section_status,
-        contours: cached.contours,
-        area_valid: cached.area_valid,
-        material_area: cached.material_area,
-        raw_edge_count: cached.raw_edge_count,
-        raw_vertex_count: cached.raw_vertex_count,
-        error_code: null,
-        message: null,
-      });
-    }
+    if (sameContext) {
+      if (record.outcome !== null && !options?.requery) {
+        if (record.outcome.kind === 'validated') {
+          return this.transition({
+            phase: record.outcome.phase,
+            plane: record.plane,
+            plane_revision: this.state.plane_revision + 1,
+            request_id: record.request_id,
+            reused_from_plane_revision: record.plane_revision,
+            section_status: record.outcome.section_status,
+            contours: record.outcome.contours,
+            area_valid: record.outcome.area_valid,
+            material_area: record.outcome.material_area,
+            raw_edge_count: record.outcome.raw_edge_count,
+            raw_vertex_count: record.outcome.raw_vertex_count,
+            error_code: null,
+            message: null,
+          });
+        }
+        return this.transition({
+          phase: record.outcome.phase,
+          plane: record.plane,
+          plane_revision: this.state.plane_revision + 1,
+          request_id: record.request_id,
+          reused_from_plane_revision: record.plane_revision,
+          section_status: record.outcome.section_status,
+          contours: EMPTY_CONTOURS,
+          area_valid: false,
+          material_area: null,
+          raw_edge_count: record.outcome.raw_edge_count,
+          raw_vertex_count: record.outcome.raw_vertex_count,
+          error_code: record.outcome.error_code,
+          message: record.outcome.message,
+        });
+      }
 
-    if (reusable && options?.requery) {
-      void this.commit(cached.plane, this.sampling);
+      // Unsettled last commit (or explicit requery): issue a fresh query for the last committed plane.
+      void this.dispatchCommit(record.plane, record.sampling, true);
       return this.state;
     }
 
@@ -521,6 +574,7 @@ export class SectionContourController {
       phase: 'idle',
       plane_revision: this.state.plane_revision + 1,
       request_id: null,
+      reused_from_plane_revision: null,
       section_status: null,
       contours: EMPTY_CONTOURS,
       area_valid: false,
@@ -555,6 +609,7 @@ export class SectionContourController {
       plane: nextPlane,
       plane_revision: nextRevision,
       request_id: null,
+      reused_from_plane_revision: null,
       section_status: null,
       contours: EMPTY_CONTOURS,
       area_valid: false,
@@ -641,7 +696,40 @@ export class SectionContourController {
       return this.updateDrag(incomingPlane);
     }
 
-    const occurrenceKey = options?.occurrenceKey ?? clip.nodeId;
+    const occurrenceKey = options?.occurrenceKey?.trim();
+    if (!occurrenceKey) {
+      // Never fabricate an occurrence_key from nodeId: without a real E-02c occurrence key,
+      // retire prior contours/requests and stay idle until the caller provides one.
+      if (
+        options?.mode !== 'commit' &&
+        this.state.active &&
+        this.state.target === null &&
+        this.state.phase === 'idle' &&
+        sameLocalSectionPlane(this.state.plane, incomingPlane)
+      ) {
+        return this.state;
+      }
+      this.cancelPendingWork();
+      this.lastCommit = null;
+      return this.transition({
+        active: true,
+        phase: options?.mode === 'commit' ? 'query_error' : 'idle',
+        target: null,
+        section_session_id: null,
+        plane: incomingPlane,
+        plane_revision: this.state.plane_revision + 1,
+        request_id: null,
+        reused_from_plane_revision: null,
+        section_status: null,
+        contours: EMPTY_CONTOURS,
+        area_valid: false,
+        material_area: null,
+        raw_edge_count: null,
+        raw_vertex_count: null,
+        error_code: options?.mode === 'commit' ? 'not_ready' : null,
+        message: options?.mode === 'commit' ? 'section target occurrence_key is not available yet' : null,
+      });
+    }
     return this.open({
       target: { nodeId: clip.nodeId, occurrence_key: occurrenceKey },
       plane: incomingPlane,
@@ -653,7 +741,7 @@ export class SectionContourController {
   close(): SectionContourState {
     if (this.disposed) return this.state;
     this.cancelPendingWork();
-    this.lastCommitted = null;
+    this.lastCommit = null;
     if (!this.state.active && this.state.phase === 'closed') {
       return this.state;
     }
@@ -665,6 +753,7 @@ export class SectionContourController {
       plane: null,
       plane_revision: this.state.plane_revision + 1,
       request_id: null,
+      reused_from_plane_revision: null,
       section_status: null,
       contours: EMPTY_CONTOURS,
       area_valid: false,
@@ -680,7 +769,7 @@ export class SectionContourController {
   dispose(): void {
     if (this.disposed) return;
     this.cancelPendingWork();
-    this.lastCommitted = null;
+    this.lastCommit = null;
     this.disposed = true;
     this.listeners.clear();
   }
@@ -715,6 +804,7 @@ export class SectionContourController {
         plane: nextPlane,
         plane_revision: nextRevision,
         request_id: null,
+        reused_from_plane_revision: null,
         section_status: null,
         contours: EMPTY_CONTOURS,
         area_valid: false,
@@ -744,12 +834,32 @@ export class SectionContourController {
     });
 
     if (!isInspectionPayload('section_request', request)) {
+      const message = 'section request failed inspection-http-1 contract validation';
+      this.lastCommit = {
+        binding: this.binding,
+        target,
+        section_session_id: sessionId,
+        plane: nextPlane,
+        sampling,
+        plane_revision: nextRevision,
+        request_id: requestId,
+        outcome: {
+          kind: 'failed',
+          phase: 'query_error',
+          section_status: null,
+          raw_edge_count: null,
+          raw_vertex_count: null,
+          error_code: 'invalid_request',
+          message,
+        },
+      };
       return this.transition({
         phase: 'query_error',
         section_session_id: sessionId,
         plane: nextPlane,
         plane_revision: nextRevision,
         request_id: requestId,
+        reused_from_plane_revision: null,
         section_status: null,
         contours: EMPTY_CONTOURS,
         area_valid: false,
@@ -757,9 +867,21 @@ export class SectionContourController {
         raw_edge_count: null,
         raw_vertex_count: null,
         error_code: 'invalid_request',
-        message: 'section request failed inspection-http-1 contract validation',
+        message,
       });
     }
+
+    const commitRecord: LastCommitRecord = {
+      binding: this.binding,
+      target,
+      section_session_id: sessionId,
+      plane: nextPlane,
+      sampling,
+      plane_revision: nextRevision,
+      request_id: requestId,
+      outcome: null,
+    };
+    this.lastCommit = commitRecord;
 
     const controller = new AbortController();
     const entry: InFlightQuery = { request, controller };
@@ -771,6 +893,7 @@ export class SectionContourController {
       plane: nextPlane,
       plane_revision: nextRevision,
       request_id: requestId,
+      reused_from_plane_revision: null,
       section_status: null,
       contours: EMPTY_CONTOURS,
       area_valid: false,
@@ -792,8 +915,18 @@ export class SectionContourController {
       }
       this.inFlight = null;
       const message = error instanceof Error && error.message ? error.message : 'section query transport failed';
+      commitRecord.outcome = {
+        kind: 'failed',
+        phase: 'query_error',
+        section_status: null,
+        raw_edge_count: null,
+        raw_vertex_count: null,
+        error_code: 'transport_error',
+        message,
+      };
       return this.transition({
         phase: 'query_error',
+        reused_from_plane_revision: null,
         section_status: null,
         contours: EMPTY_CONTOURS,
         area_valid: false,
@@ -815,15 +948,15 @@ export class SectionContourController {
     // 2. Validate against `inspection-http-1` schema (enforces empty 0/0, ready non-empty,
     // open-contour area=null, failure error_code===section_status, finite numbers, etc.).
     if (!isInspectionPayload('section_reply', raw)) {
-      return this.transitionProtocolError('section reply failed inspection-http-1 schema validation');
+      return this.transitionProtocolError(commitRecord, 'section reply failed inspection-http-1 schema validation');
     }
 
     // 3. Validate echoed query & section identity against the active issued request.
     if (!inspectionReplyMatches(request, request, raw)) {
-      return this.transitionProtocolError('section reply identity does not match the active request');
+      return this.transitionProtocolError(commitRecord, 'section reply identity does not match the active request');
     }
 
-    return this.applyValidatedReply(request, raw);
+    return this.applyValidatedReply(commitRecord, raw);
   }
 
   private isCurrentInFlight(entry: InFlightQuery): boolean {
@@ -844,9 +977,19 @@ export class SectionContourController {
     );
   }
 
-  private transitionProtocolError(message: string): SectionContourState {
+  private transitionProtocolError(commitRecord: LastCommitRecord, message: string): SectionContourState {
+    commitRecord.outcome = {
+      kind: 'failed',
+      phase: 'protocol_error',
+      section_status: null,
+      raw_edge_count: null,
+      raw_vertex_count: null,
+      error_code: 'protocol_error',
+      message,
+    };
     return this.transition({
       phase: 'protocol_error',
+      reused_from_plane_revision: null,
       section_status: null,
       contours: EMPTY_CONTOURS,
       area_valid: false,
@@ -858,10 +1001,20 @@ export class SectionContourController {
     });
   }
 
-  private applyValidatedReply(request: SectionRequest, reply: SectionReply): SectionContourState {
+  private applyValidatedReply(commitRecord: LastCommitRecord, reply: SectionReply): SectionContourState {
     if (!('section_status' in reply)) {
+      commitRecord.outcome = {
+        kind: 'failed',
+        phase: 'query_error',
+        section_status: null,
+        raw_edge_count: null,
+        raw_vertex_count: null,
+        error_code: reply.error_code,
+        message: reply.message,
+      };
       return this.transition({
         phase: 'query_error',
+        reused_from_plane_revision: null,
         section_status: null,
         contours: EMPTY_CONTOURS,
         area_valid: false,
@@ -875,8 +1028,19 @@ export class SectionContourController {
 
     if (reply.section_status === 'ready') {
       const contours = freezeContours(reply.contours);
-      const next = this.transition({
+      commitRecord.outcome = {
+        kind: 'validated',
         phase: 'ready',
+        section_status: 'ready',
+        contours,
+        area_valid: reply.area_valid,
+        material_area: reply.material_area,
+        raw_edge_count: reply.raw_edge_count,
+        raw_vertex_count: reply.raw_vertex_count,
+      };
+      return this.transition({
+        phase: 'ready',
+        reused_from_plane_revision: null,
         section_status: 'ready',
         contours,
         area_valid: reply.area_valid,
@@ -886,13 +1050,22 @@ export class SectionContourController {
         error_code: null,
         message: null,
       });
-      this.rememberCommittedSnapshot(request, next, 'ready', contours);
-      return next;
     }
 
     if (reply.section_status === 'empty') {
-      const next = this.transition({
+      commitRecord.outcome = {
+        kind: 'validated',
         phase: 'empty',
+        section_status: 'empty',
+        contours: EMPTY_CONTOURS,
+        area_valid: false,
+        material_area: null,
+        raw_edge_count: 0,
+        raw_vertex_count: 0,
+      };
+      return this.transition({
+        phase: 'empty',
+        reused_from_plane_revision: null,
         section_status: 'empty',
         contours: EMPTY_CONTOURS,
         area_valid: false,
@@ -902,14 +1075,22 @@ export class SectionContourController {
         error_code: null,
         message: null,
       });
-      this.rememberCommittedSnapshot(request, next, 'empty', EMPTY_CONTOURS);
-      return next;
     }
 
     // Classified failure statuses: contact_only, filtered_empty, incomplete,
     // precision_unmet, budget_exceeded, solve_failed. Preserve exact status and counts.
+    commitRecord.outcome = {
+      kind: 'failed',
+      phase: reply.section_status,
+      section_status: reply.section_status,
+      raw_edge_count: reply.raw_edge_count,
+      raw_vertex_count: reply.raw_vertex_count,
+      error_code: reply.error_code,
+      message: reply.message,
+    };
     return this.transition({
       phase: reply.section_status,
+      reused_from_plane_revision: null,
       section_status: reply.section_status,
       contours: EMPTY_CONTOURS,
       area_valid: false,
@@ -919,30 +1100,6 @@ export class SectionContourController {
       error_code: reply.error_code,
       message: reply.message,
     });
-  }
-
-  private rememberCommittedSnapshot(
-    request: SectionRequest,
-    state: SectionContourState,
-    phase: 'ready' | 'empty',
-    contours: readonly SectionContour[],
-  ): void {
-    if (!state.binding || !state.target || !state.section_session_id || !state.plane) return;
-    if (state.raw_edge_count === null || state.raw_vertex_count === null) return;
-    this.lastCommitted = {
-      binding: state.binding,
-      target: state.target,
-      section_session_id: state.section_session_id,
-      plane: state.plane,
-      phase,
-      request_id: request.request_id,
-      section_status: phase,
-      contours,
-      area_valid: state.area_valid,
-      material_area: state.material_area,
-      raw_edge_count: state.raw_edge_count,
-      raw_vertex_count: state.raw_vertex_count,
-    };
   }
 
   private transition(patch: Partial<Omit<SectionContourState, 'state_version' | 'source'>>): SectionContourState {
