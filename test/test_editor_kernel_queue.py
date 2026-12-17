@@ -392,3 +392,22 @@ def test_a_timed_out_wait_cancels_a_call_that_was_not_sent(bridge, monkeypatch):
     assert bridge._submit_execution("after").result(5)["log"] == "after"
     assert calls == ["active", "after"]  # the call whose caller gave up was never sent
     assert [e.detail["effect"] for e in bridge.execution_log if e.event == "cancel"] == ["removed"]
+
+
+def test_a_live_section_scope_keeps_its_latest_request_however_many_other_scopes_come_and_go(monkeypatch):
+    from simplecadapi.editor import _kernel_queue
+
+    monkeypatch.setattr(_kernel_queue, "_LATEST_KEPT", 8)
+    queue, release, calls = _held_queue()
+    live = ("page", "binding", "section")
+    b = queue.enqueue(_call("B", calls), section_scope=live, request_id=2, label="B")
+    for n in range(50):  # other sessions, each queued and given up
+        queue.enqueue(_call(f"o{n}", calls), section_scope=("page", "binding", f"other-{n}"), request_id=1).cancel("disconnect")
+    assert len(queue._latest) <= 8 and live in queue._latest
+    late = queue.enqueue(_call("A", calls), section_scope=live, request_id=1, label="A")  # the late older request
+    with pytest.raises(KernelExecutionSuperseded):
+        late.result(5)
+    release.set()
+    assert b.result(5)["log"] == "B" and b.is_latest()
+    assert calls == ["busy", "B"]
+    queue.close()

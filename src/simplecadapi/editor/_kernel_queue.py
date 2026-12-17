@@ -53,7 +53,8 @@ class KernelExecutionRefused(KernelError):
 SectionExecutionScope = tuple[str, str, str]
 
 _LATEST_KEPT = 1024
-"""Section scopes whose latest accepted ``request_id`` is remembered (the oldest are let go first)."""
+"""Section scopes whose latest accepted ``request_id`` is remembered.  Past this many, the oldest scopes with no ticket
+waiting or running are let go first; a scope with a live ticket is always kept (its late older requests stay refused)."""
 
 
 class QueueEvent(NamedTuple):
@@ -129,6 +130,8 @@ class KernelExecutionQueue:
         self._condition = threading.Condition()
         self._pending: OrderedDict[object, ExecutionTicket] = OrderedDict()
         self._latest: OrderedDict[SectionExecutionScope, int] = OrderedDict()
+        self._live: dict[SectionExecutionScope, int] = {}
+        """How many accepted tickets of each section scope have not ended yet."""
         self._working = False
         self._closed = False
         self._paused = 0
@@ -181,8 +184,8 @@ class KernelExecutionQueue:
                 if section_scope is not None and request_id is not None:
                     self._latest[section_scope] = request_id
                     self._latest.move_to_end(section_scope)
-                    while len(self._latest) > _LATEST_KEPT:
-                        self._latest.popitem(last=False)
+                    self._live[section_scope] = self._live.get(section_scope, 0) + 1
+                    self._trim_latest()
                 previous = self._pending.get(ticket.key)
                 self._pending[ticket.key] = ticket  # an existing key keeps its place
                 if previous is not None:
@@ -198,6 +201,8 @@ class KernelExecutionQueue:
             self._reject(ended.future, error)
         if ticket.state == "pending":
             ticket.future.add_done_callback(lambda done: self._discard_if_cancelled(ticket, done))
+            if section_scope is not None and request_id is not None:
+                ticket.future.add_done_callback(lambda _: self._release_scope(section_scope))
         return ticket
 
     def cancel(self, ticket: ExecutionTicket, reason: str = "cancelled") -> str:
@@ -280,6 +285,25 @@ class KernelExecutionQueue:
                 listener(entry)
             except Exception:  # noqa: BLE001 - a diagnostic must not break the queue
                 pass
+
+    def _trim_latest(self) -> None:
+        """Let go of the oldest remembered scopes past :data:`_LATEST_KEPT`, never one with a live ticket."""
+        excess = len(self._latest) - _LATEST_KEPT
+        if excess <= 0:
+            return
+        idle = [scope for scope in self._latest if not self._live.get(scope)][:excess]
+        for scope in idle:
+            del self._latest[scope]
+
+    def _release_scope(self, scope: SectionExecutionScope) -> None:
+        """One accepted ticket of *scope* ended (however it ended)."""
+        with self._condition:
+            left = self._live.get(scope, 0) - 1
+            if left > 0:
+                self._live[scope] = left
+            else:
+                self._live.pop(scope, None)
+                self._trim_latest()
 
     def _discard_if_cancelled(self, ticket: ExecutionTicket, done: Future[Any]) -> None:
         """A caller cancelled the future itself (``Future.cancel``) while the ticket waited: drop it from the queue."""

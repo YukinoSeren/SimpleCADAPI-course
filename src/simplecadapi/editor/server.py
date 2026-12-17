@@ -1592,10 +1592,19 @@ class WorkspaceState:
         refusal = self.query_refusal(body)
         if isinstance(body, dict) and not counter(body.get("request_id")):
             refusal = ("invalid_request", "request_id must be a counter (an integer from 0 to 2^53 - 1)")
-        elif refusal is None and "entities" not in body and "occurrence_key" not in body:
-            refusal = ("invalid_request", "the query names no entities and no occurrence_key")
+        elif refusal is None and ("entities" in body) == ("occurrence_key" in body):
+            # (the kernel reads entities first: a mixed query would resolve operands in a section request's place)
+            refusal = ("invalid_request", "the query names either entities or an occurrence_key, exactly one of them")
+        elif refusal is None and "occurrence_key" in body and not identifier(body["occurrence_key"]):
+            refusal = ("invalid_request", "occurrence_key must be a non-empty string")
+        elif refusal is None and "entities" in body and not (isinstance(body["entities"], list) and body["entities"]):
+            refusal = ("invalid_request", "entities must be a non-empty list")
         elif refusal is None and "section_session_id" in body and ("section_session_id" not in echo or "occurrence_key" not in body):
             refusal = ("invalid_request", "a section_session_id is a non-empty string and comes with an occurrence_key")
+        elif refusal is None and "plane_revision" in body and "plane_revision" not in echo:
+            refusal = ("invalid_request", "plane_revision must be a counter (an integer from 0 to 2^53 - 1)")
+        # All of the above is checked before the query is queued: a refused query never takes a section request's place
+        # and never becomes its session's latest request.
         if refusal is not None:
             outcome = _refused(*refusal)
             return outcome.status, outcome.error(**echo)

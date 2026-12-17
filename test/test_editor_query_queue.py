@@ -326,6 +326,27 @@ class ReplacementTest(QueryQueueCase):
         self.assertEqual([request.answer()[0] for request in (*others, b)], [200, 200, 200, 200])
         self.assertEqual(self.received(), ["R", "B", "P2", "S2", "NP"])
 
+    def test_an_invalid_section_target_neither_takes_a_waiting_requests_place_nor_moves_its_session(self) -> None:
+        release = self.recalc()
+        a = self.section("A", 1)
+        m = self.measure("M", 50)
+        section = self.identity(0) | {"section_session_id": "section-1", "plane_revision": 2}
+        operands = [{"occurrence_key": "occ/twins/left", "definition_binding_key": self.cube_a, "kind": "vertex", "topology_token": "vertex_0"}]
+        invalid = {
+            "no target": section | {"request_id": 2, "occurrence_key": None},
+            "mixed": section | {"request_id": 3, "occurrence_key": "occ/twins/right", "entities": operands},
+            "bad plane": section | {"request_id": 4, "occurrence_key": "occ/twins/right", "plane_revision": -1},
+        }
+        for name, body in invalid.items():
+            status, reply = self.send(name, body, {CLIENT_SESSION_HEADER: "page-1"}, queued=False).answer()
+            self.assertEqual((status, reply["error_code"], reply["request_id"]), (400, "invalid_request", body["request_id"]), name)
+        self.assertEqual([e.event for e in self.events("queued", "superseded", "refused-older")], ["queued", "queued", "queued"])  # R, A, M only
+        release.set()
+        self.assertEqual((a.answer()[0], m.answer()[0]), (200, 200))
+        self.assertEqual(self.received(), ["R", "A", "M"])
+        # the session's latest request is still A's: request 2 is accepted as newer
+        self.assertEqual(self.section("B", 2, plane=2).answer()[0], 200)
+
     def test_an_older_request_that_arrives_after_a_newer_one_is_superseded_without_queueing(self) -> None:
         release = self.recalc()
         b = self.section("B", 2, plane=2)
