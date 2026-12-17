@@ -29,15 +29,17 @@ export type NodeInspectionPose = {
   readonly sceneGeneration: number;
 };
 
-/** The topology token of an entity id of kind *kind*, or null when the id names another kind or no token.
+/** The topology token of an entity id of kind *kind*, or null when the id is not of that shape.
  *
- * Preview entity ids are `entity/<definition>/[body:<name>/]<kind>/<token>` (scene/preview.py).  Two definitions that
- * share one mesh share these ids (the first definition's prefix); only the token is meaningful across them, and a binding
- * only becomes ready once every definition drawing the mesh has the mesh's tokens. */
+ * Preview entity ids are `entity/<definition>/[body:<name>/]<kind>/<token>` (scene/preview.py).  They are read by
+ * position, as the kernel's `entity_info` reads them: the definition is a part name the notebook chose and may itself be
+ * `face` or `edge`.  Two definitions that share one mesh share these ids (the first definition's prefix); only the token
+ * is meaningful across them, and a binding only becomes ready once every definition drawing the mesh has its tokens. */
 export function entityTopologyToken(entityId: string, kind: InspectionEntityKind): string | null {
   const segments = entityId.split('/');
-  const at = segments.findIndex((segment, index) => index > 0 && (segment === 'face' || segment === 'edge' || segment === 'vertex' || segment === 'solid'));
-  if (at < 0 || segments[at] !== kind) return null;
+  if (segments[0] !== 'entity' || segments.length < 4) return null;
+  const at = segments[2].startsWith('body:') ? 3 : 2;
+  if (segments[at] !== kind) return null;
   const token = segments.slice(at + 1).join('/');
   return token.length > 0 ? token : null;
 }

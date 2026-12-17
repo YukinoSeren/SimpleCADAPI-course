@@ -372,7 +372,8 @@ export class SceneView {
    * before a face, then the nearest on screen), so a tool and the measurement agree on what a click means.  null when
    * nothing bound is under the pointer. */
   pickInspectionHit(event: PointerEvent): InspectionHit | null {
-    return measurementCandidates(this.pickMeasurementCandidates(event), emptyMeasurementSelection()).find((candidate) => candidate.hit)?.hit ?? null;
+    // the first candidate or nothing: an unbound part in front is not skipped for a bound one behind it
+    return measurementCandidates(this.pickMeasurementCandidates(event), emptyMeasurementSelection())[0]?.hit ?? null;
   }
 
   /** A click handler for setInspectionTool that hands *receiver* each shared hit once; a click on nothing bound is
@@ -395,6 +396,13 @@ export class SceneView {
    * with scene/explode-pose.ts or lib/annotation-anchor.ts; null for a node not on screen. */
   inspectionPose(nodeId: string): NodeInspectionPose | null {
     return nodeInspectionPose(this.engine, nodeId);
+  }
+
+  /** The node on screen that is instance *occurrenceKey* (a saved record names instances, not nodes); null when no
+   * node is, or more than one claims the key (never guessed). */
+  nodeIdForOccurrence(occurrenceKey: string): string | null {
+    const found = this.engine.nodes.filter((node) => this.engine.nodeOccurrence(node.node_id)?.occurrenceKey === occurrenceKey);
+    return found.length === 1 ? found[0].node_id : null;
   }
 
   private edgeEntityIdForHit(hit: THREE.Intersection, sidecar: EntitySidecar | null): string | undefined {

@@ -334,6 +334,29 @@ describe('candidates against the returned hit (E-04 P0 3)', () => {
     expect(view.isHitCurrent(fresh)).toBe(false);
   });
 
+  it('answers with the first-ranked candidate only: an unbound part in front is not skipped for a bound one', () => {
+    const view = setUp();
+    view.setSelectionMode('face');
+    const bound = view.pick(clickAt(view, drawn(view, 'node/pair/a', FACE_POINT)))!.hit!;
+    const candidate = { nodeId: 'node/pair/a', entityId: 'entity/bracket/face/f-3', instanceLabel: 'a', kind: 'face' as const, pointWorld: [0, 0, 0] as [number, number, number], screenDistance: 0, depth: 1 };
+    vi.spyOn(view, 'pickMeasurementCandidates').mockReturnValue([
+      { ...candidate, nodeId: 'node/loose', entityId: 'entity/loose/face/f-1' }, // the nearest face, of a part no binding resolves
+      { ...candidate, screenDistance: 2, hit: bound },
+    ]);
+    expect(view.pickInspectionHit({} as PointerEvent)).toBeNull();
+  });
+
+  it('finds the node of a saved instance, and refuses a key two nodes claim', () => {
+    const view = setUp();
+    expect(view.nodeIdForOccurrence('occ/pair/b')).toBe('node/pair/b');
+    expect(view.nodeIdForOccurrence('occ/pair/z')).toBeNull();
+    const twice = pairPreview();
+    twice.nodes[1] = { ...twice.nodes[1], occurrenceKey: 'occ/pair/a' };
+    view.loadPreview(twice);
+    expect(view.nodeIdForOccurrence('occ/pair/a')).toBeNull();
+    expect(view.nodeIdForOccurrence('occ/pair/c')).toBe('node/pair/c');
+  });
+
   it('reports no binding when the page vouches for none', () => {
     const view = setUp();
     view.engine.setFrameContext(() => ({ binding: null, explode: null }));
@@ -349,5 +372,11 @@ describe('entity topology tokens', () => {
     expect(entityTopologyToken('entity/bracket/edge/e-5', 'face')).toBeNull();
     expect(entityTopologyToken('entity/bracket/face/', 'face')).toBeNull();
     expect(entityTopologyToken('face/f-3', 'face')).toBeNull();
+    // the definition is a part name: one called like a kind is still the definition
+    expect(entityTopologyToken('entity/face/edge/e-5', 'edge')).toBe('e-5');
+    expect(entityTopologyToken('entity/face/face/f-3', 'face')).toBe('f-3');
+    expect(entityTopologyToken('entity/edge/body:vertex/vertex/v-1', 'vertex')).toBe('v-1');
+    expect(entityTopologyToken('entity/face/edge/e-5', 'face')).toBeNull();
+    expect(entityTopologyToken('bracket/face/f-3', 'face')).toBeNull();
   });
 });
