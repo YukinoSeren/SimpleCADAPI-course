@@ -12,6 +12,7 @@ import type { PreviewData, PreviewPart, PreviewTransform } from '../lib/preview'
 import { localCadPointToAssembled, localCadPointToWorld } from './explode-pose';
 import { displayMatrix, type Vec3Mm } from './explode-pose';
 import { entityTopologyToken } from './inspection-hit';
+import { LineSegments2 } from './fat-lines';
 import type { FrameContext } from './presented-frame';
 
 const WIDTH = 800;
@@ -135,11 +136,11 @@ const BINDING: FrameContext = {
   explode: null,
 };
 
-function setUp(): View {
+function setUp(preview: PreviewData = pairPreview()): View {
   const host = { clientWidth: WIDTH, clientHeight: HEIGHT, append() {}, appendChild() {}, addEventListener() {}, removeEventListener() {} } as unknown as HTMLElement;
   const view = new SceneView(host, { interactive: false, ssao: false });
   view.engine.setFrameContext(() => BINDING);
-  view.loadPreview(pairPreview());
+  view.loadPreview(preview);
   // look along assembly -x at the three instances (the Three world has CAD axes, in metres)
   const camera = view.engine.camera as THREE.PerspectiveCamera;
   camera.aspect = WIDTH / HEIGHT;
@@ -378,5 +379,58 @@ describe('entity topology tokens', () => {
     expect(entityTopologyToken('entity/edge/body:vertex/vertex/v-1', 'vertex')).toBe('v-1');
     expect(entityTopologyToken('entity/face/edge/e-5', 'face')).toBeNull();
     expect(entityTopologyToken('bracket/face/f-3', 'face')).toBeNull();
+    // an open body whose name holds a `/` (compile_open_bodies: body/nb/a%2Fb): the token is still the last segment
+    expect(entityTopologyToken('entity/nb/body:a/b/vertex/vertex_0', 'vertex')).toBe('vertex_0');
+    expect(entityTopologyToken('entity/nb/body:a/face/edge/e-2', 'edge')).toBe('e-2');
   });
 });
+
+describe('names the notebook chose that read like kinds or surfaces', () => {
+  /** The pair, its definition called *name*: entity ids `entity/<name>/<kind>/<token>`. */
+  function named(name: string): PreviewData {
+    const data = pairPreview();
+    data.parts = new Map([['k-bracket', bracket('k-bracket', `entity/${name}/`)]]);
+    return data;
+  }
+
+  it('highlights a vertex, an edge and a face as themselves whatever the definition is called', () => {
+    for (const name of ['face', 'edge', 'vertex', 'solid']) {
+      const view = setUp(named(name));
+      view.setSelectionMode('vertex'); // the vertex clouds show
+      const overlay = (entityId: string) => view.buildEntityOverlays('node/pair/a', entityId, '#ff0000');
+      const [vertex, edge, face] = [`entity/${name}/vertex/v-7`, `entity/${name}/edge/e-5`, `entity/${name}/face/f-3`].map(overlay);
+      expect([vertex.length, edge.length, face.length], name).toEqual([1, 1, 1]);
+      expect(vertex[0], name).toBeInstanceOf(THREE.Sprite); // one dot, not the whole part
+      expect(edge[0], name).toBeInstanceOf(LineSegments2);
+      expect(face[0], name).toBeInstanceOf(THREE.Mesh);
+      expect((face[0] as THREE.Mesh).geometry.drawRange, name).toMatchObject({ start: 0, count: 3 });
+    }
+  });
+
+  it('tells an assembly named `surface` from a surface value by the instance key', () => {
+    const data = pairPreview();
+    // the assembly `surface`: node ids node/surface/<component>, instance keys occ/surface/<component>
+    data.nodes = data.nodes.map((node) => ({
+      ...node, nodeId: node.nodeId.replace('node/pair/', 'node/surface/'), occurrenceKey: node.occurrenceKey!.replace('occ/pair/', 'occ/surface/'),
+    }));
+    // and a real surface value of the notebook, `sheet`
+    data.nodes.push({ ...data.nodes[2], nodeId: 'node/surface/sheet', displayName: 'sheet', transform: turned([2, 110, 10]), occurrenceKey: 'surface/sheet', definitionBindingKey: 'surface/sheet@k-bracket' });
+    const view = setUp(data);
+    view.setInspectionTool(() => {});
+    const at = (nodeId: string) => clickAt(view, drawn(view, nodeId, FACE_POINT));
+
+    const part = firstCandidate(view, at('node/surface/a'));
+    expect(part?.hit).toMatchObject({ nodeId: 'node/surface/a', occurrenceKey: 'occ/surface/a', kind: 'face' });
+    expect(view.surfaceAt(at('node/surface/a'))).toBeNull();
+    expect(firstCandidate(view, at('node/surface/sheet'))).toBeUndefined(); // a surface is not measured
+    expect(view.surfaceAt(at('node/surface/sheet'))).toBe('sheet');
+
+    // a preview without instance keys keeps the node-id rule
+    const unkeyed = pairPreview();
+    unkeyed.nodes = [{ nodeId: 'node/surface/sheet', partKey: 'k-bracket', definitionId: 'sheet', displayName: 'sheet', transform: PLACEMENT_A }];
+    view.loadPreview(unkeyed);
+    expect(firstCandidate(view, at('node/surface/sheet'))).toBeUndefined();
+    expect(view.surfaceAt(at('node/surface/sheet'))).toBe('sheet');
+  });
+});
+

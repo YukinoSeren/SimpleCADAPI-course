@@ -15,7 +15,7 @@ import { isOrthographic, rayThrough } from './camera-projection';
 import { emptyMeasurementSelection, measurementCandidates, type MeasurementCandidate } from '../lib/measure-selection';
 import type { InspectionEntityKind, InspectionHit, InspectionPickReceiver } from '../lib/inspection-contracts';
 import { BRepRenderer, OVERLAY_LAYER, type CameraState, type LiveGeometryPayload, type SectionClipInput, type SectionClipState } from './renderer';
-import { buildInspectionHit, nodeInspectionPose, type NodeInspectionPose } from './inspection-hit';
+import { buildInspectionHit, entityKindAndToken, nodeInspectionPose, type NodeInspectionPose } from './inspection-hit';
 
 export type { LiveGeometryPayload, SectionClipInput, SectionClipState };
 import type { PackageFiles } from './product-package';
@@ -210,6 +210,15 @@ export class SceneView {
     return props?.seam !== true && props?.degenerate !== true;
   }
 
+  /** Whether a node is a surface value of the notebook rather than a part.  Its instance key says so (`surface/<name>`;
+   * an assembly or part merely NAMED `surface` has `occ/surface/...` or `part/...`); a preview without keys falls back to
+   * the node id's `node/surface/` prefix. */
+  private isLooseSurface(nodeId: string): boolean {
+    const occurrence = this.engine.nodeOccurrence(nodeId);
+    if (occurrence) return occurrence.occurrenceKey.startsWith('surface/');
+    return nodeId.startsWith(SURFACE_NODE_PREFIX);
+  }
+
   /** The name of the notebook's surface (a face or shell value the preview shows as `node/surface/<name>`) under a
    * pointer event, or null: the sketch selection mode picks surfaces whole, with sketches and curves. */
   surfaceAt(event: { clientX: number; clientY: number }): string | null {
@@ -218,7 +227,7 @@ export class SceneView {
       .intersectObjects(this.engine.modelRoot.children, true)
       .find((item) => item.object instanceof THREE.Mesh && this.isEffectivelyVisible(item.object) && typeof item.object.userData.nodeId === 'string');
     const nodeId = hit?.object.userData.nodeId as string | undefined;
-    return nodeId?.startsWith(SURFACE_NODE_PREFIX) ? nodeId.slice(SURFACE_NODE_PREFIX.length) : null;
+    return nodeId !== undefined && this.isLooseSurface(nodeId) ? nodeId.slice(SURFACE_NODE_PREFIX.length) : null;
   }
 
   pick(event: PointerEvent): PickResult | null {
@@ -321,7 +330,7 @@ export class SceneView {
       if (object.userData.pickable === false || !this.isEffectivelyVisible(object)) continue;
       const nodeId = object.userData.nodeId as string | undefined;
       const node = nodeId === undefined ? undefined : nodes.get(nodeId);
-      if (!node || node.node_id.startsWith(SURFACE_NODE_PREFIX) || node.definition_kind !== 'single_solid') continue;
+      if (!node || this.isLooseSurface(node.node_id) || node.definition_kind !== 'single_solid') continue;
       const sidecar = this.sidecarFor(node);
       let kind: MeasurementCandidate['kind'];
       let entityId: string | undefined;
@@ -499,10 +508,10 @@ export class SceneView {
     const overlays: THREE.Object3D[] = [];
     const entityGroup = entityId ? sidecar.face_groups.find((group: FaceGroup) => group.entity_id === entityId) : undefined;
     const edgeGroup = entityId ? sidecar.edge_groups.find((group: FaceGroup) => group.entity_id === entityId) : undefined;
-    // Entity ids carry the owning graph segment (entity/<graph>/solid/x);
-    // classify by path SEGMENT, never by a positional prefix.
+    // The entity's own record says its kind; an id the sidecar does not list is read from its end (`<kind>/<token>`):
+    // the definition and body segments before it are names the notebook chose and may read `face` or `solid`.
     const kindOf = (id: string | null | undefined) =>
-      id?.split('/').find((part) => part === 'solid' || part === 'face' || part === 'edge' || part === 'vertex');
+      id ? sidecar.entities.find((item) => item.entity_id === id)?.kind ?? entityKindAndToken(id)?.kind : undefined;
     const isSolid = kindOf(entityId) === 'solid';
     const isVertex = kindOf(entityId) === 'vertex';
     object.traverse((child: THREE.Object3D) => {

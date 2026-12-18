@@ -29,19 +29,29 @@ export type NodeInspectionPose = {
   readonly sceneGeneration: number;
 };
 
-/** The topology token of an entity id of kind *kind*, or null when the id is not of that shape.
+const ENTITY_KINDS = ['solid', 'face', 'edge', 'vertex'] as const;
+export type EntityKind = (typeof ENTITY_KINDS)[number];
+
+/** The kind and topology token at the end of an entity id, or null when it does not end in `<kind>/<token>`.
  *
- * Preview entity ids are `entity/<definition>/[body:<name>/]<kind>/<token>` (scene/preview.py).  They are read by
- * position, as the kernel's `entity_info` reads them: the definition is a part name the notebook chose and may itself be
- * `face` or `edge`.  Two definitions that share one mesh share these ids (the first definition's prefix); only the token
- * is meaningful across them, and a binding only becomes ready once every definition drawing the mesh has its tokens. */
-export function entityTopologyToken(entityId: string, kind: InspectionEntityKind): string | null {
+ * Entity ids are `entity/<definition>/[body:<name>/]<kind>/<token>` (scene/preview.py).  They are read from the END: the
+ * definition and the body name are names the notebook chose, so they may be `face` or `edge`, or (an open body) contain a
+ * `/`; a token is a kernel topology id, the last segment (as the preview sidecar's `topo_id` already takes it).  Two
+ * definitions that share one mesh share these ids (the first definition's prefix); only the token is meaningful across
+ * them, and a binding only becomes ready once every definition drawing the mesh has its tokens. */
+export function entityKindAndToken(entityId: string): { kind: EntityKind; token: string } | null {
   const segments = entityId.split('/');
   if (segments[0] !== 'entity' || segments.length < 4) return null;
-  const at = segments[2].startsWith('body:') ? 3 : 2;
-  if (segments[at] !== kind) return null;
-  const token = segments.slice(at + 1).join('/');
-  return token.length > 0 ? token : null;
+  const kind = segments[segments.length - 2];
+  const token = segments[segments.length - 1];
+  if (!(ENTITY_KINDS as readonly string[]).includes(kind) || token.length === 0) return null;
+  return { kind: kind as EntityKind, token };
+}
+
+/** The topology token of an entity id of kind *kind*, or null when the id is of another kind or not of that shape. */
+export function entityTopologyToken(entityId: string, kind: InspectionEntityKind): string | null {
+  const parsed = entityKindAndToken(entityId);
+  return parsed?.kind === kind ? parsed.token : null;
 }
 
 const GLTF_TO_CAD_LINEAR = new THREE.Matrix3().setFromMatrix4(GLTF_TO_CAD);
