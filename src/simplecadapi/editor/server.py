@@ -28,7 +28,7 @@ import uuid
 import webbrowser
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any, Mapping, NamedTuple
+from typing import Any, Callable, Mapping, NamedTuple
 
 import uvicorn
 from starlette.applications import Starlette
@@ -52,7 +52,16 @@ from ..runtime.params import (
 )
 from ..runtime.deps import file_digest, input_files
 from ..runtime.workspace import features_in_cell, notebook_modules, scan_modules, scan_workspace
-from .kernel import MarimoKernel
+from .kernel import (
+    ExecutionTicket,
+    KernelExecutionCancelled,
+    KernelExecutionRefused,
+    KernelExecutionSuperseded,
+    KernelQuery,
+    KernelStopped,
+    MarimoKernel,
+)
+from .measure import query_measurements
 from .selection import MARKER, selection_cell_code, variable_names
 from .templates import create_notebook
 from ..scene.preview import MAGIC, PreviewError
@@ -60,6 +69,44 @@ from .explode_sidecar import part_bounds_gltf, plan_for_model, sidecar_name
 from .preview_parts import PartStore, parse_preview
 from .publish_state import Attempt, Composite, PlanState, PublishState, workspace_id_of
 from .ws import WsHub, preview_frame
+
+
+CLIENT_SESSION_HEADER = "X-Sca-Client-Session"
+"""The request header naming the page (one opaque id per page load) a formal query comes from: with the section session
+and binding it scopes which pending section query a newer one replaces (see :meth:`WorkspaceState.serve_query`)."""
+
+
+class QueryOutcome(NamedTuple):
+    """How a query a route put to the kernel ended (:meth:`WorkspaceState.serve_query`).
+
+    ``answer`` is what the query's reader made of the kernel's answer when ``error_code`` is ``None``.  Otherwise
+    ``error_code`` is an ``inspection-http-1`` code (``invalid_request``, ``not_ready``, ``stale_model``,
+    ``superseded``, ``transport_error``) with the HTTP ``status`` to send it with.  ``gone``: the page disconnected first,
+    nothing is to be sent.
+    """
+
+    answer: Any = None
+    error_code: str | None = None
+    message: str = ""
+    status: int = 200
+    gone: bool = False
+    ticket: ExecutionTicket | None = None
+
+    def error(self, **echo: Any) -> dict:
+        """The error reply of the contract (``ok: false``, the code and message, then the echoed correlation values)."""
+        return {"ok": False, "error_code": self.error_code or "internal_error", "message": self.message or str(self.error_code), **echo}
+
+
+def _refused(code: str, message: str) -> QueryOutcome:
+    return QueryOutcome(error_code=code, message=message, status=400 if code == "invalid_request" else 409)
+
+
+async def _disconnected(request: Request) -> None:
+    """Return once the client of *request* disconnects (its body already read)."""
+    while True:
+        message = await request.receive()
+        if message.get("type") == "http.disconnect":
+            return
 
 
 def _webui_dir() -> Path:
@@ -1406,11 +1453,124 @@ class WorkspaceState:
             return "not_ready", "the model's binding is not confirmed yet"
         return None
 
-    def resolve_query(self, request: Any) -> tuple[int, dict]:
-        """Resolve *request* (a query identity with its ``request_id``, plus ``entities`` or an ``occurrence_key``) on the
+    # -- formal queries: one dispatcher in front of the kernel's queue (the shared query queue) -------------------
+
+    def _stale(self, identity: Mapping[str, Any]) -> KernelExecutionRefused | None:
+        """:meth:`query_refusal` as the refusal of a ticket's send authorization."""
+        refusal = self.query_refusal(identity)
+        return KernelExecutionRefused(*refusal) if refusal is not None else None
+
+    def submit_query(
+        self,
+        identity: Mapping[str, Any] | None,
+        query: Callable[[MarimoKernel], KernelQuery],
+        *,
+        section_session_id: str | None = None,
+        client_session: str | None = None,
+        origin: Mapping[str, Any] | None = None,
+    ) -> ExecutionTicket | QueryOutcome:
+        """Put *query* (made for the current kernel) in the kernel's queue: its ticket, or the outcome of a refusal.
+
+        *identity* is the query identity of ``inspection-http-1`` (``server_instance_id``, ``activation_epoch``,
+        ``kernel_epoch``, ``binding_id``, ``request_id``), already checked for shape by the route; ``None`` for a query
+        that names no binding (level of detail).  It is checked against the current binding now, again right before the
+        send authorization (a ticket of a binding that moved on is refused, never sent) and again by
+        :meth:`finish_query`.  A section query passes its *section_session_id* and the page's *client_session*: a newer
+        ``request_id`` of the same (page, binding, section session) takes the place of the pending one, an older one is
+        refused as ``superseded``.  *origin* (the outer request) is logged with the ticket.
+        """
+        if identity is not None:
+            refusal = self.query_refusal(identity)
+            if refusal is not None:
+                return _refused(*refusal)
+        kernel = self.kernel
+        if kernel is None or not hasattr(kernel, "submit_query"):
+            return _refused("not_ready", "no kernel")
+        scope = None
+        request_id = None
+        if identity is not None and section_session_id is not None and client_session:
+            scope = (client_session, str(identity["binding_id"]), section_session_id)
+            request_id = identity.get("request_id")
+        validate = (lambda: self._stale(identity)) if identity is not None else None
+        try:
+            return kernel.submit_query(query(kernel), section_scope=scope, request_id=request_id, validate=validate, origin=origin)
+        except KernelStopped:
+            return _refused("stale_model", "the kernel stopped (another notebook was opened)")
+
+    def finish_query(self, ticket: ExecutionTicket, identity: Mapping[str, Any] | None) -> QueryOutcome:
+        """The outcome of the ended *ticket*: its answer, unless the binding or the section request moved on meanwhile."""
+        try:
+            answer = ticket.future.result(0)
+        except KernelExecutionSuperseded as error:
+            return _refused("superseded", str(error))
+        except KernelExecutionRefused as error:
+            return _refused(error.code, str(error))
+        except KernelStopped:
+            return _refused("stale_model", "the kernel stopped before the query was sent (another notebook was opened)")
+        except KernelExecutionCancelled as error:
+            return QueryOutcome(error_code="transport_error", message=str(error), status=502, ticket=ticket)
+        except Exception as error:  # noqa: BLE001 - a kernel that does not answer is a transport failure, said as such
+            return QueryOutcome(error_code="transport_error", message=f"the kernel did not answer ({type(error).__name__})", status=502, ticket=ticket)
+        if identity is not None:
+            refusal = self.query_refusal(identity)  # the binding may have moved on while the kernel worked
+            if refusal is not None:
+                return _refused(*refusal)._replace(ticket=ticket)
+        if not ticket.is_latest():
+            return _refused("superseded", "a newer request of this section session was accepted while the kernel worked")._replace(ticket=ticket)
+        return QueryOutcome(answer=answer, ticket=ticket)
+
+    async def serve_query(
+        self,
+        request: Request,
+        identity: Mapping[str, Any] | None,
+        query: Callable[[MarimoKernel], KernelQuery],
+        *,
+        section_session_id: str | None = None,
+    ) -> QueryOutcome:
+        """Answer the HTTP *request* with *query*: :meth:`submit_query`, then wait for the ticket or the page, whichever
+        ends first.
+
+        The outer request owns only its wait.  When its client disconnects first the ticket is cancelled: a ticket still
+        waiting leaves the queue (its place goes to the next), one the worker claimed but was not authorized to send is
+        refused at the authorization, one already sent is carried to its end by the worker and its result dropped.
+        The page's id comes from the :data:`CLIENT_SESSION_HEADER` header.
+        """
+        submitted = self.submit_query(
+            identity,
+            query,
+            section_session_id=section_session_id,
+            client_session=request.headers.get(CLIENT_SESSION_HEADER),
+            origin={"route": request.url.path, "request_id": identity.get("request_id") if identity is not None else None},
+        )
+        if isinstance(submitted, QueryOutcome):
+            return submitted
+        ticket = submitted
+        waiting = asyncio.wrap_future(ticket.future)
+        watcher = asyncio.ensure_future(_disconnected(request))
+        try:
+            await asyncio.wait({waiting, watcher}, return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            ticket.cancel("route cancelled")
+            raise
+        finally:
+            watcher.cancel()
+            # (the outcome is read from the ticket below; the wrapper's own copy is marked as read)
+            waiting.add_done_callback(lambda done: done.cancelled() or done.exception())
+        if not waiting.done():
+            effect = ticket.cancel("disconnect")
+            ticket.note("outer-gone", effect=effect)  # (a sent ticket ends on the worker; nobody reads it)
+            return QueryOutcome(error_code="cancelled", message="the page went away", status=499, gone=True, ticket=ticket)
+        outcome = self.finish_query(ticket, identity)
+        ticket.note("reply", status=outcome.status, error_code=outcome.error_code)
+        return outcome
+
+    async def resolve_query(self, request: Request, body: Any) -> tuple[int, dict]:
+        """Resolve *body* (a query identity with its ``request_id``, plus ``entities`` or an ``occurrence_key``) on the
         kernel's binding: ``(HTTP status, reply)``.  The reply echoes the query identity and adds what the binding
-        resolved, or the contract's ``error_code``.  Checked against the current binding before the kernel is asked and
-        again after it answered."""
+        resolved, or the contract's ``error_code``.
+
+        A target resolution may name its ``section_session_id`` (with ``plane_revision``): it then queues as that section
+        session's request, replacing the session's pending one (see :meth:`serve_query`)."""
 
         def counter(value: Any) -> bool:
             return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 9007199254740991
@@ -1420,33 +1580,57 @@ class WorkspaceState:
 
         # Only the correlation values that are well formed are echoed (``inspection-http-1``: what the request could
         # be read for).
-        valid = {"server_instance_id": identifier, "binding_id": identifier, "activation_epoch": counter, "kernel_epoch": counter, "request_id": counter}
-        echo = {name: request[name] for name, ok in valid.items() if isinstance(request, dict) and name in request and ok(request[name])}
-        refusal = self.query_refusal(request)
-        if isinstance(request, dict) and not counter(request.get("request_id")):
+        valid = {
+            "server_instance_id": identifier,
+            "binding_id": identifier,
+            "activation_epoch": counter,
+            "kernel_epoch": counter,
+            "request_id": counter,
+            "section_session_id": identifier,
+            "plane_revision": counter,
+        }
+        echo = {name: body[name] for name, ok in valid.items() if isinstance(body, dict) and name in body and ok(body[name])}
+        refusal = self.query_refusal(body)
+        if isinstance(body, dict) and not counter(body.get("request_id")):
             refusal = ("invalid_request", "request_id must be a counter (an integer from 0 to 2^53 - 1)")
-        elif refusal is None and "entities" not in request and "occurrence_key" not in request:
-            refusal = ("invalid_request", "the query names no entities and no occurrence_key")
+        elif refusal is None and ("entities" in body) == ("occurrence_key" in body):
+            # (the kernel reads entities first: a mixed query would resolve operands in a section request's place)
+            refusal = ("invalid_request", "the query names either entities or an occurrence_key, exactly one of them")
+        elif refusal is None and "occurrence_key" in body and not identifier(body["occurrence_key"]):
+            refusal = ("invalid_request", "occurrence_key must be a non-empty string")
+        elif refusal is None and "entities" in body and not (isinstance(body["entities"], list) and body["entities"]):
+            refusal = ("invalid_request", "entities must be a non-empty list")
+        elif refusal is None and "section_session_id" in body and ("section_session_id" not in echo or "occurrence_key" not in body):
+            refusal = ("invalid_request", "a section_session_id is a non-empty string and comes with an occurrence_key")
+        elif refusal is None and "plane_revision" in body and "plane_revision" not in echo:
+            refusal = ("invalid_request", "plane_revision must be a counter (an integer from 0 to 2^53 - 1)")
+        # All of the above is checked before the query is queued: a refused query never takes a section request's place
+        # and never becomes its session's latest request.
         if refusal is not None:
-            code, message = refusal
-            return (400 if code == "invalid_request" else 409), {"ok": False, "error_code": code, "message": message, **echo}
-        kernel = self.kernel
-        if kernel is None or not hasattr(kernel, "resolve_binding"):
-            return 409, {"ok": False, "error_code": "not_ready", "message": "no kernel", **echo}
-        query = {name: request[name] for name in ("entities", "occurrence_key") if name in request}
-        try:
-            answer = kernel.resolve_binding(request["binding_id"], query)
-        except Exception as error:  # noqa: BLE001 - a kernel that does not answer is a transport failure, said as such
-            return 502, {"ok": False, "error_code": "transport_error", "message": f"the kernel did not answer ({type(error).__name__})", **echo}
-        refusal = self.query_refusal(request)  # the binding may have moved on while the kernel worked
-        if refusal is not None:
-            code, message = refusal
-            return 409, {"ok": False, "error_code": code, "message": message, **echo}
+            outcome = _refused(*refusal)
+            return outcome.status, outcome.error(**echo)
+        query = {name: body[name] for name in ("entities", "occurrence_key") if name in body}
+        outcome = await self.serve_query(
+            request,
+            body,
+            lambda kernel: kernel.binding_query(body["binding_id"], query),
+            section_session_id=body.get("section_session_id"),
+        )
+        if outcome.error_code is not None:
+            return outcome.status, outcome.error(**echo)
+        answer = outcome.answer
         if not answer.get("ok"):
             code = str(answer.get("error_code") or "internal_error")
             status = 400 if code in ("invalid_request", "invalid_selection") else 500 if code == "internal_error" else 409 if code == "stale_model" else 422
             return status, {"ok": False, "error_code": code, "message": str(answer.get("message") or code), **echo}
         return 200, {**answer, **echo}
+
+    def model_identity(self) -> tuple:
+        """The model on the pages now: its session and preview bytes (compared by value: a republish of the same bytes
+        is the same model).  An answer about the model asked for when this was another is not sent as current."""
+        with self.publish.lock:
+            current = self.publish.current
+            return (current.server_instance_id, current.activation_epoch, current.kernel_epoch, self.latest_preview_bytes)
 
     def _finish_publish(self, attempt: Attempt | None, status: str, reason: str | None) -> None:
         """The settle of *attempt* is over: if the server did not take its model, say how it ended (see
@@ -1595,9 +1779,15 @@ class WorkspaceState:
         if kind == "entity.info":
             entity_id = str(message.get("entity_id", ""))
             node_id = message.get("node_id")
+            model = self.model_identity()
 
             def lookup() -> None:
                 info = kernel.entity_info(entity_id)
+                if self.kernel is not kernel or self.model_identity() != model:
+                    # The model changed while the kernel looked (a rebuild, another notebook): the details are of the
+                    # model before.  The page is answered (its pick stops waiting) with none, so it keeps its own.
+                    self.hub.broadcast({"type": "entity.info", "entity_id": entity_id, "node_id": node_id, "entity": None, "stale": True})
+                    return
                 self.hub.broadcast(
                     {"type": "entity.info", "entity_id": entity_id, "node_id": node_id, "entity": info}
                 )
@@ -2359,7 +2549,22 @@ def create_app(state: WorkspaceState) -> Starlette:
             body = await request.json()
         except ValueError:
             return JSONResponse({"ok": False, "error_code": "invalid_request", "message": "the body is not JSON"}, status_code=400)
-        status, reply = await asyncio.to_thread(state.resolve_query, body)
+        status, reply = await state.resolve_query(request, body)
+        return JSONResponse(reply, status_code=status)
+
+    async def measure(request: Request) -> Response:
+        """Validate before enqueueing. Measurements never join a replaceable section scope."""
+        try:
+            body = await request.json()
+        except ValueError:
+            return JSONResponse({"ok": False, "error_code": "invalid_request", "message": "the body is not JSON"}, status_code=400)
+
+        async def serve(identity: dict) -> QueryOutcome:
+            return await state.serve_query(request, identity, lambda kernel: kernel.measure_query(identity))
+
+        status, reply = await query_measurements(body, serve)
+        if reply is None:
+            return Response(status_code=status)
         return JSONResponse(reply, status_code=status)
 
     async def refine_preview(request: Request) -> Response:
@@ -2376,13 +2581,16 @@ def create_app(state: WorkspaceState) -> Starlette:
         # finer than this costs more triangles than any screen shows
         if not (0.005 <= linear <= 10.0 and 0.02 <= angular <= 1.0) or not keys:
             return JSONResponse({"ok": False, "error": "tolerance out of range"}, status_code=400)
-        kernel = state.kernel
-        if kernel is None:
-            return JSONResponse({"ok": False, "error": "no kernel"}, status_code=409)
-        data = await asyncio.to_thread(kernel.refine_preview, keys, linear, angular)
-        if data is None:
+        # Part keys name their geometry (a digest of the solid): an answer that comes after the model changed is still
+        # right for every key it carries, so this query names no binding.  The page going away cancels it.
+        outcome = await state.serve_query(request, None, lambda kernel: kernel.refine_query(keys, linear, angular))
+        if outcome.gone:
+            return Response(status_code=499)
+        if outcome.error_code is not None:
+            return JSONResponse({"ok": False, "error": outcome.message}, status_code=outcome.status)
+        if outcome.answer is None:
             return JSONResponse({"ok": False, "error": "the kernel has no preview"}, status_code=409)
-        return Response(data, media_type="application/octet-stream")
+        return Response(outcome.answer, media_type="application/octet-stream")
 
     async def push_package(request: Request) -> JSONResponse:
         """The kernel hands over a full package, made because an export asked for it."""
@@ -2705,6 +2913,7 @@ def create_app(state: WorkspaceState) -> Starlette:
         Route("/api/preview/state", preview_state, methods=["GET"]),
         Route("/api/preview/refine", refine_preview, methods=["POST"]),
         Route("/api/binding/resolve", resolve_binding, methods=["POST"]),
+        Route("/api/measure", measure, methods=["POST"]),
         Route("/api/runtime/package", push_package, methods=["POST"]),
         Route("/api/package/latest", latest_package, methods=["GET"]),
         Route("/api/sdk", sdk_index, methods=["GET"]),

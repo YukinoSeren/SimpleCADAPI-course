@@ -30,6 +30,7 @@ from simplecadapi.editor.publish_state import Attempt, PlanState, PublishState
 from simplecadapi.editor.server import WorkspaceState, create_app
 from simplecadapi.runtime import live
 from simplecadapi.scene import preview as P
+from kernel_queue_support import InProcessKernel
 
 PAIR_NOTEBOOK = '''# /// script
 # requires-python = ">=3.10"
@@ -114,12 +115,23 @@ class FakeKernel:
         self.binds = False
         self.alive = True
         self.marimo_url = "http://127.0.0.1:0"
+        # The formal queries go through a real kernel queue whose transport runs the kernel snippets in this process.
+        self.bridge = InProcessKernel(Path(tempfile.gettempdir()))
+        self.binding_query = self.bridge.binding_query
+        self.refine_query = self.bridge.refine_query
+
+    def submit_query(self, *args: Any, **options: Any) -> Any:
+        return self.bridge.submit_query(*args, **options)
+
+    def entity_info(self, entity_id: str) -> Any:
+        return self.bridge.entity_info(entity_id)
 
     def list_cells(self) -> list[dict]:
         return []
 
     def stop(self) -> None:
         self.alive = False
+        self.bridge.stop()
 
     def _post(self, url: str, data: bytes, step: str, delta: bool, timeout: float) -> dict:
         self.posted_urls.append(url)
@@ -158,7 +170,7 @@ class FakeKernel:
 
     def resolve_binding(self, binding_id: str, request: dict) -> dict:
         """What the real kernel snippet answers (``describe_resolution`` in the kernel, its reply as JSON)."""
-        return json.loads(json.dumps(live.describe_resolution(binding_id, json.loads(json.dumps(request)))))
+        return self.bridge.resolve_binding(binding_id, request)
 
 
 class Page:
@@ -200,6 +212,7 @@ class ServerCase(unittest.TestCase):
         self.addCleanup(self.client.__exit__, None, None, None)
         self.state.hub.attach_loop(self.client.portal.call(asyncio.get_running_loop))  # type: ignore[union-attr]
         self.kernel = FakeKernel(self.client)
+        self.addCleanup(lambda: self.kernel.bridge.stop())
 
     # -- driving the server the way its kernel lifecycle does ---------------------------------------
 
