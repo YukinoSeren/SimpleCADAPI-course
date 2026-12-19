@@ -12,6 +12,11 @@
 so the viewer draws one shared geometry twice.  The plan beside this file (``pair.explode.json``) moves only ``lid``
 20 mm along assembly +X.
 
+Known limitation: the cube is made inline (``make_part_rpart``), so this notebook is opened on its own and is not reused
+by another notebook through ``scad.use``.  The SDK's assembly projection needs every component to carry a part or
+assembly definition, as parts taken from child notebooks do (``u_link_motor_mount.py``); ``scad.use("pair.py")`` raises
+a ``TypeError``.
+
     sca edit examples/explode_steps/pair.py
 """
 

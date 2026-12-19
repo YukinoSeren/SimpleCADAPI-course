@@ -9,6 +9,8 @@
 
 `pair` 由同一个 2 mm 方块的两个实例组成：`base` 位于 `(0,0,0)`，`lid` 位于 `(3,0,0)`，视口里两者共用同一份几何。U 形装配沿用现有零件和装配；下壳的结合面在 y = 7.5 mm，向 -Y 移开 45 mm 后露出上件底面和两根 boss。
 
+**已知限制**：`pair.py` 里的方块用 notebook 内联的 `make_part_rpart` 构造，这类装配只能单独打开，不能作为子 notebook 被其他 notebook 通过 `scad.use` 复用。原因是 SDK 的装配定义投影要求每个组件都带有 PartDefinition/AssemblyDefinition，而 `u_link_motor_mount.py` 的零件来自 `scad.use` 子 notebook，满足这一要求。`scad.use("examples/explode_steps/pair.py")` 会抛出 `TypeError`。这不影响 `sca edit` 和本演示。
+
 ## 打开
 
 在仓库根目录执行（源码版）：
