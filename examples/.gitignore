@@ -12,3 +12,6 @@ out/
 
 # reverse-engineering target STEP is the example input, not an artifact
 !bowl_connector/*.step
+
+# explode plans (<stem>.explode.json beside a notebook) are example inputs, not artifacts
+!*.explode.json
