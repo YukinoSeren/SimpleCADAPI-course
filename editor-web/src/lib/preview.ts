@@ -43,6 +43,12 @@ export type PreviewNode = {
   color?: [number, number, number];
   /** The body's display opacity in [0, 1]; absent: opaque. */
   opacity?: number;
+  /** The node's instance identity in the model's binding (E-02c, `scene/preview.py`'s `occurrence_key`): what a page
+   * sends back with an entity's topology token.  Absent for a node no binding resolves. */
+  occurrenceKey?: string;
+  /** The definition and raw body the node draws, as the binding names it (`definition_binding_key`).  Present exactly
+   * when `occurrenceKey` is. */
+  definitionBindingKey?: string;
 };
 
 /** `parts` holds exactly the parts the nodes draw; `missing` names the ones the frame left out that the cache lacks. */
@@ -66,8 +72,13 @@ type HeaderPart = {
 type Header = {
   schema: string;
   parts: HeaderPart[];
-  nodes: { node_id: string; part: string; definition_id: string; display_name: string; transform: PreviewTransform; color?: [number, number, number]; opacity?: number }[];
+  nodes: {
+    node_id: string; part: string; definition_id: string; display_name: string; transform: PreviewTransform;
+    color?: [number, number, number]; opacity?: number; occurrence_key?: unknown; definition_binding_key?: unknown;
+  }[];
 };
+
+const isKey = (value: unknown): value is string => typeof value === "string" && value.length > 0;
 
 const MAGIC = "SCAPREV1";
 
@@ -119,6 +130,10 @@ export function parsePreview(buffer: ArrayBuffer, cache: ReadonlyMap<string, Pre
     transform: node.transform,
     ...(node.color ? { color: node.color } : {}),
     ...(node.opacity !== undefined ? { opacity: node.opacity } : {}),
+    // both keys or neither: a half-named instance is drawn but never resolved
+    ...(isKey(node.occurrence_key) && isKey(node.definition_binding_key)
+      ? { occurrenceKey: node.occurrence_key, definitionBindingKey: node.definition_binding_key }
+      : {}),
   }));
   const parts = new Map<string, PreviewPart>();
   const missing: string[] = [];

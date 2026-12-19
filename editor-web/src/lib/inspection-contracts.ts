@@ -4,6 +4,7 @@ import type { Matrix4, Ray, Vector3 } from 'three';
 import schema from '../../../src/simplecadapi/contracts/inspection-http-1.schema.json';
 
 type CadPointMm = readonly [number, number, number];
+type WorldPointM = readonly [number, number, number];
 export type InspectionEntityKind = 'vertex' | 'edge' | 'face';
 
 export type InspectionQueryIdentity = {
@@ -149,15 +150,50 @@ export function inspectionReplyMatches(issued: RequestIdentity, current: Request
 }
 
 // Viewport contracts use local names and units. They are not serialized as HTTP payloads.
+
+/** One confirmed viewport hit on a bound instance (E-04), taken from the pose the click saw.
+ *
+ * Coordinates (docs/designs/zxr.md, 3.4): with R the model root's world matrix, D the node's display matrix, B its
+ * assembled matrix and F CAD mm -> glTF m, `localCadPointMm = (R D F)^-1 worldPointM` and
+ * `assembledCadPointMm = F^-1 B F localCadPointMm`.  The local point does not depend on the explode pose; the assembled
+ * point is where the real assembly has it (what a measurement reads); `worldPointM` is where the click landed on screen.
+ * A vertex hit gives the vertex itself and an edge hit the nearest point of the edge's drawn segment, not the ray's.
+ *
+ * Validity: a hit names the scene it was made in.  It is stale once `sceneGeneration` differs from the viewport's
+ * (SceneView.isHitCurrent) or `bindingId` differs from the binding a query is made under; never send a stale hit on.
+ * `poseRevision` is the display pose of the click (frame lookups); later poses do not invalidate the local point. */
 export type InspectionHit = {
   nodeId: string;
+  /** The instance (E-02c `occurrence_key`): two instances sharing one mesh have two keys. */
   occurrenceKey: string;
+  /** The definition and raw body the instance draws (E-02c `definition_binding_key`). */
+  definitionBindingKey: string;
+  /** The entity's kind; absent for a whole-part pick (component and solid selection modes). */
+  kind?: InspectionEntityKind;
   entityId: string | null;
+  /** The entity's topology token in its definition; present exactly when `kind` is (see `inspectionMeasureOperand`). */
   topologyToken?: string;
+  /** The binding the page vouched for as the model on screen when the hit was made; null when none was. */
+  bindingId: string | null;
+  /** The viewport's scene generation when the hit was made (a scene load or clear changes it). */
+  sceneGeneration: number;
   poseRevision: number;
+  /** Three world metres (the displayed pose). */
+  worldPointM: WorldPointM;
   localCadPointMm: CadPointMm;
-  assembledCadPointMm?: CadPointMm;
+  assembledCadPointMm: CadPointMm;
 };
+
+/** The measurement operand of an entity hit; null for a whole-part hit. */
+export function inspectionMeasureOperand(hit: InspectionHit): MeasureOperand | null {
+  if (hit.kind === undefined || hit.topologyToken === undefined) return null;
+  return {
+    occurrence_key: hit.occurrenceKey,
+    definition_binding_key: hit.definitionBindingKey,
+    kind: hit.kind,
+    topology_token: hit.topologyToken,
+  };
+}
 
 /** M-03 hands a confirmed viewport pick to the current tool once. */
 export type InspectionPickReceiver = (hit: InspectionHit) => void;

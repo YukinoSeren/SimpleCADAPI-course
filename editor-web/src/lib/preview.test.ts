@@ -39,3 +39,27 @@ describe("a preview's display colours", () => {
     expect("opacity" in data.nodes[1]).toBe(false);
   });
 });
+
+describe("a preview's instance identity (E-02c keys, read by E-04 hits)", () => {
+  const transform = { origin: [0, 0, 0], x_axis: [1, 0, 0], y_axis: [0, 1, 0], z_axis: [0, 0, 1] };
+  it("keeps each node's occurrence and definition binding keys, and drops a half-named or malformed pair", async () => {
+    const { parsePreview } = await import("@/lib/preview");
+    const data = parsePreview(
+      frame([
+        { node_id: "node/pair/a", part: "k1", definition_id: "cube", display_name: "a", transform, kind: "assembly-occurrence", occurrence_key: "occ/pair/a", definition_binding_key: "def/cube@k1" },
+        { node_id: "node/pair/b", part: "k1", definition_id: "cube", display_name: "b", transform, kind: "assembly-occurrence", occurrence_key: "occ/pair/b", definition_binding_key: "def/cube@k1" },
+        { node_id: "node/hand", part: "k1", definition_id: "cube", display_name: "hand", transform },
+        { node_id: "node/half", part: "k1", definition_id: "cube", display_name: "half", transform, occurrence_key: "occ/x" },
+        { node_id: "node/bad", part: "k1", definition_id: "cube", display_name: "bad", transform, occurrence_key: 7, definition_binding_key: "" },
+      ]),
+    );
+    expect(data.nodes.map((node) => [node.occurrenceKey, node.definitionBindingKey])).toEqual([
+      ["occ/pair/a", "def/cube@k1"],
+      ["occ/pair/b", "def/cube@k1"],
+      [undefined, undefined],
+      [undefined, undefined],
+      [undefined, undefined],
+    ]);
+    expect("occurrenceKey" in data.nodes[2]).toBe(false);
+  });
+});
