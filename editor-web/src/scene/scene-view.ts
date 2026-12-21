@@ -20,6 +20,7 @@ import {
   MEASUREMENT_OCCLUSION_DEPTH_TOLERANCE_M,
   PICK_EDGE_SCREEN_TOLERANCE_PX,
   PICK_VERTEX_SCREEN_TOLERANCE_PX,
+  collectVisibleModelMeshes,
   computePickThresholds,
   nearestVisibleSurfaceOnRoot,
   resolveClippedEdgeHitPoint,
@@ -333,6 +334,7 @@ export class SceneView implements InspectionSectionVisibility {
     const maxScreenDistance = mode === 'edge' ? PICK_EDGE_SCREEN_TOLERANCE_PX : PICK_VERTEX_SCREEN_TOLERANCE_PX;
     const surfaceRay = new THREE.Raycaster();
     const visibleCheck = (object: THREE.Object3D) => this.isEffectivelyVisible(object);
+    let visibleModelMeshes: THREE.Mesh[] | null = null;
     let best: { nodeId: string; entityId: string; point: THREE.Vector3; screenDistance: number; depth: number; key: string } | null = null;
     for (const hit of hits) {
       if (mode === 'edge' ? !(hit.object instanceof THREE.LineSegments) : !(hit.object instanceof THREE.Points)) continue;
@@ -361,9 +363,10 @@ export class SceneView implements InspectionSectionVisibility {
       rayThrough(surfaceRay, new THREE.Vector2(projected.x, projected.y), camera);
       const depth = point.clone().sub(surfaceRay.ray.origin).dot(surfaceRay.ray.direction);
       if (!Number.isFinite(depth) || depth <= 0) continue;
+      visibleModelMeshes ??= collectVisibleModelMeshes(modelRoot, visibleCheck);
       const occluder = nearestVisibleSurfaceOnRoot(modelRoot, surfaceRay.ray, {
         clip,
-        isEffectivelyVisible: visibleCheck,
+        precollectedMeshes: visibleModelMeshes,
       });
       if (occluder) {
         const occluderDepth = occluder.sub(surfaceRay.ray.origin).dot(surfaceRay.ray.direction);
@@ -413,6 +416,7 @@ export class SceneView implements InspectionSectionVisibility {
     const hits = this.raycaster.intersectObjects(modelRoot.children, true);
     const visibleFace = hits.find(meshIsVisible);
     const surfaceRay = new THREE.Raycaster();
+    let visibleModelMeshes: THREE.Mesh[] | null = null;
     const results: MeasurementCandidate[] = [];
     const nodes = new Map(this.nodes.map((node) => [node.node_id, node]));
     for (const hit of hits) {
@@ -452,10 +456,11 @@ export class SceneView implements InspectionSectionVisibility {
       const depth = point.clone().sub(surfaceRay.ray.origin).dot(surfaceRay.ray.direction);
       if (!Number.isFinite(depth) || depth <= 0) continue;
       if (kind !== 'face') {
+        visibleModelMeshes ??= collectVisibleModelMeshes(modelRoot, visibleCheck);
         const occluder = nearestVisibleSurfaceOnRoot(modelRoot, surfaceRay.ray, {
           clip,
-          isEffectivelyVisible: visibleCheck,
           extraPointVisible: this.measurementPositionVisible,
+          precollectedMeshes: visibleModelMeshes,
         });
         if (occluder) {
           const occluderDepth = occluder.sub(surfaceRay.ray.origin).dot(surfaceRay.ray.direction);

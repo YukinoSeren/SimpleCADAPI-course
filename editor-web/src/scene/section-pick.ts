@@ -66,6 +66,12 @@ export type NearestVisibleSurfaceOptions = {
   readonly clip: SectionClipPlaneLike | null;
   readonly isEffectivelyVisible?: (object: THREE.Object3D) => boolean;
   readonly extraPointVisible?: ((nodeId: string, pointWorld: THREE.Vector3) => boolean) | null;
+  /**
+   * Optional precollected model surface meshes whose world matrices are already up to date.
+   * When supplied, avoids repeating `modelRoot.updateMatrixWorld(true)` and scene traversal
+   * across multiple occlusion queries within the same pick pass.
+   */
+  readonly precollectedMeshes?: THREE.Mesh[];
 };
 
 export type SectionKeepsEntityParams = {
@@ -275,10 +281,11 @@ function isOverlayObject(object: THREE.Object3D): boolean {
   return object.name === 'entity-overlay' || object.userData.pickable === false;
 }
 
-function collectVisibleModelMeshes(
+export function collectVisibleModelMeshes(
   modelRoot: THREE.Object3D,
-  isEffectivelyVisible: (object: THREE.Object3D) => boolean,
+  isEffectivelyVisible: (object: THREE.Object3D) => boolean = () => true,
 ): THREE.Mesh[] {
+  if (!modelRoot.visible) return [];
   const meshes: THREE.Mesh[] = [];
   const visit = (object: THREE.Object3D): void => {
     if (!object.visible || isOverlayObject(object)) return;
@@ -318,10 +325,15 @@ export function nearestVisibleSurfaceOnRoot(
   const dirLenSq = ray.direction.lengthSq();
   if (!Number.isFinite(dirLenSq) || dirLenSq <= 1e-24) return null;
 
-  modelRoot.updateMatrixWorld(true);
-  if (!modelRoot.visible) return null;
-  const isEffectivelyVisible = options.isEffectivelyVisible ?? (() => true);
-  const meshes = collectVisibleModelMeshes(modelRoot, isEffectivelyVisible);
+  let meshes: THREE.Mesh[];
+  if (options.precollectedMeshes) {
+    meshes = options.precollectedMeshes;
+  } else {
+    modelRoot.updateMatrixWorld(true);
+    if (!modelRoot.visible) return null;
+    const isEffectivelyVisible = options.isEffectivelyVisible ?? (() => true);
+    meshes = collectVisibleModelMeshes(modelRoot, isEffectivelyVisible);
+  }
   if (!meshes.length) return null;
 
   const direction = ray.direction.clone().divideScalar(Math.sqrt(dirLenSq));

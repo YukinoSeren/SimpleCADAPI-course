@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   ANNOTATION_SAME_DEPTH_TOLERANCE_M,
@@ -9,6 +9,7 @@ import {
   SECTION_GEOMETRY_PLANE_BIAS_M,
   clipSegmentToHalfSpace,
   closestPointOnSegmentToRay,
+  collectVisibleModelMeshes,
   nearestVisibleSurfaceOnRoot,
   resolveClippedEdgeHitPoint,
   sectionClipKeepsPoint,
@@ -244,6 +245,49 @@ describe('nearestVisibleSurfaceOnRoot occlusion and IA-04 fixed depth contrast (
     expect(atTwoMicrons.surfaceZ).toBeCloseTo(2e-6, 12);
     expect(atTwoMicrons.delta).toBeCloseTo(2e-6, 12);
     expect(atTwoMicrons.visibleForAnnotation).toBe(false);
+  });
+
+  it('reuses precollected visible model meshes without repeating updateMatrixWorld or changing hits', () => {
+    const modelRoot = new THREE.Group();
+    const front = new THREE.Mesh(new THREE.PlaneGeometry(0.05, 0.05), new THREE.MeshBasicMaterial({ side: THREE.DoubleSide }));
+    front.position.set(0, 0, 0.02);
+    front.userData.nodeId = 'node/front';
+
+    const back = new THREE.Mesh(new THREE.PlaneGeometry(0.05, 0.05), new THREE.MeshBasicMaterial({ side: THREE.FrontSide }));
+    back.position.set(0, 0, -0.02);
+    back.userData.nodeId = 'node/back';
+
+    const overlay = new THREE.Mesh(new THREE.PlaneGeometry(0.05, 0.05), new THREE.MeshBasicMaterial({ side: THREE.DoubleSide }));
+    overlay.position.set(0, 0, 0.05);
+    overlay.layers.set(2);
+    overlay.userData.nodeId = 'node/front';
+
+    modelRoot.add(front, back, overlay);
+    modelRoot.updateMatrixWorld(true);
+
+    const precollected = collectVisibleModelMeshes(modelRoot);
+    expect(precollected).toEqual([front, back]);
+
+    const ray = new THREE.Ray(new THREE.Vector3(0, 0, 0.1), new THREE.Vector3(0, 0, -1));
+    const clipFront: SectionClipPlaneLike = {
+      nodeId: 'node/front',
+      planeWorld: planeFromNormalAndOriginM([0, 0, -1], [0, 0, 0]),
+    };
+
+    const updateSpy = vi.spyOn(modelRoot, 'updateMatrixWorld');
+    const precollectedUnclipped = nearestVisibleSurfaceOnRoot(modelRoot, ray, { clip: null, precollectedMeshes: precollected });
+    const precollectedClipped = nearestVisibleSurfaceOnRoot(modelRoot, ray, { clip: clipFront, precollectedMeshes: precollected });
+    expect(updateSpy).not.toHaveBeenCalled();
+
+    const directUnclipped = nearestVisibleSurfaceOnRoot(modelRoot, ray, { clip: null });
+    const directClipped = nearestVisibleSurfaceOnRoot(modelRoot, ray, { clip: clipFront });
+    expect(updateSpy).toHaveBeenCalledTimes(2);
+    expect(precollectedUnclipped!.z).toBeCloseTo(directUnclipped!.z, 12);
+    expect(precollectedClipped!.z).toBeCloseTo(directClipped!.z, 12);
+
+    modelRoot.visible = false;
+    expect(collectVisibleModelMeshes(modelRoot)).toEqual([]);
+    expect(nearestVisibleSurfaceOnRoot(modelRoot, ray, { clip: null, precollectedMeshes: [] })).toBeNull();
   });
 });
 
