@@ -27,6 +27,8 @@ import {
   sectionClipKeepsPoint,
   sectionKeepsEntityInNode,
 } from './section-pick';
+import type { PreviewStateStore } from '../lib/preview-state';
+import { SectionQueries } from '../lib/section-queries';
 
 export type { LiveGeometryPayload, SectionClipInput, SectionClipState };
 import type { PackageFiles } from './product-package';
@@ -49,6 +51,8 @@ export type { CameraState };
 export const MARK_COLORS = ['#ff5c5c', '#ffd23f', '#4ade80', '#60a5fa', '#c084fc', '#fb923c', '#f472b6', '#34d399'];
 
 export type SceneViewOptions = {
+  /** Editor views can query the kernel when the displayed preview has a confirmed binding. */
+  previewState?: PreviewStateStore;
   onPick?: (result: PickResult) => void;
   /** A click that hit nothing. */
   onClear?: () => void;
@@ -74,6 +78,7 @@ function vertexWorldPoint(points: THREE.Points, index: number): THREE.Vector3 {
 
 export class SceneView implements InspectionSectionVisibility {
   readonly engine: BRepRenderer;
+  readonly sectionContours: SectionQueries | null;
   /** Direct camera control (sketch mode parks the trackball and drives the camera through it). */
   readonly rig: CameraRig;
   private inspectionTool: ((event: PointerEvent) => void) | null = null;
@@ -103,6 +108,7 @@ export class SceneView implements InspectionSectionVisibility {
     this.selectionMode = options.selectionMode ?? 'face';
     this.engine = new BRepRenderer(host, { background: options.background, theme: options.theme, ssao: options.ssao, seams: options.seams });
     this.rig = new CameraRig(this.engine);
+    this.sectionContours = options.previewState ? new SectionQueries(this, options.previewState) : null;
     // a finer level of detail: the marks are built again on the new triangles
     this.unbindGeometry = this.engine.onGeometryChanged(() => this.rebuildMarks());
     if (options.interactive !== false) {
@@ -764,6 +770,7 @@ export class SceneView implements InspectionSectionVisibility {
     this.rig.cancelAnimation();
     this.unbindClick?.();
     this.unbindGeometry?.();
+    this.sectionContours?.dispose();
     this.clearSectionClip();
     this.engine.dispose();
   }

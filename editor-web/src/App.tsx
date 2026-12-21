@@ -440,7 +440,9 @@ export function App() {
       // instance this connection's hello did not announce, is not shown.
       const arrival = previewState.receive(envelope["state"]);
       if (arrival === "stale" || arrival === "foreign") return;
-      const applied = previewState.state;
+      // On invalid input the store retains its previous state only as a watermark.
+      // Neither new bytes nor an unchanged notice may authorize that old binding.
+      const applied = arrival === "applied" ? previewState.state : null;
       setLoading(null);
       const shown = hasModel.current;
       hasModel.current = true;
@@ -1825,6 +1827,7 @@ export function App() {
               <div className="relative min-h-0 flex-1 overflow-hidden">
                 <Viewport
                   viewRef={viewRef}
+                  previewState={previewState}
                   selectionMode={selectionMode}
                   selection={viewportHighlights}
                   sceneVersion={sceneVersion}

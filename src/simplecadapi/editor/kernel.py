@@ -808,6 +808,43 @@ class MarimoKernel:
         return KernelQuery("measure", code, read)
 
     @staticmethod
+    def section_query(request: dict) -> KernelQuery:
+        """Resolve and section one instance. Dense contours can exceed marimo's stdout limit.
+
+        Like a refinement, this reply belongs to the ticket until the worker has finished,
+        including when the browser disconnects while the kernel is writing it.
+        """
+        from .inspection_contracts import is_inspection_payload
+
+        payload = json.dumps(request, allow_nan=False)
+        handle, path = tempfile.mkstemp(prefix="sca-section-", suffix=".json")
+        os.close(handle)
+
+        def read(result: dict) -> dict:
+            if result.get("success"):
+                with open(path, encoding="utf-8") as stream:
+                    answer = json.load(stream)
+                # Check every sample on the worker, before the final binding and
+                # supersession checks. Large sections must not block the HTTP loop.
+                if is_inspection_payload("section_reply", answer):
+                    return answer
+                raise KernelError("the kernel gave an invalid section reply")
+            raise KernelError("the kernel gave no section reply")
+
+        def cleanup() -> None:
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+
+        code = (
+            "import json as _json\n"
+            "from simplecadapi.editor.section_query import section_preview as _section\n"
+            f"_answer = _section(_json.loads({payload!r}))\n"
+            f"with open({path!r}, 'w', encoding='utf-8') as _stream:\n"
+            "    _json.dump(_answer, _stream, allow_nan=False)\n"
+        )
+        return KernelQuery("section", code, read, cleanup)
+
+    @staticmethod
     def refine_query(keys: list[str], linear_tolerance: float, angular_tolerance: float) -> KernelQuery:
         """The parts *keys* of the scene last previewed, tessellated at the given tolerances (level of detail): an
         encoded preview with no nodes, or ``None`` when the kernel has no preview or the call failed.

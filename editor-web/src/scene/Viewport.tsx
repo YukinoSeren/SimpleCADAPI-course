@@ -3,6 +3,7 @@ import * as THREE from "three";
 
 import { ViewGizmo } from "@/components/ViewGizmo";
 import { refinePreview } from "@/lib/api";
+import type { PreviewStateStore } from "@/lib/preview-state";
 import { SceneView, type PickResult, type SelectionMode } from "@/scene/scene-view";
 import { PALETTES, type SceneTheme } from "@/scene/theme";
 
@@ -22,6 +23,7 @@ export type Highlight = { nodeId: string; entityId: string | null };
  */
 export function Viewport({
   viewRef,
+  previewState,
   selectionMode,
   selection,
   sceneVersion,
@@ -34,6 +36,7 @@ export function Viewport({
   /** The sketch canvas has the camera (it projects orthographically: no projection switch). */
   sketching: boolean;
   viewRef: React.MutableRefObject<SceneView | null>;
+  previewState: PreviewStateStore;
   selectionMode: SelectionMode;
   selection: Highlight[];
   sceneVersion: number;
@@ -75,6 +78,7 @@ export function Viewport({
     const host = hostRef.current;
     if (!host) return;
     const view = new SceneView(host, {
+      previewState,
       onPick: (result) => pickRef.current(result),
       onClear: () => clearRef.current(),
       onSketchPick: (name, additive) => sketchPickRef.current?.(name, additive),
@@ -96,7 +100,7 @@ export function Viewport({
       setMounted(null);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [previewState]);
 
   useEffect(() => {
     viewRef.current?.setSelectionMode(selectionMode);
