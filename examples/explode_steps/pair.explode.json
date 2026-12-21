@@ -1,0 +1,13 @@
+{
+  "format": "simplecadapi.explode",
+  "version": 1,
+  "assemblyId": "pair",
+  "steps": [
+    {
+      "id": "move-lid",
+      "label": "移开上件",
+      "description": "lid 沿装配根 +X 移开 20 mm，base 不动",
+      "moves": [{ "path": ["lid"], "translationMm": [20, 0, 0] }]
+    }
+  ]
+}
