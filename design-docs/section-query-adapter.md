@@ -49,3 +49,17 @@ polylines is about 804.243 mm², compared with the analytic 256π mm². Translat
 display matrix keeps that local result. At z=65 the raw counts must both be zero, the layer
 cleared and the area null. An open wire or classified failure cannot supply a material area.
 Image export, picking filters and section controls remain in their respective course tasks.
+
+### Browser evidence
+
+Chrome with WebGL2, a live editor and an independent marimo kernel, 2026-12-19.
+The two captures show the same tube and z=30 mm plane. The first draws both loops.
+After a sampling budget failure the second retains the clip and clears the contours.
+The intervening pose and empty checks used the same binding and section session.
+
+| S-03 frame | Request / plane revision | Result | Raw edges / vertices | Drawn contours | Area (mm²) |
+| --- | --- | --- | --- | --- | --- |
+| [10](section-query-adapter/middle.png) | 1 / 13 | ready | 2 / 2 | 2 | 804.242673 |
+| 13 | 2 / 14 | ready after 7 mm display translation | 2 / 2 | 2 | 804.242673 |
+| 16 | 3 / 27 | empty at z=65 mm | 0 / 0 | 0 | null |
+| [18](section-query-adapter/budget.png) | 4 / 40 | budget_exceeded at 1e-8 mm chord error | 2 / 2 | 0 | null |
