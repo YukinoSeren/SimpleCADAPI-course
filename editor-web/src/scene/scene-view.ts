@@ -327,7 +327,7 @@ export class SceneView implements InspectionSectionVisibility {
     const maxScreenDistance = mode === 'edge' ? PICK_EDGE_SCREEN_TOLERANCE_PX : PICK_VERTEX_SCREEN_TOLERANCE_PX;
     const surfaceRay = new THREE.Raycaster();
     const visibleCheck = (object: THREE.Object3D) => this.isEffectivelyVisible(object);
-    let best: { nodeId: string; entityId: string; point: THREE.Vector3; screenDistance: number; depth: number } | null = null;
+    let best: { nodeId: string; entityId: string; point: THREE.Vector3; screenDistance: number; depth: number; key: string } | null = null;
     for (const hit of hits) {
       if (mode === 'edge' ? !(hit.object instanceof THREE.LineSegments) : !(hit.object instanceof THREE.Points)) continue;
       const nodeId = hit.object.userData.nodeId as string;
@@ -363,12 +363,13 @@ export class SceneView implements InspectionSectionVisibility {
         const occluderDepth = occluder.sub(surfaceRay.ray.origin).dot(surfaceRay.ray.direction);
         if (occluderDepth + MEASUREMENT_OCCLUSION_DEPTH_TOLERANCE_M < depth) continue;
       }
+      const candidateKey = JSON.stringify([nodeId, mode, entityId]);
       if (
         !best ||
         screenDistance < best.screenDistance ||
-        (screenDistance === best.screenDistance && (depth < best.depth || (depth === best.depth && entityId < best.entityId)))
+        (screenDistance === best.screenDistance && (depth < best.depth || (depth === best.depth && candidateKey.localeCompare(best.key) < 0)))
       ) {
-        best = { nodeId, entityId, point, screenDistance, depth };
+        best = { nodeId, entityId, point, screenDistance, depth, key: candidateKey };
       }
     }
     // the intersection that passed the checks above is the one returned: never look the list up again

@@ -5,6 +5,7 @@
 // sectionKeepsEntity partial/full/null states, and IA-04 fixed 0 / 0.5e-6 / 2e-6 m depth contrast.
 
 import * as THREE from 'three';
+import { LineSegmentsBVH, MeshBVH } from 'three-mesh-bvh';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { emptyMeasurementSelection, measurementCandidates } from '../lib/measure-selection';
@@ -505,5 +506,38 @@ describe('SceneView.sectionKeepsEntity and fixed IA-04 depth contrast (P0-4)', (
     expect(c0.diff).toBeCloseTo(0, 10);
     expect(cHalf.diff).toBeCloseTo(0.5e-6, 10);
     expect(cTwo.diff).toBeCloseTo(2e-6, 10);
+  });
+
+  it('matches native picking and occlusion after MeshBVH and LineSegmentsBVH boundsTrees are built', () => {
+    const view = createView(barPreview());
+    setOrthoTopDown(view, 25);
+
+    // Eagerly construct indirect BVHs matching src/scene/bvh.ts idle build.
+    view.engine.modelRoot.traverse((object) => {
+      if (object instanceof THREE.Mesh && object.name === 'cad-faces') {
+        object.geometry.boundsTree = new MeshBVH(object.geometry, { indirect: true });
+      } else if (object instanceof THREE.LineSegments && object.name === 'cad-edge-pick') {
+        object.geometry.boundsTree = new LineSegmentsBVH(object.geometry, { indirect: true });
+      }
+    });
+
+    view.setSectionClip({ nodeId: 'node/bar', localOriginMm: [0, 0, 0], localNormal: [1, 0, 0] });
+    view.setSelectionMode('edge');
+
+    // Cross-plane [-0.5, +0.5] mm edge at 0.1 mm on clipped side still resolves to clipped endpoint x = 0 via LineSegmentsBVH.
+    const nearClipped = pointerAtWorld(view, new THREE.Vector3(-0.0001, -0.005, 0.004));
+    const picked = view.pick(nearClipped);
+    const cand = firstCandidate(view, nearClipped);
+    expect(picked).not.toBeNull();
+    expect(picked!.entityId).toBe('entity/bar/edge/e-cross');
+    expect(picked!.hit!.localCadPointMm[0]).toBeCloseTo(0, 6);
+    expect(cand!.entityId).toBe('entity/bar/edge/e-cross');
+    expect(cand!.hit!.localCadPointMm[0]).toBeCloseTo(0, 6);
+
+    // Clipped face returns null on clipped side and visible surface on kept side via MeshBVH.
+    const clippedRay = new THREE.Ray(new THREE.Vector3(-0.001, 0.001, 1), new THREE.Vector3(0, 0, -1));
+    const keptRay = new THREE.Ray(new THREE.Vector3(0.005, 0.001, 1), new THREE.Vector3(0, 0, -1));
+    expect(view.nearestVisibleSurface(clippedRay)).toBeNull();
+    expect(view.nearestVisibleSurface(keptRay)!.z).toBeCloseTo(0.004, 6);
   });
 });

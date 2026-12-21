@@ -347,7 +347,7 @@ function isDifferentNodeSubtree(child: THREE.Object3D, root: THREE.Object3D, nod
 function findNodePoints(nodeObject: THREE.Object3D, nodeId: string, entityId: string): { points: THREE.Points; index: number } | null {
   let found: { points: THREE.Points; index: number } | null = null;
   const visit = (object: THREE.Object3D): void => {
-    if (found || isOverlayObject(object) && object.name === 'entity-overlay') return;
+    if (found || object.name === 'entity-overlay') return;
     if (isDifferentNodeSubtree(object, nodeObject, nodeId)) return;
     if (object instanceof THREE.Points) {
       const ids = object.userData.vertexEntityIds;
@@ -390,7 +390,7 @@ function findNodeFaceMesh(nodeObject: THREE.Object3D, nodeId: string): THREE.Mes
   const visit = (object: THREE.Object3D): void => {
     if (preferred || object.name === 'entity-overlay') return;
     if (isDifferentNodeSubtree(object, nodeObject, nodeId)) return;
-    if (object instanceof THREE.Mesh && object.userData.pickable !== false) {
+    if (object instanceof THREE.Mesh && object.userData.pickable !== false && (object.layers.mask & 1) !== 0) {
       if (object.name === 'cad-faces') {
         preferred = object;
         return;
