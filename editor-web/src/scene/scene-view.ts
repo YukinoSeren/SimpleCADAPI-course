@@ -30,7 +30,7 @@ import {
 } from './section-pick';
 import type { PreviewStateStore } from '../lib/preview-state';
 import { SectionQueries } from '../lib/section-queries';
-import { AnnotationLayer, type AnnotationItem, type AnnotationSnapshot } from './annotation-layer';
+import { AnnotationLayer, type AnnotationItem, type AnnotationSnapshot, type ModelRevisionInfo, type SurfaceHit } from './annotation-layer';
 
 export type { LiveGeometryPayload, SectionClipInput, SectionClipState };
 import type { PackageFiles } from './product-package';
@@ -83,6 +83,7 @@ export class SceneView implements InspectionSectionVisibility {
   readonly sectionContours: SectionQueries | null;
   /** Editable annotations and their same-frame visibility snapshot (IA-04). */
   readonly annotations: AnnotationLayer;
+  private readonly previewState: PreviewStateStore | undefined;
   /** Direct camera control (sketch mode parks the trackball and drives the camera through it). */
   readonly rig: CameraRig;
   private inspectionTool: ((event: PointerEvent) => void) | null = null;
@@ -111,14 +112,18 @@ export class SceneView implements InspectionSectionVisibility {
     this.onSketchPick = options.onSketchPick ?? null;
     this.selectionMode = options.selectionMode ?? 'face';
     this.engine = new BRepRenderer(host, { background: options.background, theme: options.theme, ssao: options.ssao, seams: options.seams });
+    this.previewState = options.previewState;
     this.rig = new CameraRig(this.engine);
     this.sectionContours = options.previewState ? new SectionQueries(this, options.previewState) : null;
     this.annotations = new AnnotationLayer({
       presentedFrame: () => this.engine.presentedFrame,
       keepsPoint: (nodeId, worldPoint) => this.keepsPoint(nodeId, worldPoint),
       nearestVisibleSurface: (ray) => this.nearestVisibleSurface(ray),
+      nearestVisibleSurfaceHit: (ray) => this.nearestVisibleSurfaceHit(ray),
       getSectionClip: () => this.getSectionClip(),
       nodeOccurrence: (nodeId) => this.engine.nodeOccurrence(nodeId),
+      nodeIdForOccurrence: (occurrenceKey) => this.nodeIdForOccurrence(occurrenceKey),
+      modelRevision: () => this.currentModelRevision(),
       onFramePresented: (listener) => this.engine.onFramePresented(listener),
       requestFrame: () => this.engine.requestFrame(),
     });
@@ -276,6 +281,55 @@ export class SceneView implements InspectionSectionVisibility {
   /** Whether `worldPoint` on `nodeId` survives the active section clip (zero-bias `s >= 0`). */
   keepsPoint(nodeId: string, worldPoint: THREE.Vector3): boolean {
     return sectionClipKeepsPoint(this.activeSectionClip(), nodeId, worldPoint);
+  }
+
+  /** The same nearest visible surface, with the model node and entity (face) identity of the hit (IA-04 own-surface
+   * chord allowance).  Mirrors S-04's filters: visible FACE_LAYER model meshes, clipped-away target points skipped. */
+  private nearestVisibleSurfaceHit(ray: THREE.Ray): SurfaceHit | null {
+    if (!Number.isFinite(ray.origin.x) || !Number.isFinite(ray.origin.y) || !Number.isFinite(ray.origin.z)) return null;
+    if (!Number.isFinite(ray.direction.x) || !Number.isFinite(ray.direction.y) || !Number.isFinite(ray.direction.z)) return null;
+    const dirLenSq = ray.direction.lengthSq();
+    if (!Number.isFinite(dirLenSq) || dirLenSq <= 1e-24) return null;
+    const modelRoot = this.engine.modelRoot;
+    modelRoot.updateMatrixWorld(true);
+    if (!modelRoot.visible) return null;
+    const meshes = collectVisibleModelMeshes(modelRoot, (object) => this.isEffectivelyVisible(object));
+    if (!meshes.length) return null;
+    const clip = this.activeSectionClip();
+    const raycaster = new THREE.Raycaster(ray.origin.clone(), ray.direction.clone().divideScalar(Math.sqrt(dirLenSq)), 0, Infinity);
+    const hits = raycaster.intersectObjects(meshes, false);
+    for (const hit of hits) {
+      if (!Number.isFinite(hit.distance) || hit.distance < 0) continue;
+      const nodeId = hit.object.userData.nodeId;
+      if (typeof nodeId !== 'string') continue;
+      if (!sectionClipKeepsPoint(clip, nodeId, hit.point)) continue;
+      let entityId: string | null = null;
+      if (typeof hit.faceIndex === 'number') {
+        const node = this.engine.nodes.find((item) => item.node_id === nodeId);
+        const sidecar = this.sidecarFor(node);
+        const index = hit.faceIndex * 3;
+        entityId = sidecar?.face_groups.find((group) => index >= group.first_index && index < group.first_index + group.index_count)?.entity_id ?? null;
+      }
+      return { point: hit.point.clone(), nodeId, entityId };
+    }
+    return null;
+  }
+
+  /** The verified stable model revision of the current model, when the page state carries one (E-02b). */
+  get verifiedModelRevision(): string | null {
+    const state = this.previewState?.state as unknown as Record<string, unknown> | null | undefined;
+    const value = state?.['modelRevision'] ?? state?.['model_revision'];
+    return typeof value === 'string' && /^sha256:[0-9a-f]{64}$/.test(value) ? value : null;
+  }
+
+  private currentModelRevision(): ModelRevisionInfo | null {
+    const revision = this.verifiedModelRevision;
+    if (revision !== null) return { status: 'verified', modelRevision: revision };
+    const state = this.previewState?.state as unknown as Record<string, unknown> | null | undefined;
+    if (state && ('modelRevision' in state || 'model_revision' in state)) {
+      return { status: 'unverifiable', modelRevision: null };
+    }
+    return null;
   }
 
   /** First visible model surface intersection along `ray` in world metres, excluding tool overlays and clipped geometry. */

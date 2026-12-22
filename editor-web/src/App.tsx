@@ -1750,7 +1750,7 @@ export function App() {
   // so the parts go back while one of them is in use (measurement picks entities, not positions: it keeps its routing)
   const explode = useExplodeSteps(viewRef, previewState, sceneVersion, otherToolActive || placingHole || mode !== "code");
   // annotations use M-03's single inspection-tool slot too: measurement and annotating stop each other first
-  const annotation = useAnnotations(viewRef, sceneVersion, otherToolActive || placingHole || mode !== "code");
+  const annotation = useAnnotations(viewRef, previewState, notebook ?? "", sceneVersion, otherToolActive || placingHole || mode !== "code");
   const toggleMeasurement = () => {
     if (measurement.active) {
       measurement.stop();
@@ -1852,9 +1852,9 @@ export function App() {
                   onSketchPick={pickSketch}
                   sketching={sketching}
                 />
-                {mode === "code" && <AnnotationsOverlay snapshot={annotation.snapshot} />}
-                <div className="absolute left-2 top-2 z-10 flex items-start gap-2">
-                  <div>
+                {mode === "code" && <AnnotationsOverlay viewRef={viewRef} sceneVersion={sceneVersion} />}
+                <div className="pointer-events-none absolute left-2 top-2 z-10 flex items-start gap-2">
+                  <div className="pointer-events-auto">
                     <Button size="sm" variant={measurement.active ? "default" : "outline"}
                       aria-pressed={measurement.active}
                       disabled={!measurement.active && (otherToolActive || loading !== null)}
@@ -1873,7 +1873,7 @@ export function App() {
                     )}
                   </div>
                   {mode === "code" && (
-                    <div>
+                    <div className="pointer-events-auto">
                       <Button size="sm" variant={annotation.active ? "default" : "outline"}
                         aria-pressed={annotation.active}
                         disabled={!annotation.active && (otherToolActive || loading !== null)}
@@ -1896,6 +1896,7 @@ export function App() {
                         onEdit={annotation.edit}
                         onDelete={annotation.remove}
                         onStop={annotation.stop}
+                        statuses={annotation.statuses}
                       />
                     </div>
                   )}

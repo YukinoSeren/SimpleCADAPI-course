@@ -1,9 +1,14 @@
-import { annotationArrowPoints, type AnnotationSnapshot } from "@/scene/annotation-layer";
+import { useEffect, useState } from "react";
+import type { RefObject } from "react";
 
-/** The viewport overlay of the annotations that are visible in the latest presented frame.  Positions are canvas-local
- * CSS pixels from the same frame snapshot; the overlay takes no pointer events (labels are edited from the panel), so
- * it never competes with viewport picking or measurement. */
-export function AnnotationsOverlay({ snapshot }: { snapshot: AnnotationSnapshot }) {
+import { annotationArrowPoints, EMPTY_ANNOTATION_SNAPSHOT, type AnnotationSnapshot } from "@/scene/annotation-layer";
+import type { SceneView } from "@/scene/scene-view";
+
+/** The presentational overlay of the annotations visible in one presented frame.  Positions and the label box are the
+ * frame snapshot's canvas-local CSS pixels; the overlay takes no pointer events (labels are edited from the panel), so
+ * it never competes with viewport picking or measurement.  The subscribe wrapper below keeps every frame update inside
+ * this component instead of re-rendering the whole App. */
+export function AnnotationsOverlayContent({ snapshot }: { snapshot: AnnotationSnapshot }) {
   if (!snapshot.frame || !snapshot.viewport || snapshot.visible.length === 0) return null;
   const { widthCss, heightCss } = snapshot.viewport;
   const style = snapshot.style;
@@ -27,23 +32,50 @@ export function AnnotationsOverlay({ snapshot }: { snapshot: AnnotationSnapshot 
         <div
           key={item.id}
           data-annotation-id={item.id}
-          className="absolute max-w-[14rem] whitespace-pre-wrap break-words leading-4"
+          className="absolute overflow-hidden"
           style={{
             left: item.labelCss[0],
             top: item.labelCss[1],
             transform: "translate(-50%, -50%)",
+            boxSizing: "border-box",
+            width: item.labelBox.widthPx,
+            height: item.labelBox.heightPx,
+            padding: `${item.labelBox.paddingYPx}px ${item.labelBox.paddingXPx}px`,
+            border: `${item.labelBox.borderPx}px solid ${style.borderColor}`,
+            borderRadius: style.borderRadiusPx,
             color: style.textColor,
             backgroundColor: style.backgroundColor,
-            border: `1px solid ${style.borderColor}`,
-            borderRadius: style.borderRadiusPx,
-            padding: "2px 6px",
-            fontSize: style.fontSizePx,
-            fontFamily: style.fontFamily,
+            fontSize: item.labelBox.fontSizePx,
+            fontFamily: item.labelBox.fontFamily,
+            lineHeight: `${item.labelBox.lineHeightPx}px`,
           }}
         >
-          {item.text}
+          {item.labelBox.lines.map((line, index) => (
+            <div key={index} style={{ height: item.labelBox.lineHeightPx, whiteSpace: "pre" }}>{line || " "}</div>
+          ))}
         </div>
       ))}
     </div>
   );
+}
+
+/** Subscribes to the viewport's annotation layer inside the overlay, so camera motion only re-renders this component. */
+export function AnnotationsOverlay({
+  viewRef,
+  sceneVersion = 0,
+}: {
+  viewRef: RefObject<SceneView | null>;
+  sceneVersion?: number;
+}) {
+  const [snapshot, setSnapshot] = useState<AnnotationSnapshot>(EMPTY_ANNOTATION_SNAPSHOT);
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    const layer = view.annotations;
+    const sync = () => setSnapshot(layer.snapshot());
+    const unsubscribe = layer.subscribe(sync);
+    sync();
+    return unsubscribe;
+  }, [viewRef, sceneVersion]);
+  return <AnnotationsOverlayContent snapshot={snapshot} />;
 }

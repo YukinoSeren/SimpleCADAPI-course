@@ -1,35 +1,45 @@
 /** The annotation tool slot (IA-04): editable notes on the model, anchored to an instance and a part-local CAD point.
  *
- * The tool owns only the annotation click callback, the text input state and the annotation list.  It registers its
- * receiver through `SceneView.setInspectionTool` (M-03's single slot) and never registers a window listener; editing
- * keys (Esc included) are consumed by the text input itself, so modelling and section shortcuts do not fire while
- * typing.  M-04's shared Esc dispatcher can call `cancelAnnotation()` when it lands. */
+ * The tool owns the annotation click callback, the text input state, the per-notebook annotation lists and their
+ * binding/version status.  It registers its receiver through `SceneView.setInspectionTool` (M-03's single slot) and
+ * never registers a window listener; editing keys (Esc included) are consumed by the text input itself, so modelling
+ * and section shortcuts do not fire while typing.  When M-04's shared tool activation lands, the hook's callbacks map
+ * onto `tools.activateAnnotation({ onHit, onExit, editing })`: `onExit` is `exitAnnotation()` (clears every temporary
+ * tool state, keeps the committed annotations), and the direct tool registration below is replaced by the dispatcher. */
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { RefObject } from "react";
 
 import { t } from "@/i18n";
 import type { InspectionHit } from "./inspection-contracts";
+import type { PreviewStateStore } from "./preview-state";
+import type { PresentedFrame } from "@/scene/presented-frame";
 import {
   createAnnotationItem,
-  EMPTY_ANNOTATION_SNAPSHOT,
   hitStillCurrent,
   withAnnotationText,
   type AnnotationItem,
-  type AnnotationSnapshot,
 } from "@/scene/annotation-layer";
 import type { SceneView } from "@/scene/scene-view";
 
-export type AnnotationDraft = { readonly hit: InspectionHit; readonly text: string };
+/** A new note awaiting its text.  `frame` is the frame the click saw: the label offset is computed from that frame,
+ * so moving the camera before saving does not change where the label sits relative to the part. */
+export type AnnotationDraft = {
+  readonly hit: InspectionHit;
+  readonly text: string;
+  readonly frame: PresentedFrame | null;
+};
 export type AnnotationEditing = { readonly id: string; readonly text: string };
+export type AnnotationModelStatus = 'model-changed' | 'unverified';
 
 export function useAnnotations(
   viewRef: RefObject<SceneView | null>,
+  previewState: PreviewStateStore,
+  scopeKey: string,
   sceneVersion: number,
   blocked: boolean,
 ) {
   const [annotations, setAnnotations] = useState<readonly AnnotationItem[]>([]);
-  const [snapshot, setSnapshot] = useState<AnnotationSnapshot>(EMPTY_ANNOTATION_SNAPSHOT);
   const [active, setActive] = useState(false);
   const [draft, setDraft] = useState<AnnotationDraft | null>(null);
   const [editing, setEditing] = useState<AnnotationEditing | null>(null);
@@ -51,17 +61,19 @@ export function useAnnotations(
     viewRef.current?.setAnnotations(annotations);
   }, [annotations, sceneVersion, viewRef]);
 
-  // Follow the layer's same-frame snapshot.
+  // One annotation list per notebook/workspace: switching notebooks isolates (and later restores) the lists.
+  const scopes = useRef(new Map<string, readonly AnnotationItem[]>());
+  const scopeRef = useRef(scopeKey);
   useEffect(() => {
-    const view = viewRef.current;
-    if (!view) return;
-    const layer = view.annotations;
-    const sync = () => setSnapshot(layer.snapshot());
-    const unsubscribe = layer.subscribe(sync);
-    view.setAnnotations(annotationsRef.current);
-    sync();
-    return unsubscribe;
-  }, [viewRef, sceneVersion]);
+    if (scopeRef.current === scopeKey) return;
+    scopes.current.set(scopeRef.current, annotationsRef.current);
+    scopeRef.current = scopeKey;
+    setAnnotations(scopes.current.get(scopeKey) ?? []);
+    setActive(false);
+    setDraft(null);
+    setEditing(null);
+    setHint(null);
+  }, [scopeKey]);
 
   // Another tool took the viewport: leave the annotation tool (annotations stay visible and editable).
   useEffect(() => {
@@ -86,7 +98,7 @@ export function useAnnotations(
       }
       setHint(null);
       setEditing(null);
-      setDraft({ hit, text: "" });
+      setDraft({ hit, text: "", frame: view.engine.presentedFrame });
     };
     view.setInspectionTool(handler);
     return () => { view.setInspectionTool(null); };
@@ -135,7 +147,8 @@ export function useAnnotations(
       current.hit,
       `note-${++idCounter.current}`,
       current.text,
-      view.engine.presentedFrame,
+      current.frame,
+      view.verifiedModelRevision,
     );
     if (!item) {
       setHint(t("Annotation text is required."));
@@ -187,28 +200,41 @@ export function useAnnotations(
     if (editingRef.current?.id === id) setEditing(null);
   }, []);
 
-  /** Esc from a shared dispatcher (M-04): cancel the text edit/draft first, then leave the tool. */
-  const cancelAnnotation = useCallback((): boolean => {
-    if (draftRef.current !== null) {
-      setDraft(null);
-      setHint(null);
-      return true;
+  /** Full tool exit for a shared Esc dispatcher (M-04's `onExit`): clears every temporary state, keeps the notes. */
+  const exitAnnotation = useCallback((): boolean => {
+    const wasActive = activeRef.current || draftRef.current !== null || editingRef.current !== null;
+    setActive(false);
+    setDraft(null);
+    setEditing(null);
+    setHint(null);
+    return wasActive;
+  }, []);
+
+  // Model identity for the panel: rebinding without a matching verified revision marks old notes instead of drawing
+  // them on new geometry.  These values change only with publish attempts, not with frames or camera moves.
+  const subscribeState = useCallback((listener: () => void) => previewState.subscribe(listener), [previewState]);
+  const bindingId = useSyncExternalStore(subscribeState, () => previewState.state?.bindingId ?? null);
+  const verifiedRevision = useSyncExternalStore(subscribeState, () => {
+    const state = previewState.state as unknown as Record<string, unknown> | null | undefined;
+    const value = state?.['modelRevision'] ?? state?.['model_revision'];
+    return typeof value === 'string' && /^sha256:[0-9a-f]{64}$/.test(value) ? value : null;
+  });
+  const statuses = useMemo(() => {
+    const result = new Map<string, AnnotationModelStatus>();
+    for (const item of annotations) {
+      if (item.bindingId === undefined || item.bindingId === bindingId) continue;
+      if (verifiedRevision !== null && item.modelRevision !== undefined) {
+        if (item.modelRevision !== verifiedRevision) result.set(item.id, 'model-changed');
+      } else {
+        result.set(item.id, 'unverified');
+      }
     }
-    if (editingRef.current !== null) {
-      setEditing(null);
-      setHint(null);
-      return true;
-    }
-    if (activeRef.current) {
-      stop();
-      return true;
-    }
-    return false;
-  }, [stop]);
+    return result;
+  }, [annotations, bindingId, verifiedRevision]);
 
   return {
     annotations,
-    snapshot,
+    statuses,
     active,
     draft,
     editing,
@@ -224,6 +250,6 @@ export function useAnnotations(
     submitEdit,
     cancelEdit,
     remove,
-    cancelAnnotation,
+    exitAnnotation,
   };
 }

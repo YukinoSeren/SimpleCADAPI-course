@@ -1321,5 +1321,7 @@
   "Save": "保存",
   "Edit": "编辑",
   "Click a model surface to add an annotation.": "点击模型表面添加批注。",
-  "Annotation text is required.": "请输入批注文字。"
+  "Annotation text is required.": "请输入批注文字。",
+  "Model changed": "模型已变更",
+  "Pending model check": "待核对"
 }

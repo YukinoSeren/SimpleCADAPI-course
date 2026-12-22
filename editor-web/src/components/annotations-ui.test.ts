@@ -2,8 +2,8 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 
-import { ANNOTATION_STYLE, annotationArrowPoints, type AnnotationItem, type AnnotationSnapshot, type VisibleAnnotation } from '@/scene/annotation-layer';
-import { AnnotationsOverlay } from './AnnotationsOverlay';
+import { ANNOTATION_STYLE, annotationArrowPoints, layoutAnnotationLabel, type AnnotationItem, type AnnotationSnapshot, type VisibleAnnotation } from '@/scene/annotation-layer';
+import { AnnotationsOverlayContent } from './AnnotationsOverlay';
 import { AnnotationsPanel } from './AnnotationsPanel';
 
 const ITEM: AnnotationItem = {
@@ -34,6 +34,7 @@ const VISIBLE: VisibleAnnotation = {
   labelClientCss: [550, 350],
   anchorDepthM: 1,
   surfaceDepthM: 1,
+  labelBox: layoutAnnotationLabel('检查此孔', ANNOTATION_STYLE),
 };
 
 const SNAPSHOT: AnnotationSnapshot = {
@@ -101,11 +102,18 @@ describe('annotations panel', () => {
     expect(html).toContain('aria-label="Edit annotation"');
     expect(html).toContain('aria-label="Delete annotation"');
   });
+
+  it('marks notes whose model changed or whose version is pending verification', () => {
+    const statuses = new Map<string, 'model-changed' | 'unverified'>([['note-1', 'model-changed']]);
+    expect(panel({ annotations: [ITEM], statuses })).toContain('Model changed');
+    const pending = new Map<string, 'model-changed' | 'unverified'>([['note-1', 'unverified']]);
+    expect(panel({ annotations: [ITEM], statuses: pending })).toContain('Pending model check');
+  });
 });
 
 describe('annotations overlay', () => {
   it('draws the leader line and arrowhead at the anchor and places the label', () => {
-    const html = renderToStaticMarkup(createElement(AnnotationsOverlay, { snapshot: SNAPSHOT }));
+    const html = renderToStaticMarkup(createElement(AnnotationsOverlayContent, { snapshot: SNAPSHOT }));
     expect(html).toContain('data-annotations-overlay');
     expect(html).toContain('检查此孔');
     expect(html).toContain('<line');
@@ -127,6 +135,6 @@ describe('annotations overlay', () => {
   });
 
   it('renders nothing without a frame or visible annotations', () => {
-    expect(renderToStaticMarkup(createElement(AnnotationsOverlay, { snapshot: { ...SNAPSHOT, visible: [] } }))).toBe('');
+    expect(renderToStaticMarkup(createElement(AnnotationsOverlayContent, { snapshot: { ...SNAPSHOT, visible: [] } }))).toBe('');
   });
 });

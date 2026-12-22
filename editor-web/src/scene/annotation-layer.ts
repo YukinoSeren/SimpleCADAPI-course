@@ -5,22 +5,33 @@
  * text and a label offset in the same local frame.  Its world position is recomputed from the presented frame's poses
  * (`H = R D F`, scene/presented-frame.ts); the stored local point never changes with an explode step or a section clip.
  *
- * Visibility is evaluated for ONE presented frame:
+ * Visibility is evaluated for ONE presented frame, in `onFramePresented` (never between frames with an older frame's
+ * poses and the current scene's state):
  * - `frame.binding` must be non-null (the viewport shows the model the page vouches for) and the node must still be
  *   the annotation's instance (`occurrenceKey`), otherwise the annotation is hidden until the next consistent frame.
- * - The anchor must survive the active section (`keepsPoint`) and must lie on the first visible model surface along the
- *   same frame camera's view ray (`nearestVisibleSurface`).  The sightline depth allowance is
- *   `ANNOTATION_SAME_DEPTH_TOLERANCE_M` (1e-6 m): a surface closer than the anchor by more than that hides the whole
- *   annotation; the anchor's own surface (difference 0 or within the allowance) stays visible.
- * - Handles, auxiliary frames and annotations themselves never occlude: S-04's query only intersects model meshes.
+ * - A rebinding is never trusted by occurrence key alone: with the same verified `modelRevision` the instance must
+ *   resolve uniquely on the new binding; a different verified revision hides and marks the note as changed; an
+ *   unverifiable / missing revision hides and marks it as pending verification.
+ * - The anchor must survive the active section (`keepsPoint`).  Then the sightline compares the anchor with the first
+ *   visible model surface (`nearestVisibleSurface`): a surface closer than the anchor by more than
+ *   `ANNOTATION_SAME_DEPTH_TOLERANCE_M` (1e-6 m) hides the whole annotation, EXCEPT the anchor's own face/edge/vertex
+ *   surface after a mesh refinement, whose chord deviation may be up to
+ *   `ANNOTATION_SELF_SURFACE_DEPTH_TOLERANCE_M` (0.2 mm).  The exception is limited to the same instance and the same
+ *   face (same node for an edge/vertex anchor), never a whole part.  No surface along the ray means nothing is in
+ *   front: a valid anchor that passed `keepsPoint` stays visible (outline vertices and edges included) with
+ *   `surfaceDepthM: null`.
  *
- * The snapshot carries the frame identity (E-05), the section revision it was evaluated under, the visible annotations
- * with client CSS pixels for the anchor and label, the hidden ones with a reason, and the shared style.  IA-06 freezes
- * this snapshot together with the presented frame; nothing here captures pixels. */
+ * The snapshot carries the frame identity (E-05), the section target/revision/poseRevision it was evaluated under, the
+ * visible annotations with client CSS pixels and canvas-local CSS pixels for the anchor and label, the frozen label
+ * box (lines, width/height, padding, line height, font), the hidden ones with a reason, and the shared style.
+ * IA-06 must freeze this snapshot together with the presented frame and check BOTH `sameFrame(frame, snapshot.frame)`
+ * and the section identity `{nodeId, revision}` before composing arrows and text (a pose revision alone misses a
+ * section plane that moved without a pose change).  Nothing here captures pixels. */
 
 import * as THREE from 'three';
 
 import type { InspectionHit } from '../lib/inspection-contracts';
+import { entityKindAndToken } from './inspection-hit';
 import { frameIdentity, frameLocalCadToWorld, frameWorldToClientCss, type FrameIdentity, type PresentedFrame } from './presented-frame';
 import { ANNOTATION_SAME_DEPTH_TOLERANCE_M } from './section-pick';
 import type { SectionClipState } from './section-clip';
@@ -28,7 +39,8 @@ import type { SectionClipState } from './section-clip';
 export type AnnotationVec3Mm = readonly [number, number, number];
 
 /** One editable annotation in the viewport.  Its fields match the inspection record's annotation entry, so saving
- * (IA-05) can serialise it without reshaping; `nodeId` is the live node the anchor resolves to. */
+ * (IA-05) can serialise it without reshaping; `nodeId` is the live node the anchor resolves to.  `bindingId` and
+ * `modelRevision` keep the creation-time binding/version for the model-change check. */
 export type AnnotationItem = {
   readonly id: string;
   readonly text: string;
@@ -40,6 +52,8 @@ export type AnnotationItem = {
   readonly label_offset_local_mm: AnnotationVec3Mm;
   readonly poseRevision?: number;
   readonly anchor_world_mm_at_save: AnnotationVec3Mm;
+  readonly bindingId?: string | null;
+  readonly modelRevision?: string;
 };
 
 export type AnnotationStyle = {
@@ -68,6 +82,115 @@ export const ANNOTATION_STYLE: AnnotationStyle = Object.freeze({
   arrowHalfWidthPx: 4,
   borderRadiusPx: 4,
 });
+
+/** The frozen label-box layout (CSS pixels) shared by the viewport overlay and IA-06. */
+export type AnnotationLabelLayout = {
+  readonly lines: readonly string[];
+  readonly widthPx: number;
+  readonly heightPx: number;
+  readonly lineHeightPx: number;
+  readonly paddingXPx: number;
+  readonly paddingYPx: number;
+  readonly borderPx: number;
+  readonly fontSizePx: number;
+  readonly fontFamily: string;
+  readonly maxWidthPx: number;
+};
+
+export const ANNOTATION_LABEL_MAX_WIDTH_PX = 224;
+/** Screen-space label offset chosen at creation, in CSS pixels: right 60 px and up 40 px, kept inside the canvas. */
+export const ANNOTATION_LABEL_OFFSET_PX = Object.freeze({ right: 60, up: 40, margin: 4 });
+
+/** Own-surface chord-deviation allowance after mesh refinement (metres): same instance + same face (or same node for
+ * an edge/vertex anchor).  Real occluders from other faces/parts still use the strict 1e-6 m sightline allowance. */
+export const ANNOTATION_SELF_SURFACE_DEPTH_TOLERANCE_M = 2e-4;
+
+const LABEL_PADDING_X = 6;
+const LABEL_PADDING_Y = 2;
+const LABEL_BORDER = 1;
+const LABEL_LINE_HEIGHT = 16;
+
+function codePointWidth(codePoint: number, fontSize: number): number {
+  if (codePoint >= 0x2e80) return fontSize;
+  if (codePoint === 0x20 || codePoint === 0x09) return fontSize * 0.33;
+  return fontSize * 0.6;
+}
+
+function textWidthPx(text: string, fontSize: number): number {
+  let width = 0;
+  for (const char of text) width += codePointWidth(char.codePointAt(0)!, fontSize);
+  return width;
+}
+
+function wrapLine(raw: string, fontSize: number, contentMaxWidth: number): string[] {
+  const chars = [...raw];
+  const tokens: string[] = [];
+  for (let i = 0; i < chars.length;) {
+    const char = chars[i];
+    if (char === ' ' || char === '\t') {
+      let j = i + 1;
+      while (j < chars.length && (chars[j] === ' ' || chars[j] === '\t')) j++;
+      tokens.push(chars.slice(i, j).join(''));
+      i = j;
+    } else if (char.codePointAt(0)! >= 0x2e80) {
+      tokens.push(char);
+      i++;
+    } else {
+      let j = i + 1;
+      while (j < chars.length && chars[j] !== ' ' && chars[j] !== '\t' && chars[j].codePointAt(0)! < 0x2e80) j++;
+      tokens.push(chars.slice(i, j).join(''));
+      i = j;
+    }
+  }
+  const lines: string[] = [];
+  let line = '';
+  for (const token of tokens) {
+    if (line === '' && token.trim() === '') continue;
+    if (textWidthPx(line + token, fontSize) <= contentMaxWidth) {
+      line += token;
+      continue;
+    }
+    if (line !== '') {
+      lines.push(line.trimEnd());
+      line = '';
+      if (token.trim() === '') continue;
+    }
+    let chunk = '';
+    for (const char of token) {
+      if (chunk !== '' && textWidthPx(chunk + char, fontSize) > contentMaxWidth) {
+        lines.push(chunk);
+        chunk = '';
+      }
+      chunk += char;
+    }
+    line = chunk;
+  }
+  lines.push(line.trimEnd());
+  return lines;
+}
+
+/** Deterministic line breaks and box size for an annotation label (CSS pixels). */
+export function layoutAnnotationLabel(text: string, style: AnnotationStyle = ANNOTATION_STYLE): AnnotationLabelLayout {
+  const fontSize = style.fontSizePx;
+  const contentMaxWidth = ANNOTATION_LABEL_MAX_WIDTH_PX - 2 * (LABEL_PADDING_X + LABEL_BORDER);
+  const lines = text.split('\n').flatMap((line) => wrapLine(line, fontSize, contentMaxWidth));
+  if (!lines.length) lines.push('');
+  const widest = Math.max(...lines.map((line) => textWidthPx(line, fontSize)));
+  const widthPx = Math.max(1, Math.ceil(Math.min(contentMaxWidth, widest) + 2 * (LABEL_PADDING_X + LABEL_BORDER)));
+  const heightPx = lines.length * LABEL_LINE_HEIGHT + 2 * (LABEL_PADDING_Y + LABEL_BORDER);
+  return Object.freeze({
+    lines: Object.freeze(lines),
+    widthPx,
+    heightPx,
+    lineHeightPx: LABEL_LINE_HEIGHT,
+    paddingXPx: LABEL_PADDING_X,
+    paddingYPx: LABEL_PADDING_Y,
+    borderPx: LABEL_BORDER,
+    fontSizePx: fontSize,
+    fontFamily: style.fontFamily,
+    maxWidthPx: ANNOTATION_LABEL_MAX_WIDTH_PX,
+  });
+}
 
 /** Canvas-local CSS pixels of an annotation arrow: the leader line from the label and the arrowhead's tip at the
  * anchor.  Shared by the viewport overlay and IA-06's Canvas2D composition. */
@@ -102,10 +225,11 @@ export function annotationArrowPoints(
 export type AnnotationHideReason =
   | 'clipped'
   | 'occluded'
-  | 'no-surface'
   | 'missing-node'
   | 'unavailable'
-  | 'behind-camera';
+  | 'behind-camera'
+  | 'model-changed'
+  | 'unverified';
 
 export type HiddenAnnotation = {
   readonly id: string;
@@ -132,9 +256,12 @@ export type VisibleAnnotation = {
   /** Client CSS pixels from the frame's viewport origin. */
   readonly anchorClientCss: readonly [number, number];
   readonly labelClientCss: readonly [number, number];
-  /** Depth along the frame's view ray to the anchor and to the nearest visible surface (metres). */
+  /** Depth along the frame's view ray to the anchor and to the nearest visible surface (metres); null: no surface
+   * in front (no occluder). */
   readonly anchorDepthM: number;
-  readonly surfaceDepthM: number;
+  readonly surfaceDepthM: number | null;
+  /** Frozen label box: wrapped lines, width/height, padding, line height and font in CSS pixels. */
+  readonly labelBox: AnnotationLabelLayout;
 };
 
 export type AnnotationSnapshot = {
@@ -161,13 +288,30 @@ export const EMPTY_ANNOTATION_SNAPSHOT: AnnotationSnapshot = Object.freeze({
   style: ANNOTATION_STYLE,
 });
 
+export type SurfaceHit = {
+  readonly point: THREE.Vector3;
+  readonly nodeId: string | null;
+  readonly entityId: string | null;
+};
+
+export type ModelRevisionInfo = {
+  readonly status: 'verified' | 'unverifiable';
+  readonly modelRevision: string | null;
+};
+
 /** What the annotation layer reads from the viewport (SceneView implements it). */
 export type AnnotationLayerHost = {
   presentedFrame(): PresentedFrame | null;
   keepsPoint(nodeId: string, worldPoint: THREE.Vector3): boolean;
   nearestVisibleSurface(ray: THREE.Ray): THREE.Vector3 | null;
+  /** Nearest visible surface with its instance/face identity (for the own-surface chord allowance). */
+  nearestVisibleSurfaceHit?(ray: THREE.Ray): SurfaceHit | null;
   getSectionClip(): Pick<SectionClipState, 'nodeId' | 'revision' | 'poseRevision'> | null;
   nodeOccurrence(nodeId: string): { readonly occurrenceKey: string; readonly definitionBindingKey: string } | null;
+  /** The node on screen that uniquely owns `occurrenceKey`, or null (none / ambiguous). */
+  nodeIdForOccurrence?(occurrenceKey: string): string | null;
+  /** The current model's verified revision, when the page can supply one (E-02b). */
+  modelRevision?(): ModelRevisionInfo | null;
   onFramePresented(listener: (frame: PresentedFrame) => void): () => void;
   requestFrame(): void;
 };
@@ -175,6 +319,7 @@ export type AnnotationLayerHost = {
 const FALLBACK_LABEL_OFFSET: AnnotationVec3Mm = Object.freeze([6, 6, 0]);
 const tuple = (v: THREE.Vector3): AnnotationVec3Mm => Object.freeze([v.x, v.y, v.z] as const);
 const finiteVec = (v: AnnotationVec3Mm): boolean => v.every((c) => Number.isFinite(c));
+const finite = (v: THREE.Vector3): boolean => Number.isFinite(v.x) && Number.isFinite(v.y) && Number.isFinite(v.z);
 
 /** The trimmed annotation text, or null when it is empty. */
 export function annotationText(raw: string): string | null {
@@ -182,41 +327,79 @@ export function annotationText(raw: string): string | null {
   return text.length > 0 ? text : null;
 }
 
-/** A label offset in the part's local CAD mm, chosen once at creation from the click frame's camera right/up axes. */
+/** A label offset in the part's local CAD mm, chosen once at creation: 60 CSS px right and 40 CSS px up from the
+ * anchor in the creation frame, kept inside the canvas using the frozen label box, converted to local CAD mm through
+ * the anchor's pose at the anchor's depth.  It then follows the part transform and is never rewritten by the camera. */
 export function defaultLabelOffsetLocalMm(
   frame: PresentedFrame | null,
   nodeId: string,
   localCadPointMm: AnnotationVec3Mm,
-  rightMetres = 0.010,
-  upMetres = 0.007,
+  text = '',
+  style: AnnotationStyle = ANNOTATION_STYLE,
 ): AnnotationVec3Mm {
   if (!frame) return FALLBACK_LABEL_OFFSET;
   const h = frameLocalCadToWorld(frame, nodeId);
   if (!h) return FALLBACK_LABEL_OFFSET;
   const inverse = h.clone().invert();
-  if (!Number.isFinite(inverse.determinant()) || Math.abs(inverse.determinant()) < 1e-30) return FALLBACK_LABEL_OFFSET;
-  const camera = new THREE.Matrix4().fromArray(frame.camera.matrixWorld as number[]);
-  const right = new THREE.Vector3().setFromMatrixColumn(camera, 0).normalize();
-  const up = new THREE.Vector3().setFromMatrixColumn(camera, 1).normalize();
+  const det = inverse.determinant();
+  if (!Number.isFinite(det) || Math.abs(det) < 1e-30) return FALLBACK_LABEL_OFFSET;
   const anchorWorld = new THREE.Vector3(localCadPointMm[0], localCadPointMm[1], localCadPointMm[2]).applyMatrix4(h);
-  const labelWorld = anchorWorld.clone().addScaledVector(right, rightMetres).addScaledVector(up, upMetres);
+  const anchorClient = frameWorldToClientCss(frame, anchorWorld);
+  if (!anchorClient || !finite(anchorWorld)) return FALLBACK_LABEL_OFFSET;
+  const { widthCss, heightCss, originCss } = frame.viewport;
+  if (!(widthCss > 0) || !(heightCss > 0)) return FALLBACK_LABEL_OFFSET;
+  const anchorX = anchorClient[0] - originCss[0];
+  const anchorY = anchorClient[1] - originCss[1];
+
+  const box = layoutAnnotationLabel(text || ' ', style);
+  const margin = ANNOTATION_LABEL_OFFSET_PX.margin;
+  let dx: number = ANNOTATION_LABEL_OFFSET_PX.right;
+  if (anchorX + dx + box.widthPx / 2 > widthCss - margin) dx = -ANNOTATION_LABEL_OFFSET_PX.right;
+  let dy: number = -ANNOTATION_LABEL_OFFSET_PX.up;
+  if (anchorY + dy - box.heightPx / 2 < margin) dy = ANNOTATION_LABEL_OFFSET_PX.up;
+  const minX = box.widthPx / 2 + margin;
+  const maxX = widthCss - box.widthPx / 2 - margin;
+  const minY = box.heightPx / 2 + margin;
+  const maxY = heightCss - box.heightPx / 2 - margin;
+  const labelX = minX <= maxX ? Math.min(maxX, Math.max(minX, anchorX + dx)) : widthCss / 2;
+  const labelY = minY <= maxY ? Math.min(maxY, Math.max(minY, anchorY + dy)) : heightCss / 2;
+
+  const view = new THREE.Matrix4().fromArray(frame.camera.viewMatrix as number[]);
+  const projection = new THREE.Matrix4().fromArray(frame.camera.projectionMatrix as number[]);
+  const viewProjection = new THREE.Matrix4().multiplyMatrices(projection, view);
+  const clip = new THREE.Vector4(anchorWorld.x, anchorWorld.y, anchorWorld.z, 1).applyMatrix4(viewProjection);
+  if (!Number.isFinite(clip.w) || !(clip.w > 0)) return FALLBACK_LABEL_OFFSET;
+  const ndcX = (2 * labelX) / widthCss - 1;
+  const ndcY = 1 - (2 * labelY) / heightCss;
+  const ndcZ = clip.z / clip.w;
+  const inverseViewProjection = viewProjection.clone().invert();
+  const labelClip = new THREE.Vector4(ndcX, ndcY, ndcZ, 1).applyMatrix4(inverseViewProjection);
+  if (!Number.isFinite(labelClip.w) || Math.abs(labelClip.w) < 1e-12) return FALLBACK_LABEL_OFFSET;
+  const labelWorld = new THREE.Vector3(labelClip.x / labelClip.w, labelClip.y / labelClip.w, labelClip.z / labelClip.w);
+  if (!finite(labelWorld)) return FALLBACK_LABEL_OFFSET;
   const labelLocal = labelWorld.applyMatrix4(inverse);
-  const offset: AnnotationVec3Mm = [labelLocal.x - localCadPointMm[0], labelLocal.y - localCadPointMm[1], labelLocal.z - localCadPointMm[2]];
+  const offset: AnnotationVec3Mm = [
+    labelLocal.x - localCadPointMm[0],
+    labelLocal.y - localCadPointMm[1],
+    labelLocal.z - localCadPointMm[2],
+  ];
   return finiteVec(offset) ? Object.freeze(offset) : FALLBACK_LABEL_OFFSET;
 }
 
 /** An annotation from a shared hit.  Returns null for empty text.  The anchor is the hit's part-local CAD point; the
- * world point saved alongside is only the creation-time reference (worldPointM × 1000, CAD world mm). */
+ * world point saved alongside is only the creation-time reference (worldPointM × 1000, CAD world mm).  `frame` must
+ * be the frame the click saw; `modelRevision` is the verified revision at creation when available. */
 export function createAnnotationItem(
   hit: InspectionHit,
   id: string,
   rawText: string,
   frame: PresentedFrame | null,
+  modelRevision?: string | null,
 ): AnnotationItem | null {
   const text = annotationText(rawText);
   if (text === null) return null;
   const local: AnnotationVec3Mm = Object.freeze([hit.localCadPointMm[0], hit.localCadPointMm[1], hit.localCadPointMm[2]]);
-  const labelOffset = defaultLabelOffsetLocalMm(frame, hit.nodeId, local);
+  const labelOffset = defaultLabelOffsetLocalMm(frame, hit.nodeId, local, text);
   const world = hit.worldPointM;
   return Object.freeze({
     id,
@@ -229,10 +412,12 @@ export function createAnnotationItem(
     label_offset_local_mm: labelOffset,
     poseRevision: hit.poseRevision,
     anchor_world_mm_at_save: Object.freeze([world[0] * 1000, world[1] * 1000, world[2] * 1000] as const),
+    bindingId: hit.bindingId,
+    ...(typeof modelRevision === 'string' ? { modelRevision } : {}),
   });
 }
 
-/** The same annotation with edited text; null when the text is empty. */
+/** The same annotation with edited text.  Empty or blank text keeps null. */
 export function withAnnotationText(item: AnnotationItem, rawText: string): AnnotationItem | null {
   const text = annotationText(rawText);
   if (text === null) return null;
@@ -267,7 +452,7 @@ export function frameRayThroughPoint(frame: PresentedFrame, worldPoint: THREE.Ve
   const near = new THREE.Vector4(ndcX, ndcY, nearest, 1).applyMatrix4(inverse);
   if (!Number.isFinite(near.w) || Math.abs(near.w) < 1e-12) return null;
   const origin = new THREE.Vector3(near.x / near.w, near.y / near.w, near.z / near.w);
-  if (!Number.isFinite(origin.x) || !Number.isFinite(origin.y) || !Number.isFinite(origin.z)) return null;
+  if (!finite(origin)) return null;
 
   const direction = worldPoint.clone().sub(origin);
   if (!(direction.lengthSq() > 1e-24)) {
@@ -283,11 +468,27 @@ function hiddenOf(item: AnnotationItem, reason: AnnotationHideReason): HiddenAnn
   return Object.freeze({ id: item.id, nodeId: item.nodeId, occurrenceKey: item.occurrenceKey, reason });
 }
 
+/** Whether the nearest visible surface is the anchor's own face/edge/vertex surface after mesh refinement. */
+function isOwnSurface(
+  item: AnnotationItem,
+  evalNodeId: string,
+  hit: SurfaceHit | null,
+  depthDeltaM: number,
+): boolean {
+  if (!hit || depthDeltaM > ANNOTATION_SELF_SURFACE_DEPTH_TOLERANCE_M) return false;
+  if (hit.nodeId !== evalNodeId) return false;
+  const kind = item.entityId ? entityKindAndToken(item.entityId)?.kind : undefined;
+  if (kind === 'face') return hit.entityId !== null && hit.entityId === item.entityId;
+  if (kind === 'edge' || kind === 'vertex') return true;
+  return hit.entityId !== null && item.entityId !== undefined && hit.entityId === item.entityId;
+}
+
 /** Evaluate every annotation for one presented frame.  Pure apart from the live section/occlusion queries it reads. */
 export function evaluateAnnotations(
   annotations: readonly AnnotationItem[],
   frame: PresentedFrame | null,
-  host: Pick<AnnotationLayerHost, 'keepsPoint' | 'nearestVisibleSurface' | 'nodeOccurrence' | 'getSectionClip'>,
+  host: Pick<AnnotationLayerHost, 'keepsPoint' | 'nearestVisibleSurface' | 'nodeOccurrence' | 'getSectionClip'> &
+    Partial<Pick<AnnotationLayerHost, 'nearestVisibleSurfaceHit' | 'modelRevision' | 'nodeIdForOccurrence'>>,
 ): AnnotationSnapshot {
   const clip = host.getSectionClip();
   if (frame === null) {
@@ -314,18 +515,40 @@ export function evaluateAnnotations(
   const visible: VisibleAnnotation[] = [];
   const hidden: HiddenAnnotation[] = [];
   const unavailable = frame.binding === null || (clip !== null && clip.poseRevision > frame.poseRevision);
+  const bindingNow = frame.binding?.bindingId ?? null;
+  const revisionNow = host.modelRevision?.() ?? null;
 
   for (const item of annotations) {
     if (unavailable) {
       hidden.push(hiddenOf(item, 'unavailable'));
       continue;
     }
-    const occurrence = host.nodeOccurrence(item.nodeId);
+    let evalNodeId = item.nodeId;
+    if (item.bindingId !== undefined && item.bindingId !== bindingNow) {
+      // A different binding: never draw an old anchor on new geometry by occurrenceKey alone.
+      const stored = item.modelRevision;
+      if (revisionNow?.status === 'verified' && stored !== undefined) {
+        if (stored !== revisionNow.modelRevision) {
+          hidden.push(hiddenOf(item, 'model-changed'));
+          continue;
+        }
+        const resolved = host.nodeIdForOccurrence?.(item.occurrenceKey) ?? null;
+        if (!resolved) {
+          hidden.push(hiddenOf(item, 'unverified'));
+          continue;
+        }
+        evalNodeId = resolved;
+      } else {
+        hidden.push(hiddenOf(item, 'unverified'));
+        continue;
+      }
+    }
+    const occurrence = host.nodeOccurrence(evalNodeId);
     if (!occurrence || occurrence.occurrenceKey !== item.occurrenceKey) {
       hidden.push(hiddenOf(item, 'missing-node'));
       continue;
     }
-    const h = frameLocalCadToWorld(frame, item.nodeId);
+    const h = frameLocalCadToWorld(frame, evalNodeId);
     if (!h) {
       hidden.push(hiddenOf(item, 'missing-node'));
       continue;
@@ -336,7 +559,7 @@ export function evaluateAnnotations(
       item.localCadPointMm[1] + item.label_offset_local_mm[1],
       item.localCadPointMm[2] + item.label_offset_local_mm[2],
     ).applyMatrix4(h);
-    if (!Number.isFinite(anchorWorld.x) || !Number.isFinite(anchorWorld.y) || !Number.isFinite(anchorWorld.z)) {
+    if (!finite(anchorWorld) || !finite(labelWorld)) {
       hidden.push(hiddenOf(item, 'missing-node'));
       continue;
     }
@@ -346,7 +569,7 @@ export function evaluateAnnotations(
       hidden.push(hiddenOf(item, 'behind-camera'));
       continue;
     }
-    if (!host.keepsPoint(item.nodeId, anchorWorld)) {
+    if (!host.keepsPoint(evalNodeId, anchorWorld)) {
       hidden.push(hiddenOf(item, 'clipped'));
       continue;
     }
@@ -355,23 +578,28 @@ export function evaluateAnnotations(
       hidden.push(hiddenOf(item, 'behind-camera'));
       continue;
     }
-    const surface = host.nearestVisibleSurface(ray);
-    if (!surface) {
-      hidden.push(hiddenOf(item, 'no-surface'));
-      continue;
-    }
+    const surfaceHit: SurfaceHit | null = host.nearestVisibleSurfaceHit
+      ? host.nearestVisibleSurfaceHit(ray)
+      : (() => {
+          const point = host.nearestVisibleSurface(ray);
+          return point ? { point, nodeId: null, entityId: null } : null;
+        })();
     const anchorDepthM = anchorWorld.clone().sub(ray.origin).dot(ray.direction);
-    const surfaceDepthM = surface.clone().sub(ray.origin).dot(ray.direction);
-    if (anchorDepthM - surfaceDepthM > ANNOTATION_SAME_DEPTH_TOLERANCE_M) {
-      hidden.push(hiddenOf(item, 'occluded'));
-      continue;
+    let surfaceDepthM: number | null = null;
+    if (surfaceHit) {
+      surfaceDepthM = surfaceHit.point.clone().sub(ray.origin).dot(ray.direction);
+      const delta = anchorDepthM - surfaceDepthM;
+      if (delta > ANNOTATION_SAME_DEPTH_TOLERANCE_M && !isOwnSurface(item, evalNodeId, surfaceHit, delta)) {
+        hidden.push(hiddenOf(item, 'occluded'));
+        continue;
+      }
     }
     const originCss = frame.viewport.originCss;
     visible.push(Object.freeze({
       id: item.id,
       text: item.text,
       occurrenceKey: item.occurrenceKey,
-      nodeId: item.nodeId,
+      nodeId: evalNodeId,
       ...(item.entityId !== undefined ? { entityId: item.entityId } : {}),
       ...(item.topologyToken !== undefined ? { topologyToken: item.topologyToken } : {}),
       localCadPointMm: item.localCadPointMm,
@@ -384,6 +612,7 @@ export function evaluateAnnotations(
       labelClientCss: Object.freeze([labelClient[0], labelClient[1]] as const),
       anchorDepthM,
       surfaceDepthM,
+      labelBox: layoutAnnotationLabel(item.text, ANNOTATION_STYLE),
     }));
   }
   return Object.freeze({
@@ -396,7 +625,10 @@ export function evaluateAnnotations(
   });
 }
 
-/** The annotations of one viewport and their latest same-frame snapshot. */
+/** The annotations of one viewport and their latest same-frame snapshot.  Annotation changes only mark the pending
+ * list and request one frame; evaluation happens in `onFramePresented` with that frame's poses, camera and the state
+ * the render used, so a snapshot can never mix two frames.  An empty list clears the snapshot at once and publishes
+ * nothing on later frames. */
 export class AnnotationLayer {
   private items: readonly AnnotationItem[] = Object.freeze([]);
   private snapshotValue: AnnotationSnapshot = EMPTY_ANNOTATION_SNAPSHOT;
@@ -407,20 +639,29 @@ export class AnnotationLayer {
   constructor(private readonly host: AnnotationLayerHost) {
     this.unsubscribe = host.onFramePresented((frame) => {
       if (this.disposed) return;
-      this.refresh(frame ?? host.presentedFrame());
+      this.evaluate(frame ?? host.presentedFrame());
     });
   }
 
   setAnnotations(items: readonly AnnotationItem[]): void {
     if (this.disposed) return;
     this.items = Object.freeze([...items]);
-    this.refresh(this.host.presentedFrame());
+    if (this.items.length === 0) {
+      this.clearSnapshot();
+      this.host.requestFrame();
+      return;
+    }
+    this.host.requestFrame();
   }
 
-  /** Re-evaluate with the current state and ask for one more presented frame. */
+  /** Re-evaluate the current list on the next presented frame (e.g. after an edit). */
   rebuild(): void {
     if (this.disposed) return;
-    this.refresh(this.host.presentedFrame());
+    if (this.items.length === 0) {
+      this.clearSnapshot();
+      this.host.requestFrame();
+      return;
+    }
     this.host.requestFrame();
   }
 
@@ -440,8 +681,17 @@ export class AnnotationLayer {
     this.listeners.clear();
   }
 
-  private refresh(frame: PresentedFrame | null): void {
+  private evaluate(frame: PresentedFrame | null): void {
+    if (this.disposed || this.items.length === 0) return;
     this.snapshotValue = evaluateAnnotations(this.items, frame, this.host);
     for (const listener of [...this.listeners]) listener();
+  }
+
+  private clearSnapshot(): void {
+    const prior = this.snapshotValue;
+    this.snapshotValue = EMPTY_ANNOTATION_SNAPSHOT;
+    if (prior.visible.length > 0 || prior.hidden.length > 0 || prior.frame !== null) {
+      for (const listener of [...this.listeners]) listener();
+    }
   }
 }

@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/input";
 import { t } from "@/i18n";
 import type { AnnotationItem } from "@/scene/annotation-layer";
-import type { AnnotationDraft, AnnotationEditing } from "@/lib/useAnnotations";
+import type { AnnotationDraft, AnnotationEditing, AnnotationModelStatus } from "@/lib/useAnnotations";
 
 type Props = {
   annotations: readonly AnnotationItem[];
@@ -22,6 +22,7 @@ type Props = {
   onEdit: (id: string) => void;
   onDelete: (id: string) => void;
   onStop: () => void;
+  statuses?: ReadonlyMap<string, AnnotationModelStatus>;
 };
 
 /** Editing keys stay with the text field; Esc cancels the edit instead of reaching a tool or section shortcut. */
@@ -37,7 +38,7 @@ function inputKeys(event: KeyboardEvent<HTMLTextAreaElement>, cancel: () => void
 export function AnnotationsPanel({
   annotations, active, draft, editing, hint, inputRef,
   onChangeDraft, onSubmitDraft, onCancelDraft, onChangeEdit, onSubmitEdit, onCancelEdit,
-  onEdit, onDelete, onStop,
+  onEdit, onDelete, onStop, statuses,
 }: Props) {
   if (!active && annotations.length === 0 && draft === null && editing === null && hint === null) return null;
   return (
@@ -84,9 +85,18 @@ export function AnnotationsPanel({
       )}
       {annotations.length > 0 && (
         <ul aria-label={t("Annotation list")} className="grid max-h-40 gap-1 overflow-auto">
-          {annotations.map((item) => (
+          {annotations.map((item) => {
+            const status = statuses?.get(item.id);
+            return (
             <li key={item.id} className="flex items-start gap-1">
-              <span className="min-w-0 flex-1 whitespace-pre-wrap break-words text-xs">{item.text}</span>
+              <span className="min-w-0 flex-1 whitespace-pre-wrap break-words text-xs">
+                {item.text}
+                {status && (
+                  <span data-annotation-status={status} className="ml-1 text-[10px] text-muted-foreground">
+                    {status === "model-changed" ? t("Model changed") : t("Pending model check")}
+                  </span>
+                )}
+              </span>
               <Button
                 size="sm"
                 variant="ghost"
@@ -106,7 +116,8 @@ export function AnnotationsPanel({
                 {t("Delete")}
               </Button>
             </li>
-          ))}
+            );
+          })}
         </ul>
       )}
       {active && (
