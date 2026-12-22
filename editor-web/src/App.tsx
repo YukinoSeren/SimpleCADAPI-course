@@ -7,6 +7,8 @@ import { FeatureDialog, type DialogRequest } from "@/components/FeatureDialog";
 import { SelectionBar } from "@/components/SelectionBar";
 import { ExplodeStepsPanel } from "@/components/ExplodeStepsPanel";
 import { MeasurementSelectionPanel } from "@/components/MeasurementSelectionPanel";
+import { SectionHandle } from "@/components/SectionHandle";
+import { SectionPanel, useSectionTool } from "@/components/SectionPanel";
 import { selectionAnchorMm } from "@/lib/selection-anchor";
 import { SketchScene } from "@/components/SketchScene";
 import { CommandBar } from "@/components/CommandBar";
@@ -1746,6 +1748,21 @@ export function App() {
   // explode steps move parts on screen only; the placing, drawing and sketching tools read positions from the screen,
   // so the parts go back while one of them is in use (measurement picks entities, not positions: it keeps its routing)
   const explode = useExplodeSteps(viewRef, previewState, sceneVersion, otherToolActive || placingHole || mode !== "code");
+  const section = useSectionTool(viewRef, {
+    enabled: mode === "code",
+    sceneVersion,
+    notebookPath: currentPath,
+    preferredNodeId: selection[0]?.nodeId ?? null,
+    otherClickToolActive: measurement.active,
+  });
+  useEffect(() => {
+    if (!section.active) return;
+    const onKey = (event: KeyboardEvent) => {
+      section.registration.onKeyDown(event);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [section.active, section.registration]);
   const toggleMeasurement = () => {
     if (measurement.active) {
       measurement.stop();
@@ -1837,24 +1854,60 @@ export function App() {
                   onSketchPick={pickSketch}
                   sketching={sketching}
                 />
-                <div className="absolute left-2 top-2 z-10">
-                  <Button size="sm" variant={measurement.active ? "default" : "outline"}
-                    aria-pressed={measurement.active}
-                    disabled={!measurement.active && (otherToolActive || loading !== null)}
-                    onClick={toggleMeasurement}>
-                    {measurement.active ? t("Exit measurement") : t("Measure")}
-                  </Button>
-                  {measurement.active && (
-                    <MeasurementSelectionPanel
-                      state={measurement.state}
-                      onFilter={measurement.filter}
-                      onHover={measurement.setHover}
-                      onChoose={measurement.choose}
-                      onCancelChoices={measurement.cancelChoices}
-                      onClear={measurement.clear}
-                    />
+                <div className="pointer-events-none absolute left-2 top-2 z-10 flex items-start gap-2">
+                  <div className="pointer-events-auto flex flex-col items-start">
+                    <Button size="sm" variant={measurement.active ? "default" : "outline"}
+                      aria-pressed={measurement.active}
+                      disabled={!measurement.active && (otherToolActive || loading !== null)}
+                      onClick={toggleMeasurement}>
+                      {measurement.active ? t("Exit measurement") : t("Measure")}
+                    </Button>
+                    {measurement.active && (
+                      <MeasurementSelectionPanel
+                        state={measurement.state}
+                        onFilter={measurement.filter}
+                        onHover={measurement.setHover}
+                        onChoose={measurement.choose}
+                        onCancelChoices={measurement.cancelChoices}
+                        onClear={measurement.clear}
+                      />
+                    )}
+                  </div>
+                  {mode === "code" && (
+                    <div className="pointer-events-auto flex flex-col items-start">
+                      <Button
+                        size="sm"
+                        variant={section.active ? "default" : "outline"}
+                        aria-pressed={section.active}
+                        data-testid="section-toggle-btn"
+                        disabled={!section.active && (otherToolActive || loading !== null || section.targets.length === 0)}
+                        onClick={section.toggle}
+                      >
+                        {section.active ? t("Exit section") : t("Section")}
+                      </Button>
+                      {section.active && <SectionPanel controller={section} />}
+                    </div>
                   )}
                 </div>
+                {mode === "code" && section.active && viewRef.current && section.targetNodeId && section.bounds && section.range && section.plane && (
+                  <SectionHandle
+                    view={viewRef.current}
+                    nodeId={section.targetNodeId}
+                    axis={section.axis}
+                    flipped={section.flipped}
+                    offsetMm={section.offsetMm}
+                    plane={section.plane}
+                    bounds={section.bounds}
+                    range={section.range}
+                    hidden={section.hideFrame}
+                    cancelHandleRef={section.cancelHandleRef}
+                    onDragStateChange={section.onHandleDragStateChange}
+                    onDragMove={section.previewOffset}
+                    onDragCommit={section.commitOffset}
+                    onDragCancel={section.onHandleDragCancel}
+                    onWheelStep={section.stepOffset}
+                  />
+                )}
                 {mode === "code" && (
                   <div className="absolute bottom-3 left-1/2 z-10 max-w-[calc(100%-1rem)] -translate-x-1/2">
                     <ExplodeStepsPanel state={explode.state} notice={explode.notice} onRequest={explode.request} />
