@@ -9,18 +9,19 @@
  * poses and the current scene's state):
  * - `frame.binding` must be non-null (the viewport shows the model the page vouches for) and the node must still be
  *   the annotation's instance (`occurrenceKey`), otherwise the annotation is hidden until the next consistent frame.
- * - A rebinding is never trusted by occurrence key alone: with a verified `modelRevision` the instance must resolve
- *   uniquely on the new binding and the revisions must match (a different one marks the note changed); until the
- *   typed revision reaches the page, a unique resolution with the same creation-time `definitionBindingKey` restores
- *   the note, otherwise it is hidden and marked pending verification.
+ * - A rebinding is never trusted by occurrence key alone: it waits for `previewState.gate()` to be open with the
+ *   frame's binding current; with a verified `modelRevision` a different revision marks the note changed, and
+ *   otherwise a unique occurrence resolution with the same creation-time `definitionBindingKey` restores the note.
+ *   Until then it is hidden and marked pending verification.  `resolveAnnotationBinding` is the single decision the
+ *   overlay and the list statuses both use.
  * - The anchor must survive the active section (`keepsPoint`).  Then the sightline compares the anchor with the first
  *   visible model surface (`nearestVisibleSurface`): a surface closer than the anchor by more than
- *   `ANNOTATION_SAME_DEPTH_TOLERANCE_M` (1e-6 m) hides the whole annotation, EXCEPT the anchor's own face/edge/vertex
- *   surface after a mesh refinement, whose perpendicular distance to the hit triangle plane may be up to the coarsest
- *   LOD chord tolerance `LOD_LEVELS[0].linear` (mm; no separate constant).  The exception is limited to the same
- *   instance and the same face (same node for an edge/vertex anchor), never a whole part.  No surface along the ray
- *   means nothing is in front: a valid anchor that passed `keepsPoint` stays visible (outline vertices and edges
- *   included) with `surfaceDepthM: null`.
+ *   `ANNOTATION_SAME_DEPTH_TOLERANCE_M` (1e-6 m) hides the whole annotation.  For that sightline only, a face or edge
+ *   anchor is first put back onto the same entity's current mesh (`snapAnchorToMesh`: nearest triangle of the same
+ *   face or nearest segment of the same edge polyline, within `LOD_LEVELS[0].linear`), so a finer tessellation does not
+ *   hide its own anchor; the saved local anchor and the displayed point never move, vertex anchors need no snapping,
+ *   and there is no same-node/whole-part exemption.  No surface along the ray means nothing is in front: a valid anchor
+ *   that passed `keepsPoint` stays visible (outline vertices and edges included) with `surfaceDepthM: null`.
  *
  * The snapshot carries the frame identity (E-05), the section target/revision/poseRevision it was evaluated under, the
  * visible annotations with client CSS pixels and canvas-local CSS pixels for the anchor and label, the frozen label
@@ -33,7 +34,6 @@ import * as THREE from 'three';
 
 import type { InspectionHit } from '../lib/inspection-contracts';
 import { entityKindAndToken } from './inspection-hit';
-import { LOD_LEVELS } from './lod';
 import { frameIdentity, frameLocalCadToWorld, frameWorldToClientCss, type FrameIdentity, type PresentedFrame } from './presented-frame';
 import { ANNOTATION_SAME_DEPTH_TOLERANCE_M } from './section-pick';
 import type { SectionClipState } from './section-clip';
@@ -286,8 +286,8 @@ export type VisibleAnnotation = {
   /** Client CSS pixels from the frame's viewport origin. */
   readonly anchorClientCss: readonly [number, number];
   readonly labelClientCss: readonly [number, number];
-  /** Depth along the frame's view ray to the anchor and to the nearest visible surface (metres); null: no surface
-   * in front (no occluder). */
+  /** Depth along the occlusion sightline ray to the anchor (the snapped mesh point for a face/edge anchor) and to
+   * the nearest visible surface (metres); null: no surface in front (no occluder). */
   readonly anchorDepthM: number;
   readonly surfaceDepthM: number | null;
   /** Frozen label box: wrapped lines, width/height, padding, line height and font in CSS pixels. */
@@ -318,14 +318,6 @@ export const EMPTY_ANNOTATION_SNAPSHOT: AnnotationSnapshot = Object.freeze({
   style: ANNOTATION_STYLE,
 });
 
-export type SurfaceHit = {
-  readonly point: THREE.Vector3;
-  readonly nodeId: string | null;
-  readonly entityId: string | null;
-  /** World-space normal of the hit triangle plane (for the own-surface chord-distance check). */
-  readonly normal?: THREE.Vector3 | null;
-};
-
 export type ModelRevisionInfo = {
   readonly status: 'verified' | 'unverifiable';
   readonly modelRevision: string | null;
@@ -336,10 +328,18 @@ export type AnnotationLayerHost = {
   presentedFrame(): PresentedFrame | null;
   keepsPoint(nodeId: string, worldPoint: THREE.Vector3): boolean;
   nearestVisibleSurface(ray: THREE.Ray): THREE.Vector3 | null;
-  /** Nearest visible surface with its instance/face identity (for the own-surface chord allowance). */
-  nearestVisibleSurfaceHit?(ray: THREE.Ray): SurfaceHit | null;
   /** Called once per annotation evaluation before the per-annotation queries (cache meshes/world matrices). */
   prepareSurfaceQueries?(): void;
+  /** Nearest point on the same entity's current mesh for the occlusion sightline only (cached per geometry/list). */
+  snapAnchorToMesh?(
+    nodeId: string,
+    anchorLocalCadMm: AnnotationVec3Mm,
+    entityId: string | undefined,
+    kind: 'face' | 'edge',
+  ): AnnotationVec3Mm;
+  /** Whether a rebind may restore notes for the frame whose binding is `frameBindingId`: previewState.gate() is open,
+   * its binding is the frame's, and the viewport's current binding is the frame's too. */
+  restoreGate?(frameBindingId: string | null): boolean;
   getSectionClip(): Pick<SectionClipState, 'nodeId' | 'revision' | 'poseRevision'> | null;
   nodeOccurrence(nodeId: string): { readonly occurrenceKey: string; readonly definitionBindingKey: string } | null;
   /** The node on screen that uniquely owns `occurrenceKey`, or null (none / ambiguous). */
@@ -349,6 +349,47 @@ export type AnnotationLayerHost = {
   onFramePresented(listener: (frame: PresentedFrame) => void): () => void;
   requestFrame(): void;
 };
+
+/** The shared binding decision for one annotation (overlay visibility and list status both call this). */
+export type AnnotationBindingContext = {
+  readonly bindingId: string | null;
+  readonly gateAllowed: boolean;
+  readonly revision: ModelRevisionInfo | null;
+  nodeOccurrence(nodeId: string): { readonly occurrenceKey: string; readonly definitionBindingKey: string } | null;
+  nodeIdForOccurrence?(occurrenceKey: string): string | null;
+};
+
+export type AnnotationBindingResolution =
+  | { readonly status: 'current'; readonly nodeId: string }
+  | { readonly status: 'restored'; readonly nodeId: string }
+  | { readonly status: 'model-changed' }
+  | { readonly status: 'unverified' };
+
+/** Resolve which live node an annotation draws on, or why it must stay hidden.  A different binding is never trusted
+ * by occurrence key alone: it waits for the gate (`gateAllowed`) and a matching frame binding, then resolves the
+ * occurrence uniquely and requires both definitionBindingKeys to be present and equal.  A verified revision conflict
+ * has priority and marks the note model-changed; until E-02b's typed revision is wired, the definition key is the
+ * transition rule. */
+export function resolveAnnotationBinding(
+  item: Pick<AnnotationItem, 'bindingId' | 'nodeId' | 'occurrenceKey' | 'definitionBindingKey' | 'modelRevision'>,
+  context: AnnotationBindingContext,
+): AnnotationBindingResolution {
+  if (item.bindingId === undefined || item.bindingId === context.bindingId) {
+    return Object.freeze({ status: 'current', nodeId: item.nodeId });
+  }
+  const stored = item.modelRevision;
+  if (context.revision?.status === 'verified' && stored !== undefined && stored !== context.revision.modelRevision) {
+    return Object.freeze({ status: 'model-changed' });
+  }
+  if (!context.gateAllowed) return Object.freeze({ status: 'unverified' });
+  const resolved = context.nodeIdForOccurrence?.(item.occurrenceKey) ?? null;
+  const occurrence = resolved ? context.nodeOccurrence(resolved) : null;
+  if (!resolved || !occurrence || occurrence.occurrenceKey !== item.occurrenceKey
+    || item.definitionBindingKey === undefined || occurrence.definitionBindingKey !== item.definitionBindingKey) {
+    return Object.freeze({ status: 'unverified' });
+  }
+  return Object.freeze({ status: 'restored', nodeId: resolved });
+}
 
 const FALLBACK_LABEL_OFFSET: AnnotationVec3Mm = Object.freeze([6, 6, 0]);
 const tuple = (v: THREE.Vector3): AnnotationVec3Mm => Object.freeze([v.x, v.y, v.z] as const);
@@ -503,26 +544,6 @@ function hiddenOf(item: AnnotationItem, reason: AnnotationHideReason): HiddenAnn
   return Object.freeze({ id: item.id, nodeId: item.nodeId, occurrenceKey: item.occurrenceKey, reason });
 }
 
-/** Whether the nearest visible surface is the anchor's own face/edge/vertex surface after mesh refinement.
- * Compares the anchor's perpendicular distance to the hit triangle plane with the coarsest mesh tolerance
- * (`LOD_LEVELS[0].linear`, mm -> m); only the same instance and face (same node for an edge/vertex anchor) qualify. */
-function isOwnSurface(item: AnnotationItem, evalNodeId: string, hit: SurfaceHit | null, anchorWorld: THREE.Vector3): boolean {
-  if (!hit || !hit.normal) return false;
-  if (hit.nodeId !== evalNodeId) return false;
-  const kind = item.entityId ? entityKindAndToken(item.entityId)?.kind : undefined;
-  const sameSurface = kind === 'face'
-    ? hit.entityId !== null && hit.entityId === item.entityId
-    : kind === 'edge' || kind === 'vertex'
-      ? true
-      : hit.entityId !== null && item.entityId !== undefined && hit.entityId === item.entityId;
-  if (!sameSurface) return false;
-  const dx = anchorWorld.x - hit.point.x;
-  const dy = anchorWorld.y - hit.point.y;
-  const dz = anchorWorld.z - hit.point.z;
-  const perpendicular = Math.abs(dx * hit.normal.x + dy * hit.normal.y + dz * hit.normal.z);
-  return perpendicular <= LOD_LEVELS[0].linear / 1000 + 1e-12;
-}
-
 /** One frozen label layout per annotation item: computed once (Canvas2D measureText in the browser), reused across
  * frames, and recomputed automatically when an edit replaces the item (new object). */
 const labelLayoutCache = new WeakMap<AnnotationItem, AnnotationLabelLayout>();
@@ -540,7 +561,7 @@ export function evaluateAnnotations(
   annotations: readonly AnnotationItem[],
   frame: PresentedFrame | null,
   host: Pick<AnnotationLayerHost, 'keepsPoint' | 'nearestVisibleSurface' | 'nodeOccurrence' | 'getSectionClip'> &
-    Partial<Pick<AnnotationLayerHost, 'nearestVisibleSurfaceHit' | 'prepareSurfaceQueries' | 'modelRevision' | 'nodeIdForOccurrence'>>,
+    Partial<Pick<AnnotationLayerHost, 'prepareSurfaceQueries' | 'snapAnchorToMesh' | 'restoreGate' | 'modelRevision' | 'nodeIdForOccurrence'>>,
 ): AnnotationSnapshot {
   const clip = host.getSectionClip();
   if (frame === null) {
@@ -568,6 +589,7 @@ export function evaluateAnnotations(
   const hidden: HiddenAnnotation[] = [];
   const unavailable = frame.binding === null || (clip !== null && clip.poseRevision > frame.poseRevision);
   const bindingNow = frame.binding?.bindingId ?? null;
+  const gateAllowed = host.restoreGate?.(bindingNow) ?? false;
   const revisionNow = host.modelRevision?.() ?? null;
   host.prepareSurfaceQueries?.();
 
@@ -576,36 +598,18 @@ export function evaluateAnnotations(
       hidden.push(hiddenOf(item, 'unavailable'));
       continue;
     }
-    let evalNodeId = item.nodeId;
-    if (item.bindingId !== undefined && item.bindingId !== bindingNow) {
-      // A different binding: never draw an old anchor on new geometry by occurrenceKey alone.  With a verified
-      // revision both sides are compared; without it (E-02b not wired into the page yet) the creation-time
-      // definitionBindingKey is the safe transition: equal means the part geometry and tessellation tolerance are
-      // the same, so a uniquely resolved instance may show its local anchors again.
-      const stored = item.modelRevision;
-      if (revisionNow?.status === 'verified' && stored !== undefined) {
-        if (stored !== revisionNow.modelRevision) {
-          hidden.push(hiddenOf(item, 'model-changed'));
-          continue;
-        }
-        const resolved = host.nodeIdForOccurrence?.(item.occurrenceKey) ?? null;
-        const occurrence = resolved ? host.nodeOccurrence(resolved) : null;
-        if (!resolved || !occurrence || occurrence.occurrenceKey !== item.occurrenceKey) {
-          hidden.push(hiddenOf(item, 'unverified'));
-          continue;
-        }
-        evalNodeId = resolved;
-      } else {
-        const resolved = host.nodeIdForOccurrence?.(item.occurrenceKey) ?? null;
-        const occurrence = resolved ? host.nodeOccurrence(resolved) : null;
-        if (!resolved || !occurrence || occurrence.occurrenceKey !== item.occurrenceKey
-          || item.definitionBindingKey === undefined || occurrence.definitionBindingKey !== item.definitionBindingKey) {
-          hidden.push(hiddenOf(item, 'unverified'));
-          continue;
-        }
-        evalNodeId = resolved;
-      }
+    const binding = resolveAnnotationBinding(item, {
+      bindingId: bindingNow,
+      gateAllowed,
+      revision: revisionNow,
+      nodeOccurrence: (nodeId) => host.nodeOccurrence(nodeId),
+      ...(host.nodeIdForOccurrence ? { nodeIdForOccurrence: host.nodeIdForOccurrence } : {}),
+    });
+    if (binding.status === 'model-changed' || binding.status === 'unverified') {
+      hidden.push(hiddenOf(item, binding.status));
+      continue;
     }
+    const evalNodeId = binding.nodeId;
     const occurrence = host.nodeOccurrence(evalNodeId);
     if (!occurrence || occurrence.occurrenceKey !== item.occurrenceKey) {
       hidden.push(hiddenOf(item, 'missing-node'));
@@ -636,23 +640,31 @@ export function evaluateAnnotations(
       hidden.push(hiddenOf(item, 'clipped'));
       continue;
     }
-    const ray = frameRayThroughPoint(frame, anchorWorld);
-    if (!ray) {
+    const anchorRay = frameRayThroughPoint(frame, anchorWorld);
+    if (!anchorRay) {
       hidden.push(hiddenOf(item, 'behind-camera'));
       continue;
     }
-    const surfaceHit: SurfaceHit | null = host.nearestVisibleSurfaceHit
-      ? host.nearestVisibleSurfaceHit(ray)
-      : (() => {
-          const point = host.nearestVisibleSurface(ray);
-          return point ? { point, nodeId: null, entityId: null } : null;
-        })();
-    const anchorDepthM = anchorWorld.clone().sub(ray.origin).dot(ray.direction);
+    const kind = item.entityId ? entityKindAndToken(item.entityId)?.kind : undefined;
+    let occlusionWorld = anchorWorld;
+    let ray = anchorRay;
+    if (item.entityId !== undefined && (kind === 'face' || kind === 'edge')) {
+      const snapped = host.snapAnchorToMesh?.(evalNodeId, item.localCadPointMm, item.entityId, kind);
+      if (snapped && snapped !== item.localCadPointMm && finiteVec(snapped)) {
+        const candidateWorld = new THREE.Vector3(snapped[0], snapped[1], snapped[2]).applyMatrix4(h);
+        const candidateRay = finite(candidateWorld) ? frameRayThroughPoint(frame, candidateWorld) : null;
+        if (candidateRay) {
+          occlusionWorld = candidateWorld;
+          ray = candidateRay;
+        }
+      }
+    }
+    const anchorDepthM = occlusionWorld.clone().sub(ray.origin).dot(ray.direction);
+    const surface = host.nearestVisibleSurface(ray);
     let surfaceDepthM: number | null = null;
-    if (surfaceHit) {
-      surfaceDepthM = surfaceHit.point.clone().sub(ray.origin).dot(ray.direction);
-      const delta = anchorDepthM - surfaceDepthM;
-      if (delta > ANNOTATION_SAME_DEPTH_TOLERANCE_M && !isOwnSurface(item, evalNodeId, surfaceHit, anchorWorld)) {
+    if (surface) {
+      surfaceDepthM = surface.clone().sub(ray.origin).dot(ray.direction);
+      if (anchorDepthM - surfaceDepthM > ANNOTATION_SAME_DEPTH_TOLERANCE_M) {
         hidden.push(hiddenOf(item, 'occluded'));
         continue;
       }

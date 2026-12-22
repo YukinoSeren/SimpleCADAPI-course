@@ -17,6 +17,7 @@ import type { PresentedFrame } from "@/scene/presented-frame";
 import {
   createAnnotationItem,
   hitStillCurrent,
+  resolveAnnotationBinding,
   withAnnotationText,
   type AnnotationItem,
 } from "@/scene/annotation-layer";
@@ -209,27 +210,53 @@ export function useAnnotations(
     return wasActive;
   }, []);
 
-  // Model identity for the panel: after a rebinding an old note is marked on the card only when it cannot be
-  // restored through its creation-time definitionBindingKey (same part geometry/tessellation tolerance, resolved
-  // occurrence).  The binding id changes only with publish attempts, not with frames or camera moves.
+  // Model identity for the panel: the same shared binding rule as the overlay decides whether an old note is restored
+  // after a rebinding (gate open, unique occurrence, equal definitionBindingKeys) or marked on its card.  The binding
+  // id and gate change only with publish attempts, not with frames or camera moves.
   const subscribeState = useCallback((listener: () => void) => previewState.subscribe(listener), [previewState]);
   const bindingId = useSyncExternalStore(subscribeState, () => previewState.state?.bindingId ?? null);
+  const gateAllowed = useSyncExternalStore(subscribeState, () => {
+    const gate = previewState.gate();
+    const current = previewState.state?.bindingId ?? null;
+    return gate.allowed && current !== null && gate.state.bindingId === current;
+  });
+  // A model reload or rebinding makes an open draft's hit stale: discard the old hit/draft.
+  useEffect(() => {
+    const current = draftRef.current;
+    const view = viewRef.current;
+    if (!current || !view) return;
+    if (!hitStillCurrent(current.hit, {
+      isHitCurrent: (hit) => view.isHitCurrent(hit),
+      currentBindingId: view.engine.currentBindingId,
+    })) {
+      setDraft(null);
+      setHint(t("Click a model surface to add an annotation."));
+    }
+  }, [bindingId, gateAllowed, sceneVersion, viewRef]);
+
   const [statuses, setStatuses] = useState<ReadonlyMap<string, AnnotationModelStatus>>(() => new Map());
   useEffect(() => {
     const view = viewRef.current;
     const next = new Map<string, AnnotationModelStatus>();
     for (const item of annotations) {
       if (item.bindingId === undefined || item.bindingId === bindingId) continue;
-      const resolved = view?.nodeIdForOccurrence(item.occurrenceKey) ?? null;
-      const occurrence = resolved ? view?.engine.nodeOccurrence(resolved) ?? null : null;
-      const restored = occurrence !== null
-        && occurrence.occurrenceKey === item.occurrenceKey
-        && item.definitionBindingKey !== undefined
-        && occurrence.definitionBindingKey === item.definitionBindingKey;
-      if (!restored) next.set(item.id, 'unverified');
+      const resolution = resolveAnnotationBinding(item, {
+        bindingId,
+        gateAllowed,
+        revision: null,
+        nodeOccurrence: (nodeId) => view?.engine.nodeOccurrence(nodeId) ?? null,
+        ...(view ? { nodeIdForOccurrence: (occurrenceKey: string) => view.nodeIdForOccurrence(occurrenceKey) } : {}),
+      });
+      if (resolution.status === 'model-changed' || resolution.status === 'unverified') next.set(item.id, resolution.status);
     }
     setStatuses(next);
-  }, [annotations, bindingId, sceneVersion, viewRef]);
+  }, [annotations, bindingId, gateAllowed, sceneVersion, viewRef]);
+
+  // A pending → ready binding or a gate change is external state: render one frame so the layer re-evaluates the
+  // restored notes under the new gate/frame binding (and hides them again if the gate closes).
+  useEffect(() => {
+    if (annotationsRef.current.length > 0) viewRef.current?.rebuildAnnotations();
+  }, [bindingId, gateAllowed, sceneVersion, viewRef]);
 
   return {
     annotations,

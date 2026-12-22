@@ -3,6 +3,8 @@ import { describe, expect, it, vi } from 'vitest';
 
 import type { InspectionHit } from '../lib/inspection-contracts';
 import { applyOrthographic } from './camera-projection';
+import { cadPointToGltf } from './cad-three';
+import { snapAnchorToEntityMesh } from './annotation-snap';
 import { displayMatrix, type Vec3Mm } from './explode-pose';
 import { frameIdentity, frameLocalCadToWorld, frameWorldToClientCss, type PresentedFrame } from './presented-frame';
 import {
@@ -15,11 +17,12 @@ import {
   frameRayThroughPoint,
   hitStillCurrent,
   layoutAnnotationLabel,
+  resolveAnnotationBinding,
   withAnnotationText,
   type AnnotationItem,
   type AnnotationLayerHost,
-  type SurfaceHit,
 } from './annotation-layer';
+import type { EntitySidecar } from './scene2';
 
 const NODE = 'node/pair/lid';
 const OCCURRENCE = 'occ/pair/lid';
@@ -127,25 +130,25 @@ function host(options: {
   keeps?: boolean;
   occurrence?: string | null;
   surface?: (ray: THREE.Ray) => THREE.Vector3 | null;
-  hit?: (ray: THREE.Ray) => SurfaceHit | null;
   clip?: { nodeId: string; revision: number; poseRevision: number } | null;
   revision?: { status: 'verified' | 'unverifiable'; modelRevision: string | null } | null;
   resolve?: (occurrenceKey: string) => string | null;
-}): Pick<AnnotationLayerHost, 'keepsPoint' | 'nearestVisibleSurface' | 'nodeOccurrence' | 'getSectionClip'> &
-  Partial<Pick<AnnotationLayerHost, 'nearestVisibleSurfaceHit' | 'modelRevision' | 'nodeIdForOccurrence'>> {
-  const hitFn = options.hit ?? (options.surface
-    ? (ray: THREE.Ray) => {
-        const point = options.surface!(ray);
-        return point ? { point, nodeId: null, entityId: null } : null;
-      }
-    : null);
+  definitionBindingKey?: string;
+  restoreAllowed?: boolean;
+  restoreGate?: (frameBindingId: string | null) => boolean;
+  snap?: AnnotationLayerHost['snapAnchorToMesh'];
+}): Pick<AnnotationLayerHost, 'keepsPoint' | 'nearestVisibleSurface' | 'nodeOccurrence' | 'getSectionClip' | 'restoreGate'> &
+  Partial<Pick<AnnotationLayerHost, 'modelRevision' | 'nodeIdForOccurrence' | 'prepareSurfaceQueries' | 'snapAnchorToMesh'>> {
   return {
     keepsPoint: () => options.keeps ?? true,
-    nearestVisibleSurface: (ray) => (options.surface ? options.surface(ray) : hitFn?.(ray)?.point ?? null),
-    ...(hitFn ? { nearestVisibleSurfaceHit: hitFn } : {}),
+    nearestVisibleSurface: (ray) => options.surface?.(ray) ?? null,
+    restoreGate: options.restoreGate ?? (() => options.restoreAllowed === true),
+    ...(options.snap ? { snapAnchorToMesh: options.snap } : {}),
     ...(options.revision !== undefined ? { modelRevision: () => options.revision ?? null } : {}),
     ...(options.resolve ? { nodeIdForOccurrence: options.resolve } : {}),
-    nodeOccurrence: () => (options.occurrence === null ? null : { occurrenceKey: options.occurrence ?? OCCURRENCE, definitionBindingKey: 'def/cube@k' }),
+    nodeOccurrence: () => (options.occurrence === null
+      ? null
+      : { occurrenceKey: options.occurrence ?? OCCURRENCE, definitionBindingKey: options.definitionBindingKey ?? 'def/cube@k' }),
     getSectionClip: () => options.clip ?? null,
   };
 }
@@ -163,6 +166,7 @@ describe('annotation creation and text', () => {
     expect(created.text).toBe('检查此孔');
     expect(created.nodeId).toBe(NODE);
     expect(created.occurrenceKey).toBe(OCCURRENCE);
+    expect(created.definitionBindingKey).toBe('def/cube@k');
     expect(created.entityId).toBe('entity/cube/face/f-3');
     expect(created.topologyToken).toBe('f-3');
     expect(created.bindingId).toBe('server-a:1.1.1');
@@ -223,6 +227,37 @@ describe('annotation creation and text', () => {
     expect(box.heightPx).toBe(box.lines.length * box.lineHeightPx + 2 * (box.paddingYPx + box.borderPx));
   });
 
+  it('measures label widths with Canvas2D measureText (wide glyphs) and falls back to an estimate without a canvas', () => {
+    const estimate = layoutAnnotationLabel('WWWWWWWWWW', ANNOTATION_STYLE);
+    expect(estimate.widthPx).toBeLessThanOrEqual(224);
+    const fonts: string[] = [];
+    const context = {
+      font: '',
+      measureText: (text: string) => {
+        fonts.push(text);
+        return { width: Array.from(text).length * 10.8 };
+      },
+    };
+    const originalDocument = (globalThis as { document?: unknown }).document;
+    (globalThis as { document?: unknown }).document = {
+      createElement: () => ({ getContext: () => context }),
+    };
+    try {
+      const measured = layoutAnnotationLabel('WWWWWWWWWW', ANNOTATION_STYLE);
+      expect(measured.lines).toEqual(['WWWWWWWWWW']);
+      expect(measured.widthPx).toBe(Math.ceil(108 + 2 * (measured.paddingXPx + measured.borderPx)));
+      expect(measured.widthPx).toBeGreaterThan(estimate.widthPx);
+      expect(context.font).toContain('12px');
+      expect(fonts.length).toBeGreaterThan(0);
+      const wrapped = layoutAnnotationLabel('W'.repeat(30), ANNOTATION_STYLE);
+      expect(wrapped.lines.length).toBeGreaterThan(1);
+      expect(wrapped.widthPx).toBeLessThanOrEqual(224);
+    } finally {
+      if (originalDocument === undefined) delete (globalThis as { document?: unknown }).document;
+      else (globalThis as { document?: unknown }).document = originalDocument;
+    }
+  });
+
   it('computes the label offset from the click frame, not from a later camera before saving', () => {
     const clickFrame = makeFrame({ cameraPosition: new THREE.Vector3(0, 0, 1) });
     const laterFrame = makeFrame({ cameraPosition: new THREE.Vector3(0.6, 0.4, 0.9) });
@@ -232,9 +267,9 @@ describe('annotation creation and text', () => {
     // The saved local offset is re-applied through whichever pose/camera is current later.
     const snapshot = evaluateAnnotations([fromClick], laterFrame, host({
       frame: laterFrame,
-      hit: (ray) => {
+      surface: () => {
         const h = frameLocalCadToWorld(laterFrame, NODE)!;
-        return { point: new THREE.Vector3(...fromClick.localCadPointMm).applyMatrix4(h), nodeId: NODE, entityId: fromClick.entityId ?? null };
+        return new THREE.Vector3(...fromClick.localCadPointMm).applyMatrix4(h);
       },
     }));
     expect(snapshot.visible).toHaveLength(1);
@@ -307,6 +342,32 @@ describe('same-frame visibility', () => {
     },
   );
 
+  it('freezes one label layout per annotation item and recomputes it when the text is edited', () => {
+    const frame = makeFrame();
+    const created = item([0, 0, 0], 'short');
+    const first = evaluateAnnotations([created], frame, host({ frame, surface: () => new THREE.Vector3(0, 0, 0) }));
+    const second = evaluateAnnotations([created], frame, host({ frame, surface: () => new THREE.Vector3(0, 0, 0) }));
+    expect(first.visible[0].labelBox).toBe(second.visible[0].labelBox);
+    expect(Object.isFrozen(first.visible[0].labelBox)).toBe(true);
+    const edited = withAnnotationText(created, 'a much longer annotation text that wraps')!;
+    const third = evaluateAnnotations([edited], frame, host({ frame, surface: () => new THREE.Vector3(0, 0, 0) }));
+    expect(third.visible[0].labelBox).not.toBe(first.visible[0].labelBox);
+    expect(third.visible[0].labelBox.lines.join(' ')).toContain('longer annotation');
+  });
+
+  it('prepares the surface query meshes once per evaluation for every annotation', () => {
+    const frame = makeFrame();
+    const first = item([0, 0, 0]);
+    const second = { ...first, id: 'a2' };
+    const prepareSurfaceQueries = vi.fn();
+    const snapshot = evaluateAnnotations([first, second], frame, {
+      ...host({ frame, surface: () => new THREE.Vector3(0, 0, 0) }),
+      prepareSurfaceQueries,
+    });
+    expect(snapshot.visible).toHaveLength(2);
+    expect(prepareSurfaceQueries).toHaveBeenCalledTimes(1);
+  });
+
   it('keeps a valid anchor with no surface in front visible (outline vertices and edges)', () => {
     const frame = makeFrame();
     const created = item([0, 0, 0]);
@@ -316,25 +377,107 @@ describe('same-frame visibility', () => {
     expect(snapshot.visible[0].surfaceDepthM).toBeNull();
   });
 
-  it('allows only the anchor\'s own face (or same node for an edge/vertex) the refinement chord allowance', () => {
+  it('snaps face and edge anchors onto their own current mesh for the sightline only (large-radius refinement)', () => {
     const frame = makeFrame();
     const created = item([0, 0, 0]);
-    const anchor = new THREE.Vector3(0, 0, 0);
-    const deltaHit = (delta: number, nodeId: string, entityId: string | null) => (ray: THREE.Ray): SurfaceHit => ({
-      point: anchor.clone().addScaledVector(ray.direction, -delta),
-      nodeId,
-      entityId,
+    const snap = vi.fn((nodeId: string, _local: Vec3Mm, entityId: string | undefined, kind: 'face' | 'edge'): Vec3Mm => {
+      void nodeId; void entityId; void kind;
+      // R400 refinement moved the current triangle 0.339 mm toward the camera; the anchor snaps onto it.
+      return [0, 0, 0.339];
     });
-    const visible = (hit: (ray: THREE.Ray) => SurfaceHit) =>
-      evaluateAnnotations([created], frame, host({ frame, hit })).visible.length;
-    expect(visible(deltaHit(99e-6, NODE, 'entity/cube/face/f-3'))).toBe(1);
-    expect(visible(deltaHit(3e-4, NODE, 'entity/cube/face/f-3'))).toBe(0);
-    expect(visible(deltaHit(50e-6, NODE, 'entity/cube/face/f-4'))).toBe(0);
-    expect(visible(deltaHit(50e-6, 'node/pair/base', 'entity/cube/face/f-3'))).toBe(0);
+    const shifted = new THREE.Vector3(0, 0, 0.000339);
+    // The saved anchor is at the origin; the refined surface is 0.339 mm closer, far beyond the strict 1e-6 m bound.
+    expect(evaluateAnnotations([created], frame, host({ frame, surface: () => shifted.clone() })).hidden[0].reason).toBe('occluded');
+    const visible = evaluateAnnotations([created], frame, host({ frame, snap, surface: () => shifted.clone() }));
+    expect(visible.hidden).toEqual([]);
+    expect(visible.visible).toHaveLength(1);
+    expect(snap).toHaveBeenCalledWith(NODE, created.localCadPointMm, 'entity/cube/face/f-3', 'face');
+    // The displayed and saved anchors stay at the original local point; only the occlusion sightline uses the snap.
+    expect(visible.visible[0].localCadPointMm).toEqual([0, 0, 0]);
+    expect(visible.visible[0].anchorWorldM).toEqual([0, 0, 0]);
+    expect(visible.visible[0].anchorDepthM - visible.visible[0].surfaceDepthM!).toBeCloseTo(0, 12);
 
     const edgeHit = makeHit([0, 0, 0], [0, 0, 0], { kind: 'edge', entityId: 'entity/cube/edge/e-5', topologyToken: 'e-5' });
     const edge = createAnnotationItem(edgeHit, 'edge', 'edge note', frame)!;
-    expect(evaluateAnnotations([edge], frame, host({ frame, hit: deltaHit(50e-6, NODE, 'entity/cube/face/f-3') })).visible).toHaveLength(1);
+    const edgeVisible = evaluateAnnotations([edge], frame, host({ frame, snap, surface: () => shifted.clone() }));
+    expect(edgeVisible.visible).toHaveLength(1);
+    expect(snap).toHaveBeenLastCalledWith(NODE, edge.localCadPointMm, 'entity/cube/edge/e-5', 'edge');
+
+    // A vertex is the same point at every level: no snap query is made and the strict comparison still applies.
+    const vertexHit = makeHit([0, 0, 0], [0, 0, 0], { kind: 'vertex', entityId: 'entity/cube/vertex/v-1', topologyToken: 'v-1' });
+    const vertex = createAnnotationItem(vertexHit, 'vertex', 'vertex note', frame)!;
+    snap.mockClear();
+    const vertexHidden = evaluateAnnotations([vertex], frame, host({ frame, snap, surface: () => shifted.clone() }));
+    expect(snap).not.toHaveBeenCalled();
+    expect(vertexHidden.hidden[0].reason).toBe('occluded');
+  });
+
+  it('pulls a coarse-mesh face anchor onto the refined triangle plane (0.339 mm) and keeps the strict 1e-6 m check', () => {
+    const frame = makeFrame();
+    const created = item([0, 0, 0]);
+    const mesh = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshBasicMaterial());
+    const corners: Vec3Mm[] = [[-10, -10, 0.339], [10, -10, 0.339], [-10, 10, 0.339]];
+    const values: number[] = [];
+    for (const corner of corners) values.push(...cadPointToGltf(corner).toArray());
+    mesh.geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(values), 3));
+    mesh.geometry.setIndex([0, 1, 2]);
+    mesh.name = 'cad-faces';
+    const node = new THREE.Group();
+    node.add(mesh);
+    node.updateMatrixWorld(true);
+    const sidecar: EntitySidecar = {
+      schema_version: '2.0', definition_id: 'cube', geometry_asset_id: '', edge_asset_id: '', entities: [],
+      face_groups: [{ entity_id: 'entity/cube/face/f-3', first_index: 0, index_count: 3 }], edge_groups: [],
+    };
+    const h = frameLocalCadToWorld(frame, NODE)!;
+    const refined = new THREE.Vector3(0, 0, 0.339).applyMatrix4(h);
+    expect(refined.x).toBeCloseTo(0, 12);
+    expect(refined.y).toBeCloseTo(0, 12);
+    expect(refined.z).toBeCloseTo(0.000339, 9);
+    // The refined triangle is now 0.339 mm closer to the camera than the saved coarse anchor.
+    const surface = (ray: THREE.Ray): THREE.Vector3 | null => {
+      if (Math.abs(ray.direction.z) < 1e-12) return null;
+      const t = (refined.z - ray.origin.z) / ray.direction.z;
+      return t >= 0 ? ray.origin.clone().addScaledVector(ray.direction, t) : null;
+    };
+    expect(evaluateAnnotations([created], frame, host({ frame, surface })).hidden[0].reason).toBe('occluded');
+    const snap: NonNullable<AnnotationLayerHost['snapAnchorToMesh']> = (nodeId, anchorLocalCadMm, entityId, kind) =>
+      snapAnchorToEntityMesh({
+        nodeObject: node, nodeId, sidecar, kind, entityId: entityId ?? '', anchorLocalCadMm,
+      });
+    const visible = evaluateAnnotations([created], frame, host({ frame, surface, snap }));
+    expect(visible.hidden).toEqual([]);
+    expect(visible.visible).toHaveLength(1);
+    expect(visible.visible[0].localCadPointMm).toEqual([0, 0, 0]);
+    expect(visible.visible[0].anchorWorldM).toEqual([0, 0, 0]);
+  });
+
+  it('hides a face anchor past the silhouette even on the same entity (small cylinder, no same-node exemption)', () => {
+    const frame = makeFrame();
+    const created = item([0, 0, 0]);
+    const anchor = new THREE.Vector3(0, 0, 0);
+    const closer = (deltaM: number) => (ray: THREE.Ray) => anchor.clone().addScaledVector(ray.direction, -deltaM);
+    const visible = (deltaM: number, snap?: AnnotationLayerHost['snapAnchorToMesh']) =>
+      evaluateAnnotations([created], frame, host({ frame, surface: closer(deltaM), snap })).visible.length;
+    // R1 cylinder rotated 5 degrees past the silhouette: a nearer facet of the same part hides the anchor by > 1e-6 m.
+    expect(visible(5e-5)).toBe(0);
+    expect(visible(3e-4)).toBe(0);
+    expect(visible(0.5e-6)).toBe(1);
+    // Snapping stays on the same face/polyline and never weakens the strict comparison for a real occluder.
+    expect(visible(3e-4, () => [0, 0, 0])).toBe(0);
+  });
+
+  it('hides back-face vertices and edges of a thin plate (no whole-node exemption)', () => {
+    const frame = makeFrame();
+    const anchor = new THREE.Vector3(0, 0, 0);
+    const topPlate = (ray: THREE.Ray) => anchor.clone().addScaledVector(ray.direction, -3e-4); // 0.3 mm plate thickness
+    const vertexHit = makeHit([0, 0, 0], [0, 0, 0], { kind: 'vertex', entityId: 'entity/cube/vertex/v-bottom', topologyToken: 'v-bottom' });
+    const edgeHit = makeHit([0, 0, 0], [0, 0, 0], { kind: 'edge', entityId: 'entity/cube/edge/e-bottom', topologyToken: 'e-bottom' });
+    const vertex = createAnnotationItem(vertexHit, 'v', 'back vertex', frame)!;
+    const edge = createAnnotationItem(edgeHit, 'e', 'back edge', frame)!;
+    const snap = vi.fn((_nodeId: string, local: Vec3Mm) => local);
+    expect(evaluateAnnotations([vertex], frame, host({ frame, surface: topPlate, snap })).hidden[0].reason).toBe('occluded');
+    expect(evaluateAnnotations([edge], frame, host({ frame, surface: topPlate, snap })).hidden[0].reason).toBe('occluded');
   });
 
   it('builds a view ray through the anchor for both clip depths', () => {
@@ -377,20 +520,54 @@ describe('same-frame visibility', () => {
     expect(evaluateAnnotations([created], frame, host({ frame, clip: clipAhead, surface: () => anchor.clone() })).hidden[0].reason).toBe('unavailable');
   });
 
-  it('never draws a saved note on a rebound model: same verified version resolves the instance, a different version marks it changed, otherwise pending', () => {
+  it('never draws a saved note on a rebound model: matching definitionBindingKey restores a unique instance, changed geometry stays pending', () => {
     const creationFrame = makeFrame();
     const created = item([0, 0, 0], 'note', creationFrame, SHA_A);
     const rebound = makeFrame({ binding: binding('server-a:1.1.2') });
     const anchor = new THREE.Vector3(0, 0, 0);
-    const visible = (revision: { status: 'verified' | 'unverifiable'; modelRevision: string | null } | null, resolve: string | null) =>
-      evaluateAnnotations([created], rebound, host({
-        frame: rebound, surface: () => anchor.clone(), revision, resolve: () => resolve,
-      }));
-    expect(visible({ status: 'verified', modelRevision: SHA_A }, NODE).visible).toHaveLength(1);
-    expect(visible({ status: 'verified', modelRevision: SHA_A }, null).hidden[0].reason).toBe('unverified');
-    expect(visible({ status: 'verified', modelRevision: SHA_B }, NODE).hidden[0].reason).toBe('model-changed');
-    expect(visible({ status: 'unverifiable', modelRevision: null }, NODE).hidden[0].reason).toBe('unverified');
-    expect(visible(null, NODE).hidden[0].reason).toBe('unverified');
+    const evaluate = (
+      revision: { status: 'verified' | 'unverifiable'; modelRevision: string | null } | null,
+      resolve: string | null,
+      extra: { definitionBindingKey?: string; occurrence?: string | null; restoreAllowed?: boolean; snap?: AnnotationLayerHost['snapAnchorToMesh'] } = {},
+    ) => evaluateAnnotations([created], rebound, host({
+      frame: rebound, surface: () => anchor.clone(), revision, resolve: () => resolve, restoreAllowed: true, ...extra,
+    }));
+    expect(evaluate({ status: 'verified', modelRevision: SHA_A }, NODE).visible).toHaveLength(1);
+    expect(evaluate({ status: 'verified', modelRevision: SHA_A }, null).hidden[0].reason).toBe('unverified');
+    expect(evaluate({ status: 'verified', modelRevision: SHA_B }, NODE).hidden[0].reason).toBe('model-changed');
+    // Transition until E-02b's typed revision reaches the page: a uniquely resolved instance with the same
+    // definitionBindingKey as at creation shows its local anchors again after a normal rerun.
+    expect(evaluate({ status: 'unverifiable', modelRevision: null }, NODE).visible).toHaveLength(1);
+    expect(evaluate(null, NODE).visible).toHaveLength(1);
+    // Without a unique resolution, with changed part geometry, or with a different occurrence it stays pending.
+    expect(evaluate(null, null).hidden[0].reason).toBe('unverified');
+    expect(evaluate({ status: 'unverifiable', modelRevision: null }, null).hidden[0].reason).toBe('unverified');
+    expect(evaluate(null, NODE, { definitionBindingKey: 'def/cube@k2' }).hidden[0].reason).toBe('unverified');
+    expect(evaluate(null, NODE, { occurrence: 'occ/pair/other' }).hidden[0].reason).toBe('unverified');
+    // A pending binding still has a bindingId; restoration waits until previewState.gate() is open.
+    expect(evaluate(null, NODE, { restoreAllowed: false }).hidden[0].reason).toBe('unverified');
+    expect(evaluate({ status: 'verified', modelRevision: SHA_A }, NODE, { restoreAllowed: false }).hidden[0].reason).toBe('unverified');
+    expect(evaluate({ status: 'verified', modelRevision: SHA_B }, NODE, { restoreAllowed: false }).hidden[0].reason).toBe('model-changed');
+    // The overlay hands the frame's binding id to the gate check.
+    const gate = vi.fn(() => true);
+    evaluate(null, NODE, { restoreGate: gate });
+    expect(gate).toHaveBeenCalledWith('server-a:1.1.2');
+  });
+
+  it('shares one binding decision between overlay visibility and list statuses', () => {
+    const created = item([0, 0, 0], 'note', makeFrame(), SHA_A);
+    const context = {
+      bindingId: 'server-a:2.0.0',
+      gateAllowed: true,
+      revision: null,
+      nodeOccurrence: () => ({ occurrenceKey: OCCURRENCE, definitionBindingKey: 'def/cube@k' }),
+      nodeIdForOccurrence: () => NODE,
+    };
+    expect(resolveAnnotationBinding(created, context)).toEqual({ status: 'restored', nodeId: NODE });
+    expect(resolveAnnotationBinding(created, { ...context, gateAllowed: false })).toEqual({ status: 'unverified' });
+    expect(resolveAnnotationBinding(created, { ...context, bindingId: 'server-a:1.1.1' })).toEqual({ status: 'current', nodeId: NODE });
+    expect(resolveAnnotationBinding(created, { ...context, nodeOccurrence: () => ({ occurrenceKey: OCCURRENCE, definitionBindingKey: 'def/cube@k2' }) })).toEqual({ status: 'unverified' });
+    expect(resolveAnnotationBinding(created, { ...context, revision: { status: 'verified', modelRevision: SHA_B } })).toEqual({ status: 'model-changed' });
   });
 
   it('keeps the local anchor when the display pose moves and returns bit for bit on reset', () => {
