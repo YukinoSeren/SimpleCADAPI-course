@@ -3,6 +3,7 @@ import {
   bindingIdentityFromPreviewState,
   sameLocalSectionPlane,
   SectionContourController,
+  type CancelDragOptions,
   type SectionContourState,
   type SectionPlaneLocal,
   type SectionSamplingOptions,
@@ -43,6 +44,21 @@ export class SectionQueries {
   commit(sampling?: SectionSamplingOptions): Promise<SectionContourState> {
     this.sync(true);
     return this.controller.commit(undefined, sampling);
+  }
+
+  /** Debounced commit (~120 ms) for wheel and keyboard nudges against the applied S-02 plane. */
+  scheduleCommit(options?: { readonly debounceMs?: number; readonly sampling?: SectionSamplingOptions }): SectionContourState {
+    this.sync(true);
+    return this.controller.scheduleCommit(undefined, options);
+  }
+
+  /**
+   * Cancel an in-progress drag and restore the last committed contour snapshot or re-query it.
+   * Callers must restore the S-02 clip via `view.setSectionClip(lastCommitted)` BEFORE calling
+   * `cancelDrag()` so `lastLocalPlane` and the visual clip stay aligned with the restored state.
+   */
+  cancelDrag(options?: CancelDragOptions): SectionContourState {
+    return this.controller.cancelDrag(options);
   }
 
   private sync(committing = false): void {
