@@ -1,6 +1,12 @@
 # M-04 的点击归属、读数和退出帧
 
-2026-12-22，zjc。依据 [任务卡](../docs/冲突评审/节点任务/M-04.md)、[工具与验收约定](../docs/冲突评审/03-方案与验收.md) 及 [测量设计](../docs/designs/zjc.md)。基线为课程主线 `9ff2a074`。S-05 与 IA-04 可以独立合入，下面是 M-04 提供的接入方式。两个面板尚待各自作者接线。
+2026-12-22，zjc。依据 [任务卡](../docs/冲突评审/节点任务/M-04.md)、[工具与验收约定](../docs/冲突评审/03-方案与验收.md) 及 [测量设计](../docs/designs/zjc.md)。基线为课程主线 `9ff2a074`。接入约定见 [S-05 三项确认](https://github.com/YukinoSeren/SimpleCADAPI-course/pull/39#issuecomment-7937406654)、[布局与按键补充](https://github.com/YukinoSeren/SimpleCADAPI-course/pull/39#issuecomment-7937678860) 和 [IA-04 五项确认](https://github.com/YukinoSeren/SimpleCADAPI-course/pull/41#issuecomment-7938222320)。
+
+## 面板位置与接入顺序
+
+App 的视口左上角只定位一次。外层用 `left-2 top-2 flex items-start gap-2 pointer-events-none` 横排，列内用 `pointer-events-auto`，按钮和面板纵排。各列按内容高度排列，短列下方与列间空白留给画布。固定同一位置的多个容器会互相覆盖，让整行接收点击又会阻断空白处的拾取。
+
+三个分支没有固定合入次序。M-04 只挂测量列。后合入者复用同一外层，按测量、剖切、批注排列。S-05 的代码模式入口、面板和手柄由 qfy 接入，IA-04 的输入、图层和显隐由 llk 接入。合并时核对窄屏、底部拆解条、空白穿透和按钮可操作性。
 
 ## 一个视口的输入
 
@@ -14,6 +20,10 @@
 | S-05 的面板挂载 | 调用 `tools.registerSection({ pointerId, cancelDrag, onKeyDown })`，卸载时调用返回函数。pointerId() 返回接管的指针编号或 null。cancelDrag 接收 escape、blur 或 pointercancel，由 qfy 负责恢复已提交平面、作废待发任务及消费后续松手。onKeyDown 接收键盘事件，处理后返回 true。 |
 
 激活操作与挂载操作分开。激活返回本次专用退出函数，卸载或用户退出时只调用该函数。切换时先撤销旧身份，断开回调，再调用旧工具的 onExit，最后安装新接收方。旧回调、旧退出函数与重放的 effect 均不能影响新身份。回调只管理本工具，不在 onExit 中发起新激活。各模块不再直接设置或清空接收槽。
+
+`registerSection` 每次调用都分配独立身份。面板重复使用同一组回调时，按回调对象比较会让旧卸载误删新注册，导致 Esc 无法撤销拖动。即便复用同一个对象，返回的释放函数也只对本次注册有效。S-05 在 `onKeyDown` 内过滤带 Ctrl、Meta 或 Alt 的 X/Y/Z/F，处理后才返回 true。手柄位移小于 4 CSS px 时仍须截住松手和合成点击。
+
+IA-04 只在输入控件实际占用时让 `editing()` 返回 true，避免失焦后仅因草稿非空而阻断 Esc。输入框内 Esc 只取消当前编辑或草稿。非输入状态下 Esc 由公共入口退出当前工具，批注的 `onExit` 清完临时状态并保留已提交批注。
 
 按键依次检查已处理事件、输入法与输入控件（含代码编辑器和模态框）、手柄、建模及草图、当前检查工具、剖切面板，未接管时保留普通编辑器行为。手柄负责从按下开始独占指针序列。公共入口额外拦住取消后落回画布的同编号松手，下一次按下可复用指针编号。持续剖切不影响普通选择、Ctrl/Cmd、测量或批注。
 
@@ -47,5 +57,9 @@
 6. `test(measure): cover tool ownership, request races and dimensional boundaries`
 7. `fix(inspection): release either receiver when the model closes`
 8. `test(inspection): exercise model removal during annotation`
+9. `docs(measure): record the section and annotation handoff`
+10. `test(inspection): reproduce stale cleanup with reused section callbacks`
+11. `fix(inspection): scope section cleanup to a single registration`
+12. `fix(measure): let blank space in the shared toolbar pass clicks to the canvas`
 
 在 editor-web 运行 npm run typecheck、npm test 和 npm run build。专项文件为 inspection-switch、useMeasurementSelection、measure-session、measure-check、measure-visibility、measure-cleanup 和 measure-layer 的测试。独立回归使用批注和手柄回调替身，联验时由各面板作者再验真实输入、拖动、恢复和轮廓。实机样例、临界值、截图和时序按任务卡交给 qfy。
