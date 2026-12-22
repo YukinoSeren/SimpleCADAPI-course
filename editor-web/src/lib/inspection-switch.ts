@@ -75,6 +75,12 @@ export class InspectionSwitch {
     if (blocked || placingHole) this.stop();
   }
 
+  // Opening another notebook clears the viewport before loading its new model.
+  // Neither click owner may keep a receiver across that boundary.
+  sceneChanged() {
+    if (!this.view?.engine.nodes.length) this.stop();
+  }
+
   registerSection(callbacks: Section) {
     this.section = callbacks;
     return () => { if (this.section === callbacks) this.section = null; };
@@ -146,8 +152,11 @@ export class InspectionSwitch {
   };
 }
 
-export function useInspectionSwitch(viewRef: RefObject<SceneView | null>, blocked: boolean, placingHole: boolean) {
+export function useInspectionSwitch(
+  viewRef: RefObject<SceneView | null>, blocked: boolean, placingHole: boolean, sceneVersion: number,
+) {
   const [tools] = useState(() => new InspectionSwitch());
+  useLayoutEffect(() => tools.sceneChanged(), [tools, sceneVersion]);
   useLayoutEffect(() => tools.setBlocked(blocked, placingHole), [tools, blocked, placingHole]);
   useEffect(() => {
     if (viewRef.current) return tools.mount(viewRef.current);

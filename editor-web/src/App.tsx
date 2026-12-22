@@ -1744,7 +1744,7 @@ export function App() {
   );
   const placingHole = dialog?.spec.id === "hole";
   const otherToolActive = !!(placing || drawing || sketching || session || guiBusy || (dialog && !placingHole));
-  const tools = useInspectionSwitch(viewRef, otherToolActive, placingHole);
+  const tools = useInspectionSwitch(viewRef, otherToolActive, placingHole, sceneVersion);
   const measurement = useMeasurementSelection(viewRef, sceneVersion, tools, previewState);
   // explode steps move parts on screen only; the placing, drawing and sketching tools read positions from the screen,
   // so the parts go back while one of them is in use (measurement picks entities, not positions: it keeps its routing)

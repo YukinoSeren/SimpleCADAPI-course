@@ -45,5 +45,7 @@
 4. `feat(measure): project assembly dimensions and track the first clean frame`
 5. `feat(measure): connect selection, readouts and decimal checks in the editor`
 6. `test(measure): cover tool ownership, request races and dimensional boundaries`
+7. `fix(inspection): release either receiver when the model closes`
+8. `test(inspection): exercise model removal during annotation`
 
 在 editor-web 运行 npm run typecheck、npm test 和 npm run build。专项文件为 inspection-switch、useMeasurementSelection、measure-session、measure-check、measure-visibility、measure-cleanup 和 measure-layer 的测试。独立回归使用批注和手柄回调替身，联验时由各面板作者再验真实输入、拖动、恢复和轮廓。实机样例、临界值、截图和时序按任务卡交给 qfy。

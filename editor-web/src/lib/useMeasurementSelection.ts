@@ -70,10 +70,8 @@ export function useMeasurementSelection(
   useEffect(() => { if (!release) cleanup.afterOverlays(); }, [cleanup, release, state]);
 
   useLayoutEffect(() => {
-    if (tools.active !== "measurement") return;
-    if (!viewRef.current?.engine.nodes.length) tools.stop();
-    else clear();
-  }, [sceneVersion, tools, viewRef, clear]);
+    if (tools.active === "measurement") clear();
+  }, [sceneVersion, tools, clear]);
 
   const start = () => {
     const view = viewRef.current;
