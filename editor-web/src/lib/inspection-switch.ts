@@ -20,8 +20,11 @@ type KeyEvent = Pick<KeyboardEvent, "key" | "defaultPrevented" | "target" | "pre
 
 function inControl(event: KeyEvent) {
   const target = event.target as Element | null;
+  const input = target?.closest?.("input");
+  // A section slider keeps focus while dragging. Esc must still reach cancelDrag.
+  if (input && !["range", "button", "checkbox", "radio"].includes(input.type)) return true;
   return event.defaultPrevented || target?.closest?.(
-    "input, textarea, select, [contenteditable]:not([contenteditable=false]), .cm-editor, [role=dialog], [role=alertdialog], dialog[open]",
+    "textarea, select, [contenteditable]:not([contenteditable=false]), .cm-editor, [role=dialog], [role=alertdialog], dialog[open]",
   ) || (typeof document !== "undefined" && document.querySelector("dialog[open], [aria-modal=true]:not([aria-hidden=true])"));
 }
 
