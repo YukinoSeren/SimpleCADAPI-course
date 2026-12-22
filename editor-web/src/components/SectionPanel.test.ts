@@ -6,14 +6,18 @@ import { CAD_TO_GLTF } from "@/scene/cad-three";
 import { inspectionPose } from "@/scene/explode-pose";
 
 import {
+  SectionSliderInteraction,
   axisSliderRangeMm,
   computeLookAtSectionPose,
   computeNodeLocalBoundsMm,
+  formatSectionOffsetMm,
   handleSectionKeyDown,
   isEditableKeyboardTarget,
+  parseSectionOffsetInput,
   planeForAxisOffset,
   summarizeSectionContours,
   type SectionKeyEventLike,
+  type SliderPointerEventLike,
 } from "./SectionPanel";
 
 function makeKeyEvent(
@@ -290,5 +294,103 @@ describe("SectionPanel keyboard shortcuts and M-04 shared Esc dispatch contract"
     dispatchSharedEsc(makeKeyEvent("Escape").event);
     expect(closeSection).toHaveBeenCalledTimes(1);
     expect(sectionActive).toBe(false);
+  });
+});
+
+describe("SectionSliderInteraction (Shift 1/10 sensitivity and post-Esc lockout) and numeric input parsing", () => {
+  function sliderEvt(overrides: Partial<SliderPointerEventLike>): SliderPointerEventLike {
+    return {
+      pointerId: overrides.pointerId ?? 5,
+      button: overrides.button ?? 0,
+      buttons: overrides.buttons ?? 1,
+      clientX: overrides.clientX ?? 100,
+      shiftKey: overrides.shiftKey ?? false,
+      preventDefault: vi.fn(),
+    };
+  }
+
+  it("scales slider pointer movement to exact 1/10 when Shift is held without jumping", () => {
+    let value = 30;
+    const onPreview = vi.fn((v: number) => { value = v; });
+    const onCommit = vi.fn();
+    const onCancel = vi.fn();
+    const slider = new SectionSliderInteraction({
+      setPointerCapture: vi.fn(),
+      releasePointerCapture: vi.fn(),
+      focusSlider: vi.fn(),
+      onDragStart: vi.fn(),
+      onPreview,
+      onDragEnd: vi.fn(),
+      onCommit,
+      onCancel,
+    });
+
+    // Track width = 274 - 14 = 260 px, range = -9..69 (span 78 mm) -> 0.3 mm/px.
+    // Thumb at 30 mm sits at x = 7 + ((30 - (-9)) / 78) * 260 = 137 px.
+    const rect = { left: 0, width: 274 };
+    const range = { min: -9, max: 69 };
+
+    // Normal drag 40 px right -> +12.0 mm (30 -> 42 mm).
+    expect(slider.onPointerDown(sliderEvt({ clientX: 137 }), rect, range, value)).toBe(true);
+    expect(slider.onPointerMove(sliderEvt({ clientX: 177, shiftKey: false }))).toBe(true);
+    expect(value).toBeCloseTo(42, 6);
+
+    // Hold Shift and drag another 40 px right -> +1.2 mm (42 -> 43.2 mm, exact 1/10 sensitivity, no jump).
+    expect(slider.onPointerMove(sliderEvt({ clientX: 217, shiftKey: true }))).toBe(true);
+    expect(value).toBeCloseTo(43.2, 6);
+
+    expect(slider.onPointerUp(sliderEvt({ clientX: 217, buttons: 0 }))).toBe(true);
+    expect(onCommit).toHaveBeenCalledTimes(1);
+    expect(onCommit.mock.calls[0][0]).toBeCloseTo(43.2, 6);
+  });
+
+  it("ignores continued pointer movement after Esc cancellation until pointerup", () => {
+    let value = 30;
+    const onPreview = vi.fn((v: number) => { value = v; });
+    const onCommit = vi.fn();
+    const onCancel = vi.fn(() => { value = 30; });
+    const slider = new SectionSliderInteraction({
+      setPointerCapture: vi.fn(),
+      releasePointerCapture: vi.fn(),
+      onDragStart: vi.fn(),
+      onPreview,
+      onDragEnd: vi.fn(),
+      onCommit,
+      onCancel,
+    });
+    const rect = { left: 0, width: 274 };
+    const range = { min: -9, max: 69 };
+
+    // Drag 30 -> 36.3 mm, press Esc -> reverts to 30 mm.
+    expect(slider.onPointerDown(sliderEvt({ pointerId: 3, clientX: 137 }), rect, range, value)).toBe(true);
+    expect(slider.onPointerMove(sliderEvt({ pointerId: 3, clientX: 158 }))).toBe(true);
+    expect(value).toBeCloseTo(36.3, 4);
+    expect(slider.cancelDrag()).toBe(true);
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(value).toBe(30);
+    expect(slider.isPointerControlled()).toBe(true);
+
+    // Continuing to drag while button is still held must NOT move the plane or commit.
+    onPreview.mockClear();
+    expect(slider.onPointerMove(sliderEvt({ pointerId: 3, clientX: 185, buttons: 1 }))).toBe(true);
+    expect(slider.onPointerMove(sliderEvt({ pointerId: 3, clientX: 210, buttons: 1 }))).toBe(true);
+    expect(onPreview).not.toHaveBeenCalled();
+    expect(value).toBe(30);
+
+    // Releasing the cancelled press clears lockout without committing.
+    expect(slider.onPointerUp(sliderEvt({ pointerId: 3, clientX: 210, buttons: 0 }))).toBe(true);
+    expect(onCommit).not.toHaveBeenCalled();
+    expect(slider.isPointerControlled()).toBe(false);
+  });
+
+  it("never submits empty or unedited numeric input and preserves 3-decimal precision", () => {
+    expect(formatSectionOffsetMm(30)).toBe("30.00");
+    expect(formatSectionOffsetMm(22.125)).toBe("22.125");
+    expect(parseSectionOffsetInput("", true)).toBeNull();
+    expect(parseSectionOffsetInput("   ", true)).toBeNull();
+    expect(parseSectionOffsetInput("22.125", false)).toBeNull();
+    expect(parseSectionOffsetInput("30.00", false)).toBeNull();
+    expect(parseSectionOffsetInput("22.125", true)).toBe(22.125);
+    expect(parseSectionOffsetInput("-5", true)).toBe(-5);
   });
 });

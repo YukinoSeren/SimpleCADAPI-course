@@ -30,6 +30,214 @@ function roundMm(value: number): number {
   return Math.round(value * 1000) / 1000;
 }
 
+/** Format an offset (mm) for display in the numeric input without truncating 3-decimal values like 22.125. */
+export function formatSectionOffsetMm(valueMm: number): string {
+  const rounded = roundMm(valueMm);
+  const two = Math.round(rounded * 100) / 100;
+  if (Math.abs(rounded - two) < 1e-6) return rounded.toFixed(2);
+  return String(rounded);
+}
+
+/**
+ * Parse a numeric input submission.
+ * - Returns `null` when the user never edited the field (so blur never overwrites wheel changes or truncates 22.125).
+ * - Returns `null` when cleared to an empty/whitespace string (never coerces `""` to `0 mm`).
+ */
+export function parseSectionOffsetInput(raw: string, dirty: boolean): number | null {
+  if (!dirty) return null;
+  const trimmed = raw.trim();
+  if (trimmed === "") return null;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) return null;
+  return roundMm(parsed);
+}
+
+export type SliderPointerEventLike = {
+  readonly pointerId: number;
+  readonly button: number;
+  readonly buttons: number;
+  readonly clientX: number;
+  readonly shiftKey: boolean;
+  preventDefault(): void;
+};
+
+export type SectionSliderCallbacks = {
+  readonly setPointerCapture: (pointerId: number) => void;
+  readonly releasePointerCapture: (pointerId: number) => void;
+  readonly focusSlider?: () => void;
+  readonly onDragStart: (pointerId: number) => void;
+  readonly onPreview: (offsetMm: number) => void;
+  readonly onDragEnd: () => void;
+  readonly onCommit: (offsetMm: number) => void;
+  readonly onCancel: () => void;
+};
+
+type ActiveSliderDrag = {
+  readonly pointerId: number;
+  readonly minMm: number;
+  readonly maxMm: number;
+  readonly mmPerPx: number;
+  lastClientX: number;
+  currentOffsetMm: number;
+};
+
+const SLIDER_THUMB_PX = 14;
+const SLIDER_SHIFT_SCALE = 0.1;
+
+/**
+ * Pure pointer state machine for the section range slider.
+ *
+ * Replaces native pointer drag math so:
+ * - Holding Shift scales pointer-to-mm sensitivity to an exact 1/10 without jumping on press/release.
+ * - Cancelling via Esc / blur / pointercancel locks out all subsequent pointermove/change events
+ *   until the cancelled press actually ends (even if the user keeps dragging before releasing).
+ * - Keyboard navigation on the focused `<input type="range">` still works via `onChange`.
+ */
+export class SectionSliderInteraction {
+  private active: ActiveSliderDrag | null = null;
+  private cancelledPointerId: number | null = null;
+
+  constructor(private readonly cb: SectionSliderCallbacks) {}
+
+  get activePointerId(): number | null {
+    return this.active ? this.active.pointerId : null;
+  }
+
+  /** Whether native `<input type="range">` `onChange` events should be suppressed. */
+  isPointerControlled(): boolean {
+    return this.active !== null || this.cancelledPointerId !== null;
+  }
+
+  onPointerDown(
+    event: SliderPointerEventLike,
+    rect: { readonly left: number; readonly width: number },
+    range: { readonly min: number; readonly max: number },
+    currentOffsetMm: number,
+  ): boolean {
+    this.cancelledPointerId = null;
+    if (event.button !== 0) return false;
+    event.preventDefault();
+    this.cb.focusSlider?.();
+
+    const trackWidth = Math.max(rect.width - SLIDER_THUMB_PX, 1);
+    const span = Math.max(range.max - range.min, 0);
+    const mmPerPx = span / trackWidth;
+    const clampedCurrent = Math.max(range.min, Math.min(range.max, currentOffsetMm));
+
+    let startOffset = clampedCurrent;
+    if (!event.shiftKey && span > 0) {
+      const thumbRatio = (clampedCurrent - range.min) / span;
+      const thumbX = rect.left + SLIDER_THUMB_PX / 2 + thumbRatio * trackWidth;
+      if (Math.abs(event.clientX - thumbX) > 12) {
+        const clickRatio = Math.max(0, Math.min(1, (event.clientX - (rect.left + SLIDER_THUMB_PX / 2)) / trackWidth));
+        startOffset = roundMm(range.min + clickRatio * span);
+      }
+    }
+
+    this.active = {
+      pointerId: event.pointerId,
+      minMm: range.min,
+      maxMm: range.max,
+      mmPerPx,
+      lastClientX: event.clientX,
+      currentOffsetMm: startOffset,
+    };
+    this.cb.setPointerCapture(event.pointerId);
+    this.cb.onDragStart(event.pointerId);
+    if (startOffset !== currentOffsetMm) {
+      this.cb.onPreview(startOffset);
+    }
+    return true;
+  }
+
+  onPointerMove(event: SliderPointerEventLike): boolean {
+    if (event.buttons === 0) {
+      if (this.cancelledPointerId === event.pointerId) {
+        this.cancelledPointerId = null;
+      }
+      if (this.active && this.active.pointerId === event.pointerId) {
+        this.finishActiveCommit();
+      }
+      return false;
+    }
+    if (this.cancelledPointerId === event.pointerId) {
+      event.preventDefault();
+      return true;
+    }
+    if (!this.active || event.pointerId !== this.active.pointerId) return false;
+
+    event.preventDefault();
+    const dx = event.clientX - this.active.lastClientX;
+    this.active.lastClientX = event.clientX;
+    const scale = event.shiftKey ? SLIDER_SHIFT_SCALE : 1;
+    const deltaMm = dx * this.active.mmPerPx * scale;
+    if (!Number.isFinite(deltaMm) || deltaMm === 0) return true;
+
+    const next = Math.max(
+      this.active.minMm,
+      Math.min(this.active.maxMm, roundMm(this.active.currentOffsetMm + deltaMm)),
+    );
+    if (next !== this.active.currentOffsetMm) {
+      this.active.currentOffsetMm = next;
+      this.cb.onPreview(next);
+    }
+    return true;
+  }
+
+  onPointerUp(event: SliderPointerEventLike): boolean {
+    if (this.cancelledPointerId === event.pointerId) {
+      this.cancelledPointerId = null;
+      event.preventDefault();
+      return true;
+    }
+    if (!this.active || event.pointerId !== this.active.pointerId) return false;
+    event.preventDefault();
+    this.finishActiveCommit();
+    return true;
+  }
+
+  onPointerCancel(event: SliderPointerEventLike): boolean {
+    if (this.cancelledPointerId === event.pointerId) {
+      this.cancelledPointerId = null;
+      return true;
+    }
+    if (!this.active || event.pointerId !== this.active.pointerId) return false;
+    return this.cancelDrag();
+  }
+
+  cancelDrag(): boolean {
+    if (!this.active) return false;
+    const pid = this.active.pointerId;
+    this.active = null;
+    this.cancelledPointerId = pid;
+    this.cb.releasePointerCapture(pid);
+    this.cb.onDragEnd();
+    this.cb.onCancel();
+    return true;
+  }
+
+  clearCancelledPointer(pointerId: number): void {
+    if (this.cancelledPointerId === pointerId) {
+      this.cancelledPointerId = null;
+    }
+  }
+
+  private finishActiveCommit(): void {
+    if (!this.active) return;
+    const { pointerId, currentOffsetMm } = this.active;
+    this.active = null;
+    this.cb.releasePointerCapture(pointerId);
+    this.cb.onDragEnd();
+    this.cb.onCommit(currentOffsetMm);
+  }
+}
+
+function sectionBindingKey(binding: SectionContourState["binding"]): string | null {
+  return binding
+    ? `${binding.server_instance_id}:${binding.activation_epoch}:${binding.kernel_epoch}:${binding.binding_id}`
+    : null;
+}
+
 function axisIndex(axis: SectionAxis): 0 | 1 | 2 {
   return axis === "x" ? 0 : axis === "y" ? 1 : 2;
 }
@@ -357,6 +565,7 @@ export type UseSectionToolResult = {
   readonly summary: SectionContourSummary;
   readonly draggingPointerIdRef: RefObject<number | null>;
   readonly cancelHandleRef: RefObject<(() => boolean) | null>;
+  readonly cancelSliderRef: RefObject<(() => boolean) | null>;
   readonly registration: SectionToolRegistration;
   readonly toggle: () => void;
   readonly close: () => void;
@@ -371,15 +580,9 @@ export type UseSectionToolResult = {
   readonly commitOffset: (offsetMm: number) => void;
   readonly scheduleOffset: (offsetMm: number) => void;
   readonly stepOffset: (deltaMm: number) => void;
-  readonly startSliderDrag: () => void;
-  readonly changeSliderOffset: (nextOffsetMm: number) => void;
-  readonly endSliderDrag: () => void;
-  readonly cancelSliderDrag: () => boolean;
   readonly onHandleDragStateChange: (pointerId: number | null) => void;
   readonly onHandleDragCancel: () => void;
 };
-
-const SLIDER_DRAG_POINTER_SENTINEL = -1;
 
 /**
  * Stateful controller hook powering `SectionPanel`, `SectionHandle`, and `App.tsx`.
@@ -415,9 +618,10 @@ export function useSectionTool(
   const [targets, setTargets] = useState<SectionTargetOption[]>([]);
 
   const draggingPointerIdRef = useRef<number | null>(null);
-  const sliderDraggingRef = useRef(false);
   const cancelHandleRef = useRef<(() => boolean) | null>(null);
+  const cancelSliderRef = useRef<(() => boolean) | null>(null);
   const lastCommittedRef = useRef<CommittedSectionSnapshot | null>(null);
+  const autoCommittedBindingRef = useRef<string | null>(null);
   const activeRef = useRef(active);
   const stateRef = useRef({ targetNodeId, axis, flipped, offsetMm, bounds });
 
@@ -458,6 +662,12 @@ export function useSectionTool(
       const view = viewRef.current;
       if (!view) return;
       lastCommittedRef.current = snapshot;
+      // Mark the currently valid binding as committed BEFORE applyClipOnly triggers synchronous
+      // SectionQueries.sync notifications, avoiding a duplicate commit when opening the panel.
+      const existingBindingKey = sectionBindingKey(view.sectionContours?.state.binding ?? null);
+      if (existingBindingKey) {
+        autoCommittedBindingRef.current = existingBindingKey;
+      }
       applyClipOnly(snapshot.nodeId, snapshot.plane);
       if (mode === "debounced") {
         view.sectionContours?.scheduleCommit({
@@ -492,7 +702,7 @@ export function useSectionTool(
   const close = useCallback(() => {
     activeRef.current = false;
     cancelHandleRef.current?.();
-    sliderDraggingRef.current = false;
+    cancelSliderRef.current?.();
     draggingPointerIdRef.current = null;
     lastCommittedRef.current = null;
     setActive(false);
@@ -664,51 +874,6 @@ export function useSectionTool(
     [scheduleOffset],
   );
 
-  const startSliderDrag = useCallback(() => {
-    sliderDraggingRef.current = true;
-    draggingPointerIdRef.current = SLIDER_DRAG_POINTER_SENTINEL;
-  }, []);
-
-  const changeSliderOffset = useCallback(
-    (nextOffsetMm: number) => {
-      if (sliderDraggingRef.current) {
-        previewOffset(nextOffsetMm);
-      } else {
-        scheduleOffset(nextOffsetMm);
-      }
-    },
-    [previewOffset, scheduleOffset],
-  );
-
-  const endSliderDrag = useCallback(() => {
-    if (!sliderDraggingRef.current) return;
-    sliderDraggingRef.current = false;
-    if (draggingPointerIdRef.current === SLIDER_DRAG_POINTER_SENTINEL) {
-      draggingPointerIdRef.current = null;
-    }
-    commitOffset(stateRef.current.offsetMm);
-  }, [commitOffset]);
-
-  const cancelSliderDrag = useCallback((): boolean => {
-    if (!sliderDraggingRef.current) return false;
-    sliderDraggingRef.current = false;
-    if (draggingPointerIdRef.current === SLIDER_DRAG_POINTER_SENTINEL) {
-      draggingPointerIdRef.current = null;
-    }
-    restoreLastCommitted();
-    return true;
-  }, [restoreLastCommitted]);
-
-  // Window blur cancels an active slider drag through the exact same rollback path as Esc / pointercancel.
-  useEffect(() => {
-    if (!active) return;
-    const onBlur = () => {
-      cancelSliderDrag();
-    };
-    window.addEventListener("blur", onBlur);
-    return () => window.removeEventListener("blur", onBlur);
-  }, [active, cancelSliderDrag]);
-
   const onHandleDragStateChange = useCallback((pointerId: number | null) => {
     draggingPointerIdRef.current = pointerId;
   }, []);
@@ -719,8 +884,9 @@ export function useSectionTool(
 
   const cancelDrag = useCallback((): boolean => {
     if (cancelHandleRef.current?.()) return true;
-    return cancelSliderDrag();
-  }, [cancelSliderDrag]);
+    if (cancelSliderRef.current?.()) return true;
+    return false;
+  }, []);
 
   const closeSectionFromEsc = useCallback((): boolean => {
     if (!activeRef.current) return false;
@@ -729,7 +895,6 @@ export function useSectionTool(
   }, [close]);
 
   // Subscribe to formal contour state from SectionQueries and auto-commit once when a fresh binding becomes ready.
-  const autoCommittedBindingRef = useRef<string | null>(null);
   useEffect(() => {
     const view = viewRef.current;
     const queries = view?.sectionContours;
@@ -739,10 +904,7 @@ export function useSectionTool(
     }
     const handleState = (next: SectionContourState) => {
       setContourState(next);
-      const b = next.binding;
-      const bindingKey = b
-        ? `${b.server_instance_id}:${b.activation_epoch}:${b.kernel_epoch}:${b.binding_id}`
-        : null;
+      const bindingKey = sectionBindingKey(next.binding);
       if (!bindingKey) {
         autoCommittedBindingRef.current = null;
         return;
@@ -767,7 +929,7 @@ export function useSectionTool(
     if (!view) return;
     return view.onSectionClipChanged((clip) => {
       if (clip === null && activeRef.current) {
-        sliderDraggingRef.current = false;
+        cancelSliderRef.current?.();
         draggingPointerIdRef.current = null;
         lastCommittedRef.current = null;
         setActive(false);
@@ -792,11 +954,12 @@ export function useSectionTool(
     }
   }, [notebookPath, close]);
 
-  // On scene reload: close if target disappeared; otherwise refresh local bounds and ensure clip/contours stay consistent.
+  // On scene reload: close if target disappeared; otherwise refresh local bounds, clamp offset if out of range.
   useEffect(() => {
     if (!activeRef.current) return;
     const view = viewRef.current;
-    const currentId = stateRef.current.targetNodeId;
+    const cur = stateRef.current;
+    const currentId = cur.targetNodeId;
     if (!view || !currentId) {
       close();
       return;
@@ -811,12 +974,25 @@ export function useSectionTool(
       close();
       return;
     }
-    setBounds(refreshed);
     // Reload cleared the S-02 clip in BRepRenderer.loadPreview -> close cleanly rather than leaving an orphan panel.
     if (!view.getSectionClip()) {
       close();
+      return;
     }
-  }, [sceneVersion, viewRef, close]);
+    stateRef.current = { ...cur, bounds: refreshed };
+    setBounds(refreshed);
+    const nextRange = axisSliderRangeMm(refreshed, cur.axis);
+    if (cur.offsetMm < nextRange.min || cur.offsetMm > nextRange.max) {
+      const clamped = Math.max(nextRange.min, Math.min(nextRange.max, cur.offsetMm));
+      const nextPlane = planeForAxisOffset(refreshed, cur.axis, clamped, cur.flipped);
+      stateRef.current = { ...stateRef.current, offsetMm: clamped };
+      setOffsetMm(clamped);
+      applyAndCommit(
+        { nodeId: currentId, axis: cur.axis, flipped: cur.flipped, offsetMm: clamped, plane: nextPlane },
+        "immediate",
+      );
+    }
+  }, [sceneVersion, viewRef, close, applyAndCommit]);
 
   const registration = useMemo<SectionToolRegistration>(
     () => ({
@@ -851,6 +1027,7 @@ export function useSectionTool(
     summary,
     draggingPointerIdRef,
     cancelHandleRef,
+    cancelSliderRef,
     registration,
     toggle,
     close,
@@ -865,10 +1042,6 @@ export function useSectionTool(
     commitOffset,
     scheduleOffset,
     stepOffset,
-    startSliderDrag,
-    changeSliderOffset,
-    endSliderDrag,
-    cancelSliderDrag,
     onHandleDragStateChange,
     onHandleDragCancel,
   };
@@ -892,6 +1065,7 @@ export function SectionPanel({ controller }: SectionPanelProps) {
     plane,
     hideFrame,
     summary,
+    cancelSliderRef,
     close,
     selectTarget,
     selectAxis,
@@ -900,19 +1074,88 @@ export function SectionPanel({ controller }: SectionPanelProps) {
     centerPlane,
     resetSection,
     lookAtPlane,
+    previewOffset,
     commitOffset,
+    scheduleOffset,
     stepOffset,
-    startSliderDrag,
-    changeSliderOffset,
-    endSliderDrag,
-    cancelSliderDrag,
+    onHandleDragStateChange,
+    onHandleDragCancel,
   } = controller;
 
-  const [draftNumber, setDraftNumber] = useState(() => offsetMm.toFixed(2));
+  const [draftNumber, setDraftNumber] = useState(() => formatSectionOffsetMm(offsetMm));
   const [editingNumber, setEditingNumber] = useState(false);
+  const [dirtyNumber, setDirtyNumber] = useState(false);
   const editingNumberRef = useRef(false);
+  const dirtyNumberRef = useRef(false);
   const [shiftHeld, setShiftHeld] = useState(false);
   const sliderBoxRef = useRef<HTMLDivElement | null>(null);
+  const sliderInputRef = useRef<HTMLInputElement | null>(null);
+  const sliderCallbacksRef = useRef({
+    previewOffset,
+    commitOffset,
+    onHandleDragStateChange,
+    onHandleDragCancel,
+  });
+  useEffect(() => {
+    sliderCallbacksRef.current = {
+      previewOffset,
+      commitOffset,
+      onHandleDragStateChange,
+      onHandleDragCancel,
+    };
+  });
+
+  const [sliderInteraction] = useState(
+    () =>
+      new SectionSliderInteraction({
+        setPointerCapture: (pointerId) => {
+          try {
+            sliderInputRef.current?.setPointerCapture(pointerId);
+          } catch {
+            // Synthetic events in tests may not have an active pointer to capture.
+          }
+        },
+        releasePointerCapture: (pointerId) => {
+          try {
+            const el = sliderInputRef.current;
+            if (el?.hasPointerCapture?.(pointerId)) el.releasePointerCapture(pointerId);
+          } catch {
+            // Ignore when pointer capture was already released.
+          }
+        },
+        focusSlider: () => {
+          sliderInputRef.current?.focus();
+        },
+        onDragStart: (pointerId) => sliderCallbacksRef.current.onHandleDragStateChange(pointerId),
+        onPreview: (next) => sliderCallbacksRef.current.previewOffset(next),
+        onDragEnd: () => sliderCallbacksRef.current.onHandleDragStateChange(null),
+        onCommit: (next) => sliderCallbacksRef.current.commitOffset(next),
+        onCancel: () => sliderCallbacksRef.current.onHandleDragCancel(),
+      }),
+  );
+
+  useEffect(() => {
+    if (!active) {
+      cancelSliderRef.current = null;
+      return;
+    }
+    cancelSliderRef.current = () => sliderInteraction.cancelDrag();
+    const onBlur = () => {
+      sliderInteraction.cancelDrag();
+    };
+    const onWindowRelease = (event: PointerEvent) => {
+      sliderInteraction.clearCancelledPointer(event.pointerId);
+    };
+    window.addEventListener("blur", onBlur);
+    window.addEventListener("pointerup", onWindowRelease);
+    window.addEventListener("pointercancel", onWindowRelease);
+    return () => {
+      cancelSliderRef.current = null;
+      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("pointerup", onWindowRelease);
+      window.removeEventListener("pointercancel", onWindowRelease);
+    };
+  }, [active, cancelSliderRef, sliderInteraction]);
 
   useEffect(() => {
     if (!active) return;
@@ -953,13 +1196,16 @@ export function SectionPanel({ controller }: SectionPanelProps) {
 
   const commitDraftNumber = () => {
     if (!editingNumberRef.current) return;
+    const wasDirty = dirtyNumberRef.current;
     editingNumberRef.current = false;
+    dirtyNumberRef.current = false;
     setEditingNumber(false);
-    const parsed = Number(draftNumber.trim());
-    if (Number.isFinite(parsed)) {
+    setDirtyNumber(false);
+    const parsed = parseSectionOffsetInput(draftNumber, wasDirty);
+    if (parsed !== null) {
       commitOffset(parsed);
     } else {
-      setDraftNumber(offsetMm.toFixed(2));
+      setDraftNumber(formatSectionOffsetMm(offsetMm));
     }
   };
 
@@ -1047,13 +1293,19 @@ export function SectionPanel({ controller }: SectionPanelProps) {
                 aria-label={t("Plane position (mm)")}
                 data-testid="section-offset-input"
                 className="h-6 w-20 rounded border border-input bg-background px-1.5 text-right font-mono text-xs tabular-nums"
-                value={editingNumber ? draftNumber : offsetMm.toFixed(2)}
+                value={editingNumber && dirtyNumber ? draftNumber : formatSectionOffsetMm(offsetMm)}
                 onFocus={() => {
                   editingNumberRef.current = true;
-                  setDraftNumber(offsetMm.toFixed(2));
+                  dirtyNumberRef.current = false;
+                  setDraftNumber(formatSectionOffsetMm(offsetMm));
                   setEditingNumber(true);
+                  setDirtyNumber(false);
                 }}
-                onChange={(event) => setDraftNumber(event.target.value)}
+                onChange={(event) => {
+                  dirtyNumberRef.current = true;
+                  setDirtyNumber(true);
+                  setDraftNumber(event.target.value);
+                }}
                 onBlur={commitDraftNumber}
                 onKeyDown={(event) => {
                   if (event.key === "Enter") {
@@ -1064,8 +1316,10 @@ export function SectionPanel({ controller }: SectionPanelProps) {
                     event.preventDefault();
                     event.stopPropagation();
                     editingNumberRef.current = false;
+                    dirtyNumberRef.current = false;
                     setEditingNumber(false);
-                    setDraftNumber(offsetMm.toFixed(2));
+                    setDirtyNumber(false);
+                    setDraftNumber(formatSectionOffsetMm(offsetMm));
                     (event.currentTarget as HTMLInputElement).blur();
                   }
                 }}
@@ -1075,6 +1329,7 @@ export function SectionPanel({ controller }: SectionPanelProps) {
           </div>
 
           <input
+            ref={sliderInputRef}
             type="range"
             aria-label={t("Section plane slider")}
             data-testid="section-offset-slider"
@@ -1083,14 +1338,23 @@ export function SectionPanel({ controller }: SectionPanelProps) {
             max={range.max}
             step={shiftHeld ? 0.01 : 0.1}
             value={sliderClamped}
-            onPointerDown={startSliderDrag}
-            onChange={(event) => {
-              const next = Number(event.target.value);
-              if (Number.isFinite(next)) changeSliderOffset(next);
+            onPointerDown={(event) => {
+              const rect = event.currentTarget.getBoundingClientRect();
+              sliderInteraction.onPointerDown(event, rect, range, offsetMm);
             }}
-            onPointerUp={endSliderDrag}
-            onPointerCancel={() => {
-              cancelSliderDrag();
+            onPointerMove={(event) => {
+              sliderInteraction.onPointerMove(event);
+            }}
+            onPointerUp={(event) => {
+              sliderInteraction.onPointerUp(event);
+            }}
+            onPointerCancel={(event) => {
+              sliderInteraction.onPointerCancel(event);
+            }}
+            onChange={(event) => {
+              if (sliderInteraction.isPointerControlled()) return;
+              const next = Number(event.target.value);
+              if (Number.isFinite(next)) scheduleOffset(next);
             }}
           />
           <p className="text-[10px] text-muted-foreground">
