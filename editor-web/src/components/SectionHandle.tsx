@@ -238,14 +238,18 @@ export class SectionHandleInteraction {
     this.cancelledPointers.delete(event.pointerId);
     this.suppressClickUntil = 0;
     if (event.button !== 0 || this.active) return false;
-    const snap = this.hitTest(event.clientX, event.clientY);
-    if (!snap) return false;
+    const hit = this.hitTest(event.clientX, event.clientY);
+    if (!hit) return false;
 
     event.preventDefault();
     event.stopPropagation();
     event.stopImmediatePropagation();
-    // Ensure a focused numeric input does not swallow Esc while dragging the 3D handle.
+    // Ensure a focused numeric input commits/blurs before reading the starting offset,
+    // and does not swallow Esc while dragging the 3D handle.
     this.cb.blurActiveInput?.();
+
+    const snap = this.cb.getSnapshot();
+    if (!snap) return false;
 
     const a = this.cb.projectWorldToScreen(snap.originWorld);
     const b = this.cb.projectWorldToScreen(snap.tipWorld);
@@ -652,16 +656,22 @@ export function SectionHandle({
         const cur = latestRef.current;
         const info = view.inspectionPose(cur.nodeId);
         if (!info) return null;
-        const originWorld = localCadPointToWorld(info.pose, cur.plane.origin_mm);
-        const tipLocal = sectionArrowTipLocalMm(cur.plane, cur.bounds);
+        const liveClip = view.getSectionClip();
+        const useLive = liveClip !== null && liveClip.nodeId === cur.nodeId;
+        const livePlane: SectionPlaneLocal = useLive
+          ? { origin_mm: liveClip.localOriginMm, normal: liveClip.localNormal }
+          : cur.plane;
+        const liveOffsetMm = useLive ? liveClip.localOriginMm[axisIndex(cur.axis)] : cur.offsetMm;
+        const originWorld = localCadPointToWorld(info.pose, livePlane.origin_mm);
+        const tipLocal = sectionArrowTipLocalMm(livePlane, cur.bounds);
         const tipWorld = localCadPointToWorld(info.pose, tipLocal);
-        const axisWorld = localCadNormalToWorld(info.pose, cur.plane.normal);
+        const axisWorld = localCadNormalToWorld(info.pose, livePlane.normal);
         if (!axisWorld) return null;
         return {
           originWorld,
           tipWorld,
           axisWorld,
-          currentOffsetMm: cur.offsetMm,
+          currentOffsetMm: liveOffsetMm,
           minMm: cur.range.min,
           maxMm: cur.range.max,
           axisSign: cur.flipped ? -1 : 1,

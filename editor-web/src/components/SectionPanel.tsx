@@ -65,6 +65,7 @@ export type SectionSliderCallbacks = {
   readonly setPointerCapture: (pointerId: number) => void;
   readonly releasePointerCapture: (pointerId: number) => void;
   readonly focusSlider?: () => void;
+  readonly getCurrentOffsetMm?: () => number;
   readonly onDragStart: (pointerId: number) => void;
   readonly onPreview: (offsetMm: number) => void;
   readonly onDragEnd: () => void;
@@ -77,6 +78,8 @@ type ActiveSliderDrag = {
   readonly minMm: number;
   readonly maxMm: number;
   readonly mmPerPx: number;
+  readonly trackLeft: number;
+  readonly trackRight: number;
   lastClientX: number;
   currentOffsetMm: number;
 };
@@ -119,17 +122,20 @@ export class SectionSliderInteraction {
     event.preventDefault();
     this.cb.focusSlider?.();
 
+    const liveOffsetMm = this.cb.getCurrentOffsetMm?.() ?? currentOffsetMm;
+    const trackLeft = rect.left + SLIDER_THUMB_PX / 2;
     const trackWidth = Math.max(rect.width - SLIDER_THUMB_PX, 1);
+    const trackRight = trackLeft + trackWidth;
     const span = Math.max(range.max - range.min, 0);
     const mmPerPx = span / trackWidth;
-    const clampedCurrent = Math.max(range.min, Math.min(range.max, currentOffsetMm));
+    const clampedCurrent = Math.max(range.min, Math.min(range.max, liveOffsetMm));
 
     let startOffset = clampedCurrent;
     if (!event.shiftKey && span > 0) {
       const thumbRatio = (clampedCurrent - range.min) / span;
-      const thumbX = rect.left + SLIDER_THUMB_PX / 2 + thumbRatio * trackWidth;
+      const thumbX = trackLeft + thumbRatio * trackWidth;
       if (Math.abs(event.clientX - thumbX) > 12) {
-        const clickRatio = Math.max(0, Math.min(1, (event.clientX - (rect.left + SLIDER_THUMB_PX / 2)) / trackWidth));
+        const clickRatio = Math.max(0, Math.min(1, (event.clientX - trackLeft) / trackWidth));
         startOffset = roundMm(range.min + clickRatio * span);
       }
     }
@@ -139,12 +145,14 @@ export class SectionSliderInteraction {
       minMm: range.min,
       maxMm: range.max,
       mmPerPx,
+      trackLeft,
+      trackRight,
       lastClientX: event.clientX,
       currentOffsetMm: startOffset,
     };
     this.cb.setPointerCapture(event.pointerId);
     this.cb.onDragStart(event.pointerId);
-    if (startOffset !== currentOffsetMm) {
+    if (startOffset !== liveOffsetMm) {
       this.cb.onPreview(startOffset);
     }
     return true;
@@ -167,8 +175,19 @@ export class SectionSliderInteraction {
     if (!this.active || event.pointerId !== this.active.pointerId) return false;
 
     event.preventDefault();
-    const dx = event.clientX - this.active.lastClientX;
-    this.active.lastClientX = event.clientX;
+    const prevX = this.active.lastClientX;
+    const nextX = event.clientX;
+    this.active.lastClientX = nextX;
+
+    let dx = nextX - prevX;
+    // Match native range inputs: stay pinned at an endpoint while the pointer remains outside that
+    // end of the track, resuming only once the pointer re-enters the track.
+    if (this.active.currentOffsetMm >= this.active.maxMm && prevX >= this.active.trackRight) {
+      dx = nextX >= this.active.trackRight ? 0 : nextX - this.active.trackRight;
+    } else if (this.active.currentOffsetMm <= this.active.minMm && prevX <= this.active.trackLeft) {
+      dx = nextX <= this.active.trackLeft ? 0 : nextX - this.active.trackLeft;
+    }
+
     const scale = event.shiftKey ? SLIDER_SHIFT_SCALE : 1;
     const deltaMm = dx * this.active.mmPerPx * scale;
     if (!Number.isFinite(deltaMm) || deltaMm === 0) return true;
@@ -222,6 +241,10 @@ export class SectionSliderInteraction {
     }
   }
 
+  resetCancelledPointer(): void {
+    this.cancelledPointerId = null;
+  }
+
   private finishActiveCommit(): void {
     if (!this.active) return;
     const { pointerId, currentOffsetMm } = this.active;
@@ -230,6 +253,28 @@ export class SectionSliderInteraction {
     this.cb.onDragEnd();
     this.cb.onCommit(currentOffsetMm);
   }
+}
+
+export type ExternalSectionClearHooks = {
+  readonly dropSnapshot: () => void;
+  readonly cancelHandle: () => void;
+  readonly cancelSlider: () => void;
+  readonly clearDragging: () => void;
+  readonly deactivateUi: () => void;
+};
+
+/**
+ * Teardown sequence when an external scene action (e.g. reload, target rename, clearScene)
+ * clears the S-02 clip while the panel or a drag is active.
+ * Drops the saved snapshot BEFORE cancelling drags so cancel callbacks never re-apply
+ * the removed clip onto a missing or newly loaded node.
+ */
+export function handleExternalSectionClipCleared(hooks: ExternalSectionClearHooks): void {
+  hooks.dropSnapshot();
+  hooks.cancelHandle();
+  hooks.cancelSlider();
+  hooks.clearDragging();
+  hooks.deactivateUi();
 }
 
 function sectionBindingKey(binding: SectionContourState["binding"]): string | null {
@@ -576,6 +621,7 @@ export type UseSectionToolResult = {
   readonly centerPlane: () => void;
   readonly resetSection: () => void;
   readonly lookAtPlane: () => void;
+  readonly getLiveOffsetMm: () => number;
   readonly previewOffset: (offsetMm: number) => void;
   readonly commitOffset: (offsetMm: number) => void;
   readonly scheduleOffset: (offsetMm: number) => void;
@@ -701,10 +747,11 @@ export function useSectionTool(
 
   const close = useCallback(() => {
     activeRef.current = false;
+    // Drop the saved snapshot before cancelling drags so closing never re-applies an old clip.
+    lastCommittedRef.current = null;
     cancelHandleRef.current?.();
     cancelSliderRef.current?.();
     draggingPointerIdRef.current = null;
-    lastCommittedRef.current = null;
     setActive(false);
     setHideFrame(false);
     setContourState(null);
@@ -818,6 +865,8 @@ export function useSectionTool(
     if (pose) void view.rig.animateTo(pose, SECTION_LOOK_AT_MS);
   }, [viewRef]);
 
+  const getLiveOffsetMm = useCallback(() => stateRef.current.offsetMm, []);
+
   const previewOffset = useCallback(
     (nextOffset: number) => {
       const cur = stateRef.current;
@@ -929,11 +978,26 @@ export function useSectionTool(
     if (!view) return;
     return view.onSectionClipChanged((clip) => {
       if (clip === null && activeRef.current) {
-        cancelSliderRef.current?.();
-        draggingPointerIdRef.current = null;
-        lastCommittedRef.current = null;
-        setActive(false);
-        setHideFrame(false);
+        handleExternalSectionClipCleared({
+          dropSnapshot: () => {
+            activeRef.current = false;
+            lastCommittedRef.current = null;
+          },
+          cancelHandle: () => {
+            cancelHandleRef.current?.();
+          },
+          cancelSlider: () => {
+            cancelSliderRef.current?.();
+          },
+          clearDragging: () => {
+            draggingPointerIdRef.current = null;
+          },
+          deactivateUi: () => {
+            setActive(false);
+            setHideFrame(false);
+            setContourState(null);
+          },
+        });
       }
     });
   }, [viewRef, sceneVersion]);
@@ -1038,6 +1102,7 @@ export function useSectionTool(
     centerPlane,
     resetSection,
     lookAtPlane,
+    getLiveOffsetMm,
     previewOffset,
     commitOffset,
     scheduleOffset,
@@ -1074,6 +1139,7 @@ export function SectionPanel({ controller }: SectionPanelProps) {
     centerPlane,
     resetSection,
     lookAtPlane,
+    getLiveOffsetMm,
     previewOffset,
     commitOffset,
     scheduleOffset,
@@ -1091,6 +1157,7 @@ export function SectionPanel({ controller }: SectionPanelProps) {
   const sliderBoxRef = useRef<HTMLDivElement | null>(null);
   const sliderInputRef = useRef<HTMLInputElement | null>(null);
   const sliderCallbacksRef = useRef({
+    getLiveOffsetMm,
     previewOffset,
     commitOffset,
     onHandleDragStateChange,
@@ -1098,6 +1165,7 @@ export function SectionPanel({ controller }: SectionPanelProps) {
   });
   useEffect(() => {
     sliderCallbacksRef.current = {
+      getLiveOffsetMm,
       previewOffset,
       commitOffset,
       onHandleDragStateChange,
@@ -1126,6 +1194,7 @@ export function SectionPanel({ controller }: SectionPanelProps) {
         focusSlider: () => {
           sliderInputRef.current?.focus();
         },
+        getCurrentOffsetMm: () => sliderCallbacksRef.current.getLiveOffsetMm(),
         onDragStart: (pointerId) => sliderCallbacksRef.current.onHandleDragStateChange(pointerId),
         onPreview: (next) => sliderCallbacksRef.current.previewOffset(next),
         onDragEnd: () => sliderCallbacksRef.current.onHandleDragStateChange(null),
@@ -1139,6 +1208,7 @@ export function SectionPanel({ controller }: SectionPanelProps) {
       cancelSliderRef.current = null;
       return;
     }
+    sliderInteraction.resetCancelledPointer();
     cancelSliderRef.current = () => sliderInteraction.cancelDrag();
     const onBlur = () => {
       sliderInteraction.cancelDrag();

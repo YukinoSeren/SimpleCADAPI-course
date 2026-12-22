@@ -56,7 +56,12 @@ function makeWheelEvent(deltaY: number, shiftKey = false, clientX = 200, clientY
   return { event, preventDefault, stopPropagation, stopImmediatePropagation };
 }
 
-function createHarness(opts?: { enabled?: boolean; initialOffsetMm?: number; axisSign?: 1 | -1 }) {
+function createHarness(opts?: {
+  enabled?: boolean;
+  initialOffsetMm?: number;
+  axisSign?: 1 | -1;
+  onBlurActiveInput?: (setOffset: (next: number) => void) => void;
+}) {
   let enabled = opts?.enabled ?? true;
   let offsetMm = opts?.initialOffsetMm ?? 30;
   let nowMs = 1000;
@@ -65,7 +70,11 @@ function createHarness(opts?: { enabled?: boolean; initialOffsetMm?: number; axi
   const setControlsEnabled = vi.fn();
   const setPointerCapture = vi.fn();
   const releasePointerCapture = vi.fn();
-  const blurActiveInput = vi.fn();
+  const blurActiveInput = vi.fn(() => {
+    opts?.onBlurActiveInput?.((next: number) => {
+      offsetMm = next;
+    });
+  });
   const onDragStateChange = vi.fn();
   const onDragMove = vi.fn((next: number) => {
     offsetMm = next;
@@ -279,5 +288,27 @@ describe("SectionHandleInteraction drag, Shift 1/10 sensitivity, wheel steps, an
     expect(h.interaction.onPointerUp(blockUp.event)).toBe(false);
     const blockClick = makeClickEvent();
     expect(h.interaction.onClick(blockClick.event)).toBe(false);
+  });
+
+  it("refreshes the starting offset after blurring a dirty numeric input on handle press", () => {
+    // Plane starts at 30 mm; user typed 50 in numeric input (no Enter), then grabs the 3D handle.
+    const h = createHarness({
+      initialOffsetMm: 30,
+      onBlurActiveInput: (setOffset) => setOffset(50),
+    });
+
+    const down = makePointerEvent({ pointerId: 31, clientX: 200, clientY: 190 });
+    expect(h.interaction.onPointerDown(down.event)).toBe(true);
+    expect(h.blurActiveInput).toHaveBeenCalledTimes(1);
+
+    // Drag 10 px upward (+10 mm) -> must advance from the blurred-and-committed 50 mm to 60 mm, not 40 mm.
+    const move = makePointerEvent({ pointerId: 31, clientX: 200, clientY: 180 });
+    expect(h.interaction.onPointerMove(move.event)).toBe(true);
+    expect(h.getOffset()).toBeCloseTo(60, 6);
+
+    const up = makePointerEvent({ pointerId: 31, clientX: 200, clientY: 180, buttons: 0 });
+    expect(h.interaction.onPointerUp(up.event)).toBe(true);
+    expect(h.onDragCommit).toHaveBeenCalledTimes(1);
+    expect(h.onDragCommit.mock.calls[0][0]).toBeCloseTo(60, 6);
   });
 });

@@ -11,6 +11,7 @@ import {
   computeLookAtSectionPose,
   computeNodeLocalBoundsMm,
   formatSectionOffsetMm,
+  handleExternalSectionClipCleared,
   handleSectionKeyDown,
   isEditableKeyboardTarget,
   parseSectionOffsetInput,
@@ -381,6 +382,222 @@ describe("SectionSliderInteraction (Shift 1/10 sensitivity and post-Esc lockout)
     expect(slider.onPointerUp(sliderEvt({ pointerId: 3, clientX: 210, buttons: 0 }))).toBe(true);
     expect(onCommit).not.toHaveBeenCalled();
     expect(slider.isPointerControlled()).toBe(false);
+  });
+
+  it("drops saved snapshot before cancelling slider drag on external clip clear so removed clips are never re-applied", () => {
+    let value = 30;
+    let active = true;
+    let draggingPointerId: number | null = null;
+    let lastCommitted: { nodeId: string; offsetMm: number } | null = {
+      nodeId: "node/tube_and_block/tube_inst",
+      offsetMm: 30,
+    };
+    let appliedClip: { nodeId: string; offsetMm: number } | null = {
+      nodeId: "node/tube_and_block/tube_inst",
+      offsetMm: 30,
+    };
+    let nodePresent = true;
+
+    const setSectionClip = vi.fn((next: { nodeId: string; offsetMm: number }) => {
+      if (!nodePresent) {
+        throw new Error(`no node ${next.nodeId} on screen`);
+      }
+      appliedClip = next;
+    });
+
+    const restoreLastCommitted = vi.fn(() => {
+      if (!lastCommitted) return;
+      value = lastCommitted.offsetMm;
+      setSectionClip(lastCommitted);
+    });
+
+    const onPreview = vi.fn((v: number) => {
+      value = v;
+    });
+    const onCommit = vi.fn();
+    const slider = new SectionSliderInteraction({
+      setPointerCapture: vi.fn(),
+      releasePointerCapture: vi.fn(),
+      onDragStart: (pid) => {
+        draggingPointerId = pid;
+      },
+      onPreview,
+      onDragEnd: () => {
+        draggingPointerId = null;
+      },
+      onCommit,
+      onCancel: restoreLastCommitted,
+    });
+
+    const rect = { left: 0, width: 274 };
+    const range = { min: -9, max: 69 };
+
+    // Case A: User holds slider while target instance is renamed / removed on reload.
+    expect(slider.onPointerDown(sliderEvt({ pointerId: 4, clientX: 137 }), rect, range, value)).toBe(true);
+    expect(slider.onPointerMove(sliderEvt({ pointerId: 4, clientX: 167 }))).toBe(true);
+    expect(draggingPointerId).toBe(4);
+
+    nodePresent = false;
+    appliedClip = null;
+    setSectionClip.mockClear();
+    onPreview.mockClear();
+
+    expect(() =>
+      handleExternalSectionClipCleared({
+        dropSnapshot: () => {
+          active = false;
+          lastCommitted = null;
+        },
+        cancelHandle: () => {},
+        cancelSlider: () => {
+          slider.cancelDrag();
+        },
+        clearDragging: () => {
+          draggingPointerId = null;
+        },
+        deactivateUi: () => {
+          active = false;
+        },
+      }),
+    ).not.toThrow();
+
+    expect(active).toBe(false);
+    expect(draggingPointerId).toBeNull();
+    expect(appliedClip).toBeNull();
+    expect(setSectionClip).not.toHaveBeenCalled();
+
+    // Trailing movement & release of the held pointer must emit 0 previews and 0 commits.
+    expect(slider.onPointerMove(sliderEvt({ pointerId: 4, clientX: 197, buttons: 1 }))).toBe(true);
+    expect(slider.onPointerUp(sliderEvt({ pointerId: 4, clientX: 197, buttons: 0 }))).toBe(true);
+    expect(onPreview).not.toHaveBeenCalled();
+    expect(onCommit).not.toHaveBeenCalled();
+
+    // Case B: Node still exists when clip is cleared externally during slider drag -> clip must stay null.
+    nodePresent = true;
+    active = true;
+    value = 30;
+    lastCommitted = { nodeId: "node/tube_and_block/tube_inst", offsetMm: 30 };
+    appliedClip = { nodeId: "node/tube_and_block/tube_inst", offsetMm: 30 };
+    slider.resetCancelledPointer();
+
+    expect(slider.onPointerDown(sliderEvt({ pointerId: 5, clientX: 137 }), rect, range, value)).toBe(true);
+    expect(slider.onPointerMove(sliderEvt({ pointerId: 5, clientX: 157 }))).toBe(true);
+
+    appliedClip = null;
+    setSectionClip.mockClear();
+    handleExternalSectionClipCleared({
+      dropSnapshot: () => {
+        active = false;
+        lastCommitted = null;
+      },
+      cancelHandle: () => {},
+      cancelSlider: () => {
+        slider.cancelDrag();
+      },
+      clearDragging: () => {
+        draggingPointerId = null;
+      },
+      deactivateUi: () => {
+        active = false;
+      },
+    });
+    expect(active).toBe(false);
+    expect(appliedClip).toBeNull();
+    expect(setSectionClip).not.toHaveBeenCalled();
+
+    // Reopening resets cancelled-pointer lockout so keyboard range edits work immediately.
+    slider.resetCancelledPointer();
+    expect(slider.isPointerControlled()).toBe(false);
+  });
+
+  it("keeps the slider pinned at track ends while the pointer overshoots outside the track", () => {
+    let value = 30;
+    const onPreview = vi.fn((v: number) => {
+      value = v;
+    });
+    const slider = new SectionSliderInteraction({
+      setPointerCapture: vi.fn(),
+      releasePointerCapture: vi.fn(),
+      onDragStart: vi.fn(),
+      onPreview,
+      onDragEnd: vi.fn(),
+      onCommit: vi.fn(),
+      onCancel: vi.fn(),
+    });
+
+    // Track spans [7, 267] (width 260 px) for [-9, 69] mm -> 0.3 mm/px; thumb at 30 mm is at x = 137.
+    const rect = { left: 0, width: 274 };
+    const range = { min: -9, max: 69 };
+
+    expect(slider.onPointerDown(sliderEvt({ pointerId: 8, clientX: 137 }), rect, range, value)).toBe(true);
+    // Overshoot 60 px past right end (267 + 60 = 327) -> pinned at 69 mm.
+    expect(slider.onPointerMove(sliderEvt({ pointerId: 8, clientX: 327 }))).toBe(true);
+    expect(value).toBe(69);
+
+    // Move back 30 px (still 30 px outside right end at 297) -> stays pinned at 69 mm with 0 previews.
+    onPreview.mockClear();
+    expect(slider.onPointerMove(sliderEvt({ pointerId: 8, clientX: 297 }))).toBe(true);
+    expect(value).toBe(69);
+    expect(onPreview).not.toHaveBeenCalled();
+
+    // Re-enter track by 10 px (267 - 10 = 257) -> resumes 1:1 at 66.0 mm.
+    expect(slider.onPointerMove(sliderEvt({ pointerId: 8, clientX: 257 }))).toBe(true);
+    expect(value).toBeCloseTo(66, 6);
+
+    // Symmetric overshoot 60 px past left end (7 - 60 = -53) -> pinned at -9 mm; back 30 px (-23) stays -9 mm.
+    expect(slider.onPointerMove(sliderEvt({ pointerId: 8, clientX: -53 }))).toBe(true);
+    expect(value).toBe(-9);
+    onPreview.mockClear();
+    expect(slider.onPointerMove(sliderEvt({ pointerId: 8, clientX: -23 }))).toBe(true);
+    expect(value).toBe(-9);
+    expect(onPreview).not.toHaveBeenCalled();
+
+    // Re-enter left end by 10 px (7 + 10 = 17) -> resumes 1:1 at -6.0 mm.
+    expect(slider.onPointerMove(sliderEvt({ pointerId: 8, clientX: 17 }))).toBe(true);
+    expect(value).toBeCloseTo(-6, 6);
+    expect(slider.onPointerUp(sliderEvt({ pointerId: 8, clientX: 17, buttons: 0 }))).toBe(true);
+
+    // Shift fine drag starting mid-track past trackRight (without hitting maxMm) still tracks smoothly.
+    value = 30;
+    expect(slider.onPointerDown(sliderEvt({ pointerId: 9, clientX: 137, shiftKey: true }), rect, range, value)).toBe(true);
+    expect(slider.onPointerMove(sliderEvt({ pointerId: 9, clientX: 327, shiftKey: true }))).toBe(true);
+    expect(value).toBeCloseTo(35.7, 4);
+    expect(slider.onPointerMove(sliderEvt({ pointerId: 9, clientX: 297, shiftKey: true }))).toBe(true);
+    expect(value).toBeCloseTo(34.8, 4);
+    expect(slider.onPointerUp(sliderEvt({ pointerId: 9, clientX: 297, buttons: 0 }))).toBe(true);
+  });
+
+  it("refreshes the slider starting offset after focusSlider blurs and commits a dirty numeric input", () => {
+    let liveValue = 30;
+    const onPreview = vi.fn((v: number) => {
+      liveValue = v;
+    });
+    const onCommit = vi.fn();
+    const slider = new SectionSliderInteraction({
+      setPointerCapture: vi.fn(),
+      releasePointerCapture: vi.fn(),
+      // Simulates numeric input onBlur synchronously committing 50 mm when slider receives focus.
+      focusSlider: () => {
+        liveValue = 50;
+      },
+      getCurrentOffsetMm: () => liveValue,
+      onDragStart: vi.fn(),
+      onPreview,
+      onDragEnd: vi.fn(),
+      onCommit,
+      onCancel: vi.fn(),
+    });
+
+    const rect = { left: 0, width: 274 };
+    const range = { min: -9, max: 69 };
+
+    // Passed stale render closure value (30), holding Shift and dragging +40 px (+1.2 mm) must advance from 50 -> 51.2.
+    expect(slider.onPointerDown(sliderEvt({ pointerId: 10, clientX: 137, shiftKey: true }), rect, range, 30)).toBe(true);
+    expect(onPreview).not.toHaveBeenCalled();
+    expect(slider.onPointerMove(sliderEvt({ pointerId: 10, clientX: 177, shiftKey: true }))).toBe(true);
+    expect(liveValue).toBeCloseTo(51.2, 6);
+    expect(slider.onPointerUp(sliderEvt({ pointerId: 10, clientX: 177, buttons: 0 }))).toBe(true);
+    expect(onCommit).toHaveBeenCalledWith(51.2);
   });
 
   it("never submits empty or unedited numeric input and preserves 3-decimal precision", () => {
