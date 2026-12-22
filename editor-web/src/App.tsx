@@ -6,6 +6,8 @@ import { Dock } from "@/components/Dock";
 import { FeatureDialog, type DialogRequest } from "@/components/FeatureDialog";
 import { SelectionBar } from "@/components/SelectionBar";
 import { ExplodeStepsPanel } from "@/components/ExplodeStepsPanel";
+import { AnnotationsPanel } from "@/components/AnnotationsPanel";
+import { AnnotationsOverlay } from "@/components/AnnotationsOverlay";
 import { MeasurementSelectionPanel } from "@/components/MeasurementSelectionPanel";
 import { selectionAnchorMm } from "@/lib/selection-anchor";
 import { SketchScene } from "@/components/SketchScene";
@@ -41,6 +43,7 @@ import { addConnectorFrame, connectorFrameFromFace, setConnectorsCommand, setRef
 import { useAssemblyEditor, useConnectorDraft } from "@/lib/useAssembly";
 import { useInspectionTools } from "@/lib/useInspectionTools";
 import { useExplodeSteps } from "@/lib/useExplodeSteps";
+import { useAnnotations } from "@/lib/useAnnotations";
 import { useMeasurementSelection } from "@/lib/useMeasurementSelection";
 import { activateMeasurement } from "@/lib/measure-selection";
 import { Header } from "@/components/Header";
@@ -1746,12 +1749,24 @@ export function App() {
   // explode steps move parts on screen only; the placing, drawing and sketching tools read positions from the screen,
   // so the parts go back while one of them is in use (measurement picks entities, not positions: it keeps its routing)
   const explode = useExplodeSteps(viewRef, previewState, sceneVersion, otherToolActive || placingHole || mode !== "code");
+  // annotations use M-03's single inspection-tool slot too: measurement and annotating stop each other first
+  const annotation = useAnnotations(viewRef, sceneVersion, otherToolActive || placingHole || mode !== "code");
   const toggleMeasurement = () => {
     if (measurement.active) {
       measurement.stop();
       return;
     }
+    annotation.stop();
     activateMeasurement({ blocked: otherToolActive || loading !== null, placingHole }, closeDialog, measurement.start);
+  };
+  const toggleAnnotation = () => {
+    if (annotation.active) {
+      annotation.stop();
+      return;
+    }
+    if (otherToolActive || loading !== null || mode !== "code") return;
+    measurement.stop();
+    annotation.start();
   };
 
   const viewportHighlights = useMemo(() => {
@@ -1837,22 +1852,52 @@ export function App() {
                   onSketchPick={pickSketch}
                   sketching={sketching}
                 />
-                <div className="absolute left-2 top-2 z-10">
-                  <Button size="sm" variant={measurement.active ? "default" : "outline"}
-                    aria-pressed={measurement.active}
-                    disabled={!measurement.active && (otherToolActive || loading !== null)}
-                    onClick={toggleMeasurement}>
-                    {measurement.active ? t("Exit measurement") : t("Measure")}
-                  </Button>
-                  {measurement.active && (
-                    <MeasurementSelectionPanel
-                      state={measurement.state}
-                      onFilter={measurement.filter}
-                      onHover={measurement.setHover}
-                      onChoose={measurement.choose}
-                      onCancelChoices={measurement.cancelChoices}
-                      onClear={measurement.clear}
-                    />
+                {mode === "code" && <AnnotationsOverlay snapshot={annotation.snapshot} />}
+                <div className="absolute left-2 top-2 z-10 flex items-start gap-2">
+                  <div>
+                    <Button size="sm" variant={measurement.active ? "default" : "outline"}
+                      aria-pressed={measurement.active}
+                      disabled={!measurement.active && (otherToolActive || loading !== null)}
+                      onClick={toggleMeasurement}>
+                      {measurement.active ? t("Exit measurement") : t("Measure")}
+                    </Button>
+                    {measurement.active && (
+                      <MeasurementSelectionPanel
+                        state={measurement.state}
+                        onFilter={measurement.filter}
+                        onHover={measurement.setHover}
+                        onChoose={measurement.choose}
+                        onCancelChoices={measurement.cancelChoices}
+                        onClear={measurement.clear}
+                      />
+                    )}
+                  </div>
+                  {mode === "code" && (
+                    <div>
+                      <Button size="sm" variant={annotation.active ? "default" : "outline"}
+                        aria-pressed={annotation.active}
+                        disabled={!annotation.active && (otherToolActive || loading !== null)}
+                        onClick={toggleAnnotation}>
+                        {annotation.active ? t("Exit annotating") : t("Annotate")}
+                      </Button>
+                      <AnnotationsPanel
+                        annotations={annotation.annotations}
+                        active={annotation.active}
+                        draft={annotation.draft}
+                        editing={annotation.editing}
+                        hint={annotation.hint}
+                        inputRef={annotation.inputRef}
+                        onChangeDraft={annotation.setDraftText}
+                        onSubmitDraft={annotation.submitDraft}
+                        onCancelDraft={annotation.cancelDraft}
+                        onChangeEdit={annotation.setEditText}
+                        onSubmitEdit={annotation.submitEdit}
+                        onCancelEdit={annotation.cancelEdit}
+                        onEdit={annotation.edit}
+                        onDelete={annotation.remove}
+                        onStop={annotation.stop}
+                      />
+                    </div>
                   )}
                 </div>
                 {mode === "code" && (

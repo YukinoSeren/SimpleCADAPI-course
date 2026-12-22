@@ -30,6 +30,7 @@ import {
 } from './section-pick';
 import type { PreviewStateStore } from '../lib/preview-state';
 import { SectionQueries } from '../lib/section-queries';
+import { AnnotationLayer, type AnnotationItem, type AnnotationSnapshot } from './annotation-layer';
 
 export type { LiveGeometryPayload, SectionClipInput, SectionClipState };
 import type { PackageFiles } from './product-package';
@@ -80,6 +81,8 @@ function vertexWorldPoint(points: THREE.Points, index: number): THREE.Vector3 {
 export class SceneView implements InspectionSectionVisibility {
   readonly engine: BRepRenderer;
   readonly sectionContours: SectionQueries | null;
+  /** Editable annotations and their same-frame visibility snapshot (IA-04). */
+  readonly annotations: AnnotationLayer;
   /** Direct camera control (sketch mode parks the trackball and drives the camera through it). */
   readonly rig: CameraRig;
   private inspectionTool: ((event: PointerEvent) => void) | null = null;
@@ -110,6 +113,15 @@ export class SceneView implements InspectionSectionVisibility {
     this.engine = new BRepRenderer(host, { background: options.background, theme: options.theme, ssao: options.ssao, seams: options.seams });
     this.rig = new CameraRig(this.engine);
     this.sectionContours = options.previewState ? new SectionQueries(this, options.previewState) : null;
+    this.annotations = new AnnotationLayer({
+      presentedFrame: () => this.engine.presentedFrame,
+      keepsPoint: (nodeId, worldPoint) => this.keepsPoint(nodeId, worldPoint),
+      nearestVisibleSurface: (ray) => this.nearestVisibleSurface(ray),
+      getSectionClip: () => this.getSectionClip(),
+      nodeOccurrence: (nodeId) => this.engine.nodeOccurrence(nodeId),
+      onFramePresented: (listener) => this.engine.onFramePresented(listener),
+      requestFrame: () => this.engine.requestFrame(),
+    });
     // a finer level of detail: the marks are built again on the new triangles
     this.unbindGeometry = this.engine.onGeometryChanged(() => this.rebuildMarks());
     if (options.interactive !== false) {
@@ -285,6 +297,21 @@ export class SceneView implements InspectionSectionVisibility {
     const sidecar = this.sidecarFor(node);
     const nodeObject = this.engine.nodeObject?.(nodeId);
     return sectionKeepsEntityInNode({ clip, nodeId, kind, entityId, nodeObject, sidecar });
+  }
+
+  /** Replace the editable annotations; the layer re-evaluates them against the presented frame and the section. */
+  setAnnotations(records: readonly AnnotationItem[]): void {
+    this.annotations.setAnnotations(records);
+  }
+
+  /** Re-evaluate the annotations now (e.g. after an edit) and ask for one presented frame. */
+  rebuildAnnotations(): void {
+    this.annotations.rebuild();
+  }
+
+  /** The latest same-frame visible/hidden annotation snapshot (IA-06 freezes this with the presented frame). */
+  annotationSnapshot(): AnnotationSnapshot {
+    return this.annotations.snapshot();
   }
 
   pick(event: PointerEvent): PickResult | null {
@@ -775,6 +802,7 @@ export class SceneView implements InspectionSectionVisibility {
     this.rig.cancelAnimation();
     this.unbindClick?.();
     this.unbindGeometry?.();
+    this.annotations.dispose();
     this.sectionContours?.dispose();
     this.clearSectionClip();
     this.engine.dispose();

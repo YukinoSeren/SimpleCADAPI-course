@@ -1,0 +1,132 @@
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { describe, expect, it } from 'vitest';
+
+import { ANNOTATION_STYLE, annotationArrowPoints, type AnnotationItem, type AnnotationSnapshot, type VisibleAnnotation } from '@/scene/annotation-layer';
+import { AnnotationsOverlay } from './AnnotationsOverlay';
+import { AnnotationsPanel } from './AnnotationsPanel';
+
+const ITEM: AnnotationItem = {
+  id: 'note-1',
+  text: '检查此孔',
+  occurrenceKey: 'occ/pair/lid',
+  nodeId: 'node/pair/lid',
+  entityId: 'entity/cube/face/f-3',
+  topologyToken: 'f-3',
+  localCadPointMm: [10, 20, 30],
+  label_offset_local_mm: [6, 6, 0],
+  poseRevision: 1,
+  anchor_world_mm_at_save: [10, 20, 30],
+};
+
+const VISIBLE: VisibleAnnotation = {
+  id: 'note-1',
+  text: '检查此孔',
+  occurrenceKey: 'occ/pair/lid',
+  nodeId: 'node/pair/lid',
+  localCadPointMm: [10, 20, 30],
+  label_offset_local_mm: [6, 6, 0],
+  anchorWorldM: [0.01, 0.02, 0.03],
+  labelWorldM: [0.016, 0.026, 0.03],
+  anchorCss: [400, 300],
+  labelCss: [430, 270],
+  anchorClientCss: [520, 380],
+  labelClientCss: [550, 350],
+  anchorDepthM: 1,
+  surfaceDepthM: 1,
+};
+
+const SNAPSHOT: AnnotationSnapshot = {
+  frame: {
+    viewportGeneration: 1, frameId: 2, sceneGeneration: 1, poseRevision: 1,
+    bindingId: 'server-a:1.1.1', serverInstanceId: 'server-a',
+  },
+  viewport: { originCss: [120, 80], widthCss: 800, heightCss: 600, pixelRatio: 2, drawingBuffer: [1600, 1200] },
+  section: { nodeId: 'node/pair/lid', revision: 1, poseRevision: 1 },
+  visible: [VISIBLE],
+  hidden: [],
+  style: ANNOTATION_STYLE,
+};
+
+function panel(overrides: Partial<Parameters<typeof AnnotationsPanel>[0]> = {}) {
+  return renderToStaticMarkup(createElement(AnnotationsPanel, {
+    annotations: [],
+    active: false,
+    draft: null,
+    editing: null,
+    hint: null,
+    inputRef: () => {},
+    onChangeDraft: () => {},
+    onSubmitDraft: () => {},
+    onCancelDraft: () => {},
+    onChangeEdit: () => {},
+    onSubmitEdit: () => {},
+    onCancelEdit: () => {},
+    onEdit: () => {},
+    onDelete: () => {},
+    onStop: () => {},
+    ...overrides,
+  }));
+}
+
+describe('annotations panel', () => {
+  it('renders nothing when there is no note, draft, edit or prompt', () => {
+    expect(panel()).toBe('');
+  });
+
+  it('shows the pick prompt and exit button while annotating', () => {
+    const html = panel({ active: true });
+    expect(html).toContain('Annotations');
+    expect(html).toContain('Click a model surface to add an annotation.');
+    expect(html).toContain('Exit annotating');
+  });
+
+  it('shows the text input for a new draft and for an edit, with the hint', () => {
+    const draft = panel({ active: true, draft: { hit: {} as never, text: '草稿' }, hint: '请输入批注文字。' });
+    expect(draft).toContain('New annotation');
+    expect(draft).toContain('Annotation text');
+    expect(draft).toContain('草稿');
+    expect(draft).toContain('请输入批注文字。');
+    expect(draft).toContain('Save');
+    expect(draft).toContain('Cancel');
+
+    const editing = panel({ annotations: [ITEM], editing: { id: 'note-1', text: '改一下' } });
+    expect(editing).toContain('Edit annotation');
+    expect(editing).toContain('改一下');
+  });
+
+  it('lists annotations with edit and delete controls', () => {
+    const html = panel({ annotations: [ITEM] });
+    expect(html).toContain('检查此孔');
+    expect(html).toContain('aria-label="Edit annotation"');
+    expect(html).toContain('aria-label="Delete annotation"');
+  });
+});
+
+describe('annotations overlay', () => {
+  it('draws the leader line and arrowhead at the anchor and places the label', () => {
+    const html = renderToStaticMarkup(createElement(AnnotationsOverlay, { snapshot: SNAPSHOT }));
+    expect(html).toContain('data-annotations-overlay');
+    expect(html).toContain('检查此孔');
+    expect(html).toContain('<line');
+    expect(html).toContain('<polygon');
+    expect(html).toContain('data-annotation-id="note-1"');
+    expect(html).toContain('viewBox="0 0 800 600"');
+  });
+
+  it('computes an arrowhead whose tip is the anchor and whose base lies toward the label', () => {
+    const arrow = annotationArrowPoints(VISIBLE, ANNOTATION_STYLE);
+    expect(arrow.line[2]).toBeCloseTo(VISIBLE.anchorCss[0] - Math.cos(Math.atan2(30, -30)) * ANNOTATION_STYLE.arrowLengthPx, 9);
+    expect(arrow.head[0]).toBe(VISIBLE.anchorCss[0]);
+    expect(arrow.head[1]).toBe(VISIBLE.anchorCss[1]);
+    const baseCentreX = (arrow.head[2] + arrow.head[4]) / 2;
+    const baseCentreY = (arrow.head[3] + arrow.head[5]) / 2;
+    expect(Math.hypot(baseCentreX - VISIBLE.anchorCss[0], baseCentreY - VISIBLE.anchorCss[1])).toBeCloseTo(ANNOTATION_STYLE.arrowLengthPx, 9);
+    const degenerate = annotationArrowPoints({ anchorCss: [10, 10], labelCss: [10, 10] }, ANNOTATION_STYLE);
+    expect(degenerate.head.every(Number.isFinite)).toBe(true);
+  });
+
+  it('renders nothing without a frame or visible annotations', () => {
+    expect(renderToStaticMarkup(createElement(AnnotationsOverlay, { snapshot: { ...SNAPSHOT, visible: [] } }))).toBe('');
+  });
+});

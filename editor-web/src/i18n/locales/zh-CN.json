@@ -1309,5 +1309,17 @@
   "Reset explode": "复位拆解",
   "Previous step": "上一步",
   "Next step": "下一步",
-  "Explode steps wait while another tool is in use.": "其他工具使用期间，拆解步进暂停并保持装配态。"
+  "Explode steps wait while another tool is in use.": "其他工具使用期间，拆解步进暂停并保持装配态。",
+  "Annotate": "批注",
+  "Exit annotating": "退出批注",
+  "Annotations": "批注",
+  "Annotation list": "批注列表",
+  "New annotation": "新建批注",
+  "Edit annotation": "编辑批注",
+  "Delete annotation": "删除批注",
+  "Annotation text": "批注文字",
+  "Save": "保存",
+  "Edit": "编辑",
+  "Click a model surface to add an annotation.": "点击模型表面添加批注。",
+  "Annotation text is required.": "请输入批注文字。"
 }
