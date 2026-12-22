@@ -154,6 +154,25 @@ describe("one inspection receiver per viewport", () => {
     expect(measure).toHaveBeenCalledOnce();
   });
 
+  it.each([
+    ["range", true], ["checkbox", true], ["radio", true], ["button", true],
+    ["text", false], ["number", false],
+  ] as const)("routes Esc from input[type=%s] during a section drag without exiting measurement", (type, cancels) => {
+    const { tools, host, start, key } = setup();
+    Object.assign(host, {
+      type,
+      closest: (query: string) => query.split(",").some(s => s.trim() === "input") ? host : null,
+    });
+    start();
+    const cancelDrag = vi.fn();
+    tools.registerSection({ pointerId: () => 5, cancelDrag, onKeyDown: vi.fn() });
+
+    expect(key()).toBe(cancels);
+    if (cancels) expect(cancelDrag).toHaveBeenCalledExactlyOnceWith("escape");
+    else expect(cancelDrag).not.toHaveBeenCalled();
+    expect(tools.active).toBe("measurement");
+  });
+
   it.each(["escape", "blur", "pointercancel"] as const)("cancels a captured 2 px gesture on %s without leaking its release", (reason) => {
     const { tools, host, canvas, view, key, start, measure, ordinary } = setup();
     const pointer = (name: string, x: number) => Object.assign(new Event(name), { pointerId: 5, button: 0, clientX: x, clientY: 5 });
