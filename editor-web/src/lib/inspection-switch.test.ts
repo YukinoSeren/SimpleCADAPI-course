@@ -105,6 +105,32 @@ describe("one inspection receiver per viewport", () => {
     expect(close).toHaveBeenCalledOnce();
   });
 
+  it("keeps the latest section registration when an old cleanup reuses the same callbacks", () => {
+    const { tools, start, key, unmount } = setup();
+    const exit = vi.fn();
+    start(exit);
+    let pointer: number | null = 7;
+    const section = {
+      pointerId: () => pointer,
+      cancelDrag: vi.fn(() => { pointer = null; }),
+      onKeyDown: vi.fn(() => true),
+    };
+    const releaseOld = tools.registerSection(section);
+    const releaseCurrent = tools.registerSection(section);
+    releaseOld();
+    expect(key()).toBe(true);
+    expect(section.cancelDrag).toHaveBeenCalledExactlyOnceWith("escape");
+    expect(exit).not.toHaveBeenCalled();
+    expect(tools.active).toBe("measurement");
+
+    releaseOld();
+    expect(key("X")).toBe(true);
+    releaseCurrent();
+    expect(key("X")).toBe(false);
+    expect(section.onKeyDown).toHaveBeenCalledOnce();
+    unmount();
+  });
+
   it("respects editing, active modelling and the explicit pending-hole exception", () => {
     const { tools, annotate, key, start, click, measure } = setup();
     annotate(() => true);
