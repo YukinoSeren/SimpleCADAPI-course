@@ -35,13 +35,14 @@ function consume(event: KeyEvent) {
 export class InspectionSwitch {
   private view: SceneView | null = null;
   private owner: Owner | null = null;
-  private section: Section | null = null;
+  private sectionRegistration: { callbacks: Section } | null = null;
   private blocked = false;
   private placingHole = false;
   private cancelled: number | null = null;
   private detach?: () => void;
 
   get active() { return this.owner?.kind ?? null; }
+  private get section() { return this.sectionRegistration?.callbacks; }
 
   mount(view: SceneView, host: Window = window) {
     this.detach?.();
@@ -56,7 +57,7 @@ export class InspectionSwitch {
       if (this.detach !== detach) return;
       this.detach = undefined;
       this.stop();
-      this.section = null;
+      this.sectionRegistration = null;
       this.view = null;
       this.cancelled = null;
       host.removeEventListener("keydown", this.key, true);
@@ -82,8 +83,10 @@ export class InspectionSwitch {
   }
 
   registerSection(callbacks: Section) {
-    this.section = callbacks;
-    return () => { if (this.section === callbacks) this.section = null; };
+    // A remounted panel may reuse its callbacks. Each cleanup owns only its registration.
+    const registration = { callbacks };
+    this.sectionRegistration = registration;
+    return () => { if (this.sectionRegistration === registration) this.sectionRegistration = null; };
   }
 
   activateAnnotation(callbacks: { onHit: InspectionPickReceiver; onExit(): void; editing(): boolean }) {
