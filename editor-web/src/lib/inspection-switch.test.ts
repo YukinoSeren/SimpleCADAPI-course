@@ -13,7 +13,7 @@ function setup() {
   const measure = vi.fn();
   const annotation = vi.fn();
   const view = Object.assign(Object.create(SceneView.prototype) as SceneView, {
-    engine: { domElement: canvas, setVertexCloudsVisible: vi.fn() },
+    engine: { domElement: canvas, setVertexCloudsVisible: vi.fn(), nodes: [{}] },
     onPick: ordinary, onClear: vi.fn(), pick: vi.fn(() => ({ nodeId: "part" })),
     pickInspectionHit: vi.fn(() => ({ occurrenceKey: "part" } as InspectionHit)),
   });
@@ -69,6 +69,23 @@ describe("one inspection receiver per viewport", () => {
     }
     expect(measure).not.toHaveBeenCalled();
     expect(annotation).toHaveBeenCalledTimes(50);
+  });
+
+  it("releases the annotation callback on model clear, including a late exit after switching models", () => {
+    const { tools, view, click, ordinary, start, measure } = setup();
+    const onExit = vi.fn();
+    const onHit = vi.fn();
+    const old = tools.activateAnnotation({ onHit, onExit, editing: () => false });
+    view.engine.nodes.length = 0;
+    tools.sceneChanged();
+    expect(onExit).toHaveBeenCalledOnce();
+    click();
+    expect(ordinary).toHaveBeenCalledOnce();
+    expect(onHit).not.toHaveBeenCalled();
+    start();
+    old();
+    click();
+    expect(measure).toHaveBeenCalledOnce();
   });
 
   it("cancels candidate choices first, leaves persistent clipping up, then hands Esc to its panel", () => {
