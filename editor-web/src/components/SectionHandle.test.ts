@@ -21,6 +21,7 @@ function makePointerEvent(
   const event: HandlePointerEventLike = {
     pointerId: overrides.pointerId ?? 7,
     button: overrides.button ?? 0,
+    buttons: overrides.buttons ?? 1,
     clientX: overrides.clientX ?? 200,
     clientY: overrides.clientY ?? 200,
     shiftKey: overrides.shiftKey ?? false,
@@ -64,6 +65,7 @@ function createHarness(opts?: { enabled?: boolean; initialOffsetMm?: number; axi
   const setControlsEnabled = vi.fn();
   const setPointerCapture = vi.fn();
   const releasePointerCapture = vi.fn();
+  const blurActiveInput = vi.fn();
   const onDragStateChange = vi.fn();
   const onDragMove = vi.fn((next: number) => {
     offsetMm = next;
@@ -99,6 +101,7 @@ function createHarness(opts?: { enabled?: boolean; initialOffsetMm?: number; axi
     setControlsEnabled,
     setPointerCapture,
     releasePointerCapture,
+    blurActiveInput,
     onDragStateChange,
     onDragMove,
     onDragCommit,
@@ -119,6 +122,7 @@ function createHarness(opts?: { enabled?: boolean; initialOffsetMm?: number; axi
     setControlsEnabled,
     setPointerCapture,
     releasePointerCapture,
+    blurActiveInput,
     onDragStateChange,
     onDragMove,
     onDragCommit,
@@ -239,4 +243,41 @@ describe("SectionHandleInteraction drag, Shift 1/10 sensitivity, wheel steps, an
       expect(h.interaction.onClick(laterClick.event)).toBe(false);
     },
   );
+
+  it("clears cancelled pointer tracking when pointerup occurs outside canvas or is intercepted, and blurs focused inputs on handle press", () => {
+    const h = createHarness({ initialOffsetMm: 30 });
+    const down = makePointerEvent({ pointerId: 1, clientX: 200, clientY: 190, buttons: 1 });
+    expect(h.interaction.onPointerDown(down.event)).toBe(true);
+    expect(h.blurActiveInput).toHaveBeenCalledTimes(1);
+
+    expect(h.interaction.cancelDrag()).toBe(true);
+    expect(h.onDragCancel).toHaveBeenCalledTimes(1);
+
+    // Case A: pointerup happened outside canvas (never reached domElement) -> hover move with buttons === 0 clears stale pointerId.
+    const hoverMove = makePointerEvent({ pointerId: 1, clientX: 50, clientY: 50, buttons: 0 });
+    expect(h.interaction.onPointerMove(hoverMove.event)).toBe(false);
+    expect(hoverMove.stopImmediatePropagation).not.toHaveBeenCalled();
+
+    // Immediate next click/orbit on the canvas (outside handle) must NOT be swallowed even within 400 ms.
+    const orbitDown = makePointerEvent({ pointerId: 1, button: 2, buttons: 2, clientX: 50, clientY: 50 });
+    expect(h.interaction.onPointerDown(orbitDown.event)).toBe(false);
+    const orbitMove = makePointerEvent({ pointerId: 1, button: 2, buttons: 2, clientX: 80, clientY: 60 });
+    expect(h.interaction.onPointerMove(orbitMove.event)).toBe(false);
+    const orbitUp = makePointerEvent({ pointerId: 1, button: 2, buttons: 0, clientX: 80, clientY: 60 });
+    expect(h.interaction.onPointerUp(orbitUp.event)).toBe(false);
+    const canvasClick = makeClickEvent();
+    expect(h.interaction.onClick(canvasClick.event)).toBe(false);
+
+    // Case B: pointerup intercepted by M-04 -> next press with same pointerId outside handle clears stale id immediately.
+    const down2 = makePointerEvent({ pointerId: 1, clientX: 200, clientY: 190, buttons: 1 });
+    expect(h.interaction.onPointerDown(down2.event)).toBe(true);
+    expect(h.interaction.cancelDrag()).toBe(true);
+    // No pointermove(buttons:0) and no pointerup reached the handle; user directly clicks a block at (50, 50).
+    const blockDown = makePointerEvent({ pointerId: 1, button: 0, buttons: 1, clientX: 50, clientY: 50 });
+    expect(h.interaction.onPointerDown(blockDown.event)).toBe(false);
+    const blockUp = makePointerEvent({ pointerId: 1, button: 0, buttons: 0, clientX: 50, clientY: 50 });
+    expect(h.interaction.onPointerUp(blockUp.event)).toBe(false);
+    const blockClick = makeClickEvent();
+    expect(h.interaction.onClick(blockClick.event)).toBe(false);
+  });
 });

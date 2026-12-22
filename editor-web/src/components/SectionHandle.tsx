@@ -127,6 +127,7 @@ export type HandleGeometrySnapshot = {
 export type HandlePointerEventLike = {
   readonly pointerId: number;
   readonly button: number;
+  readonly buttons: number;
   readonly clientX: number;
   readonly clientY: number;
   readonly shiftKey: boolean;
@@ -160,6 +161,7 @@ export type SectionHandleControllerCallbacks = {
   readonly setControlsEnabled: (enabled: boolean) => void;
   readonly setPointerCapture: (pointerId: number) => void;
   readonly releasePointerCapture: (pointerId: number) => void;
+  readonly blurActiveInput?: () => void;
   readonly onHoverChange?: (hovering: boolean) => void;
   readonly onDragStateChange: (pointerId: number | null) => void;
   readonly onDragMove: (offsetMm: number) => void;
@@ -231,6 +233,10 @@ export class SectionHandleInteraction {
   }
 
   onPointerDown(event: HandlePointerEventLike): boolean {
+    // A new press with the same pointerId proves any previously cancelled press has ended
+    // (even if the prior pointerup occurred outside the canvas or was intercepted by M-04).
+    this.cancelledPointers.delete(event.pointerId);
+    this.suppressClickUntil = 0;
     if (event.button !== 0 || this.active) return false;
     const snap = this.hitTest(event.clientX, event.clientY);
     if (!snap) return false;
@@ -238,6 +244,8 @@ export class SectionHandleInteraction {
     event.preventDefault();
     event.stopPropagation();
     event.stopImmediatePropagation();
+    // Ensure a focused numeric input does not swallow Esc while dragging the 3D handle.
+    this.cb.blurActiveInput?.();
 
     const a = this.cb.projectWorldToScreen(snap.originWorld);
     const b = this.cb.projectWorldToScreen(snap.tipWorld);
@@ -252,7 +260,6 @@ export class SectionHandleInteraction {
     const ray = this.cb.rayFromClient(event.clientX, event.clientY);
     const initialScalar = ray ? projectRayOntoAxisM(ray, snap.originWorld, snap.axisWorld) : null;
 
-    this.cancelledPointers.delete(event.pointerId);
     this.active = {
       pointerId: event.pointerId,
       baseWorld: snap.originWorld.clone(),
@@ -276,6 +283,10 @@ export class SectionHandleInteraction {
   }
 
   onPointerMove(event: HandlePointerEventLike): boolean {
+    // No button held means the pointer has already been released outside the canvas or intercepted.
+    if (event.buttons === 0) {
+      this.cancelledPointers.delete(event.pointerId);
+    }
     if (this.cancelledPointers.has(event.pointerId)) {
       event.preventDefault();
       event.stopPropagation();
@@ -376,6 +387,11 @@ export class SectionHandleInteraction {
     this.cb.onDragStateChange(null);
     this.cb.onDragCancel();
     return true;
+  }
+
+  /** Clear stale cancelled-pointer tracking when a cancelled pointer is released outside the canvas. */
+  clearCancelledPointer(pointerId: number): void {
+    this.cancelledPointers.delete(pointerId);
   }
 
   onClick(event: HandleClickEventLike): boolean {
@@ -681,6 +697,12 @@ export function SectionHandle({
           // Ignore when pointer capture was already released.
         }
       },
+      blurActiveInput: () => {
+        const activeEl = document.activeElement;
+        if (activeEl instanceof HTMLElement && activeEl !== dom) {
+          activeEl.blur();
+        }
+      },
       onHoverChange: (next) => {
         setHovered(next);
         dom.style.cursor = next ? "grab" : "";
@@ -720,6 +742,10 @@ export function SectionHandle({
     const onBlur = () => {
       interaction.cancelDrag();
     };
+    const onWindowRelease = (event: PointerEvent) => {
+      if (event.target instanceof Node && dom.contains(event.target)) return;
+      interaction.clearCancelledPointer(event.pointerId);
+    };
 
     dom.addEventListener("pointerdown", onDown, true);
     dom.addEventListener("pointermove", onMove, true);
@@ -728,6 +754,8 @@ export function SectionHandle({
     dom.addEventListener("click", onClick, true);
     dom.addEventListener("wheel", onWheel, { capture: true, passive: false });
     window.addEventListener("blur", onBlur);
+    window.addEventListener("pointerup", onWindowRelease);
+    window.addEventListener("pointercancel", onWindowRelease);
 
     return () => {
       cancelHandleRef.current = null;
@@ -738,6 +766,8 @@ export function SectionHandle({
       dom.removeEventListener("click", onClick, true);
       dom.removeEventListener("wheel", onWheel, true);
       window.removeEventListener("blur", onBlur);
+      window.removeEventListener("pointerup", onWindowRelease);
+      window.removeEventListener("pointercancel", onWindowRelease);
       dom.style.cursor = "";
       interaction.dispose();
     };
