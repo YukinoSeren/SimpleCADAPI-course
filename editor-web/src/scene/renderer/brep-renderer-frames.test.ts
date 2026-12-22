@@ -11,6 +11,7 @@ import type { PreviewData, PreviewPart, PreviewTransform } from '../../lib/previ
 import { CAD_TO_GLTF } from '../cad-three';
 import { displayMatrix, type Vec3Mm } from '../explode-pose';
 import { ExplodePlayer } from '../explode-player';
+import { SceneLayerHost, type LayerViewLike } from '../layers/layer-host';
 import { frameIdentity, frameLocalCadToClientCss, frameLocalCadToWorld, frameWorldToClientCss, sameFrame, type FrameContext, type PresentedFrame } from '../presented-frame';
 
 vi.mock('three/webgpu', async (importOriginal) => {
@@ -525,5 +526,41 @@ describe('ExplodePlayer and its renderer', () => {
     expect(player.state).toEqual({ status: 'none' });
     player.attach(b.renderer);
     expect(player.state).toMatchObject({ status: 'ready', target: 0 });
+  });
+});
+
+describe('scene layers on moving parts', () => {
+  it('draws an anchored item at its part\'s pose in every presented frame of a transition', () => {
+    const rig = setUp();
+    const { renderer, player } = rig;
+    const view: LayerViewLike = { engine: renderer, nodes: renderer.nodes, nodeObject: (id) => renderer.nodeObject(id) };
+    // the layer comes first, as in SceneView (section contours), so its before-render hook runs before the player's
+    const host = new SceneLayerHost(view);
+    const item = host.layer('section-contour').add({ key: 'plate', object: new THREE.Group(), anchor: { nodeId: 'node/pair/plate' } });
+    const notified: number[] = [];
+    host.subscribe(() => notified.push(renderer.poseRevision));
+    const gaps: number[] = [];
+    const behind: number[] = []; // pose revisions the labels were re-projected for, against the frame's
+    const heights: number[] = [];
+    renderer.onFramePresented((frame) => {
+      const drawn = new THREE.Vector3().setFromMatrixPosition(item.holder.matrixWorld);
+      const part = new THREE.Vector3().setFromMatrixPosition(frameLocalCadToWorld(frame, 'node/pair/plate')!);
+      gaps.push(drawn.distanceTo(part));
+      heights.push(part.z);
+      behind.push(frame.poseRevision - notified.at(-1)!);
+    });
+    player.setSource({ plan: plan(), modelKey: 'model-1' });
+    for (const command of ['next', 'reset'] as const) {
+      player.request(command);
+      for (let i = 0; i < 30; i++) { rig.clock.now += 16; rig.draw(); }
+    }
+    expect(new Set(heights.map((z) => z.toFixed(6))).size).toBeGreaterThan(10); // it really was in transition
+    expect(Math.max(...heights)).toBeCloseTo(0.045, 9);
+    expect(heights.at(-1)).toBeCloseTo(0, 9);
+    expect(Math.max(...gaps)).toBeLessThan(1e-9);
+    expect(behind.filter((n) => n !== 0)).toEqual([]);
+    host.dispose();
+    player.request('next');
+    expect(() => { rig.clock.now += 16; rig.draw(); }).not.toThrow();
   });
 });
