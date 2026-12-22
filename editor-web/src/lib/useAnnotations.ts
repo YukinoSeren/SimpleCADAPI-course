@@ -7,7 +7,7 @@
  * onto `tools.activateAnnotation({ onHit, onExit, editing })`: `onExit` is `exitAnnotation()` (clears every temporary
  * tool state, keeps the committed annotations), and the direct tool registration below is replaced by the dispatcher. */
 
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { RefObject } from "react";
 
 import { t } from "@/i18n";
@@ -148,7 +148,6 @@ export function useAnnotations(
       `note-${++idCounter.current}`,
       current.text,
       current.frame,
-      view.verifiedModelRevision,
     );
     if (!item) {
       setHint(t("Annotation text is required."));
@@ -210,27 +209,27 @@ export function useAnnotations(
     return wasActive;
   }, []);
 
-  // Model identity for the panel: rebinding without a matching verified revision marks old notes instead of drawing
-  // them on new geometry.  These values change only with publish attempts, not with frames or camera moves.
+  // Model identity for the panel: after a rebinding an old note is marked on the card only when it cannot be
+  // restored through its creation-time definitionBindingKey (same part geometry/tessellation tolerance, resolved
+  // occurrence).  The binding id changes only with publish attempts, not with frames or camera moves.
   const subscribeState = useCallback((listener: () => void) => previewState.subscribe(listener), [previewState]);
   const bindingId = useSyncExternalStore(subscribeState, () => previewState.state?.bindingId ?? null);
-  const verifiedRevision = useSyncExternalStore(subscribeState, () => {
-    const state = previewState.state as unknown as Record<string, unknown> | null | undefined;
-    const value = state?.['modelRevision'] ?? state?.['model_revision'];
-    return typeof value === 'string' && /^sha256:[0-9a-f]{64}$/.test(value) ? value : null;
-  });
-  const statuses = useMemo(() => {
-    const result = new Map<string, AnnotationModelStatus>();
+  const [statuses, setStatuses] = useState<ReadonlyMap<string, AnnotationModelStatus>>(() => new Map());
+  useEffect(() => {
+    const view = viewRef.current;
+    const next = new Map<string, AnnotationModelStatus>();
     for (const item of annotations) {
       if (item.bindingId === undefined || item.bindingId === bindingId) continue;
-      if (verifiedRevision !== null && item.modelRevision !== undefined) {
-        if (item.modelRevision !== verifiedRevision) result.set(item.id, 'model-changed');
-      } else {
-        result.set(item.id, 'unverified');
-      }
+      const resolved = view?.nodeIdForOccurrence(item.occurrenceKey) ?? null;
+      const occurrence = resolved ? view?.engine.nodeOccurrence(resolved) ?? null : null;
+      const restored = occurrence !== null
+        && occurrence.occurrenceKey === item.occurrenceKey
+        && item.definitionBindingKey !== undefined
+        && occurrence.definitionBindingKey === item.definitionBindingKey;
+      if (!restored) next.set(item.id, 'unverified');
     }
-    return result;
-  }, [annotations, bindingId, verifiedRevision]);
+    setStatuses(next);
+  }, [annotations, bindingId, sceneVersion, viewRef]);
 
   return {
     annotations,

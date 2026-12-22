@@ -9,17 +9,18 @@
  * poses and the current scene's state):
  * - `frame.binding` must be non-null (the viewport shows the model the page vouches for) and the node must still be
  *   the annotation's instance (`occurrenceKey`), otherwise the annotation is hidden until the next consistent frame.
- * - A rebinding is never trusted by occurrence key alone: with the same verified `modelRevision` the instance must
- *   resolve uniquely on the new binding; a different verified revision hides and marks the note as changed; an
- *   unverifiable / missing revision hides and marks it as pending verification.
+ * - A rebinding is never trusted by occurrence key alone: with a verified `modelRevision` the instance must resolve
+ *   uniquely on the new binding and the revisions must match (a different one marks the note changed); until the
+ *   typed revision reaches the page, a unique resolution with the same creation-time `definitionBindingKey` restores
+ *   the note, otherwise it is hidden and marked pending verification.
  * - The anchor must survive the active section (`keepsPoint`).  Then the sightline compares the anchor with the first
  *   visible model surface (`nearestVisibleSurface`): a surface closer than the anchor by more than
  *   `ANNOTATION_SAME_DEPTH_TOLERANCE_M` (1e-6 m) hides the whole annotation, EXCEPT the anchor's own face/edge/vertex
- *   surface after a mesh refinement, whose chord deviation may be up to
- *   `ANNOTATION_SELF_SURFACE_DEPTH_TOLERANCE_M` (0.2 mm).  The exception is limited to the same instance and the same
- *   face (same node for an edge/vertex anchor), never a whole part.  No surface along the ray means nothing is in
- *   front: a valid anchor that passed `keepsPoint` stays visible (outline vertices and edges included) with
- *   `surfaceDepthM: null`.
+ *   surface after a mesh refinement, whose perpendicular distance to the hit triangle plane may be up to the coarsest
+ *   LOD chord tolerance `LOD_LEVELS[0].linear` (mm; no separate constant).  The exception is limited to the same
+ *   instance and the same face (same node for an edge/vertex anchor), never a whole part.  No surface along the ray
+ *   means nothing is in front: a valid anchor that passed `keepsPoint` stays visible (outline vertices and edges
+ *   included) with `surfaceDepthM: null`.
  *
  * The snapshot carries the frame identity (E-05), the section target/revision/poseRevision it was evaluated under, the
  * visible annotations with client CSS pixels and canvas-local CSS pixels for the anchor and label, the frozen label
@@ -32,6 +33,7 @@ import * as THREE from 'three';
 
 import type { InspectionHit } from '../lib/inspection-contracts';
 import { entityKindAndToken } from './inspection-hit';
+import { LOD_LEVELS } from './lod';
 import { frameIdentity, frameLocalCadToWorld, frameWorldToClientCss, type FrameIdentity, type PresentedFrame } from './presented-frame';
 import { ANNOTATION_SAME_DEPTH_TOLERANCE_M } from './section-pick';
 import type { SectionClipState } from './section-clip';
@@ -46,6 +48,7 @@ export type AnnotationItem = {
   readonly text: string;
   readonly occurrenceKey: string;
   readonly nodeId: string;
+  readonly definitionBindingKey?: string;
   readonly entityId?: string;
   readonly topologyToken?: string;
   readonly localCadPointMm: AnnotationVec3Mm;
@@ -101,10 +104,6 @@ export const ANNOTATION_LABEL_MAX_WIDTH_PX = 224;
 /** Screen-space label offset chosen at creation, in CSS pixels: right 60 px and up 40 px, kept inside the canvas. */
 export const ANNOTATION_LABEL_OFFSET_PX = Object.freeze({ right: 60, up: 40, margin: 4 });
 
-/** Own-surface chord-deviation allowance after mesh refinement (metres): same instance + same face (or same node for
- * an edge/vertex anchor).  Real occluders from other faces/parts still use the strict 1e-6 m sightline allowance. */
-export const ANNOTATION_SELF_SURFACE_DEPTH_TOLERANCE_M = 2e-4;
-
 const LABEL_PADDING_X = 6;
 const LABEL_PADDING_Y = 2;
 const LABEL_BORDER = 1;
@@ -116,13 +115,44 @@ function codePointWidth(codePoint: number, fontSize: number): number {
   return fontSize * 0.6;
 }
 
-function textWidthPx(text: string, fontSize: number): number {
+function estimatedWidthPx(text: string, fontSize: number): number {
   let width = 0;
   for (const char of text) width += codePointWidth(char.codePointAt(0)!, fontSize);
   return width;
 }
 
-function wrapLine(raw: string, fontSize: number, contentMaxWidth: number): string[] {
+let measureContext: CanvasRenderingContext2D | null | undefined;
+let measureDocument: Document | undefined;
+
+function textMeasureContext(): CanvasRenderingContext2D | null {
+  if (typeof document === 'undefined') return null;
+  if (measureContext && measureDocument === document) return measureContext;
+  measureDocument = document;
+  try {
+    measureContext = document.createElement('canvas').getContext('2d') as CanvasRenderingContext2D | null;
+  } catch {
+    measureContext = null;
+  }
+  return measureContext ?? null;
+}
+
+/** Width of *text* in CSS px with the annotation font: Canvas2D measureText in the browser (frozen into labelBox for
+ * IA-06), falling back to the glyph estimate when no canvas is available (unit-test node environment). */
+function textWidthPx(text: string, fontSize: number, fontFamily: string): number {
+  const context = textMeasureContext();
+  if (context && typeof context.measureText === 'function') {
+    try {
+      context.font = `${fontSize}px ${fontFamily}`;
+      const width = context.measureText(text).width;
+      if (typeof width === 'number' && Number.isFinite(width) && width >= 0) return width;
+    } catch {
+      // fall through to the estimate
+    }
+  }
+  return estimatedWidthPx(text, fontSize);
+}
+
+function wrapLine(raw: string, fontSize: number, fontFamily: string, contentMaxWidth: number): string[] {
   const chars = [...raw];
   const tokens: string[] = [];
   for (let i = 0; i < chars.length;) {
@@ -146,7 +176,7 @@ function wrapLine(raw: string, fontSize: number, contentMaxWidth: number): strin
   let line = '';
   for (const token of tokens) {
     if (line === '' && token.trim() === '') continue;
-    if (textWidthPx(line + token, fontSize) <= contentMaxWidth) {
+    if (textWidthPx(line + token, fontSize, fontFamily) <= contentMaxWidth) {
       line += token;
       continue;
     }
@@ -157,7 +187,7 @@ function wrapLine(raw: string, fontSize: number, contentMaxWidth: number): strin
     }
     let chunk = '';
     for (const char of token) {
-      if (chunk !== '' && textWidthPx(chunk + char, fontSize) > contentMaxWidth) {
+      if (chunk !== '' && textWidthPx(chunk + char, fontSize, fontFamily) > contentMaxWidth) {
         lines.push(chunk);
         chunk = '';
       }
@@ -173,9 +203,9 @@ function wrapLine(raw: string, fontSize: number, contentMaxWidth: number): strin
 export function layoutAnnotationLabel(text: string, style: AnnotationStyle = ANNOTATION_STYLE): AnnotationLabelLayout {
   const fontSize = style.fontSizePx;
   const contentMaxWidth = ANNOTATION_LABEL_MAX_WIDTH_PX - 2 * (LABEL_PADDING_X + LABEL_BORDER);
-  const lines = text.split('\n').flatMap((line) => wrapLine(line, fontSize, contentMaxWidth));
+  const lines = text.split('\n').flatMap((line) => wrapLine(line, fontSize, style.fontFamily, contentMaxWidth));
   if (!lines.length) lines.push('');
-  const widest = Math.max(...lines.map((line) => textWidthPx(line, fontSize)));
+  const widest = Math.max(...lines.map((line) => textWidthPx(line, fontSize, style.fontFamily)));
   const widthPx = Math.max(1, Math.ceil(Math.min(contentMaxWidth, widest) + 2 * (LABEL_PADDING_X + LABEL_BORDER)));
   const heightPx = lines.length * LABEL_LINE_HEIGHT + 2 * (LABEL_PADDING_Y + LABEL_BORDER);
   return Object.freeze({
@@ -292,6 +322,8 @@ export type SurfaceHit = {
   readonly point: THREE.Vector3;
   readonly nodeId: string | null;
   readonly entityId: string | null;
+  /** World-space normal of the hit triangle plane (for the own-surface chord-distance check). */
+  readonly normal?: THREE.Vector3 | null;
 };
 
 export type ModelRevisionInfo = {
@@ -306,6 +338,8 @@ export type AnnotationLayerHost = {
   nearestVisibleSurface(ray: THREE.Ray): THREE.Vector3 | null;
   /** Nearest visible surface with its instance/face identity (for the own-surface chord allowance). */
   nearestVisibleSurfaceHit?(ray: THREE.Ray): SurfaceHit | null;
+  /** Called once per annotation evaluation before the per-annotation queries (cache meshes/world matrices). */
+  prepareSurfaceQueries?(): void;
   getSectionClip(): Pick<SectionClipState, 'nodeId' | 'revision' | 'poseRevision'> | null;
   nodeOccurrence(nodeId: string): { readonly occurrenceKey: string; readonly definitionBindingKey: string } | null;
   /** The node on screen that uniquely owns `occurrenceKey`, or null (none / ambiguous). */
@@ -406,6 +440,7 @@ export function createAnnotationItem(
     text,
     occurrenceKey: hit.occurrenceKey,
     nodeId: hit.nodeId,
+    definitionBindingKey: hit.definitionBindingKey,
     ...(hit.entityId !== null ? { entityId: hit.entityId } : {}),
     ...(hit.topologyToken !== undefined ? { topologyToken: hit.topologyToken } : {}),
     localCadPointMm: local,
@@ -468,19 +503,36 @@ function hiddenOf(item: AnnotationItem, reason: AnnotationHideReason): HiddenAnn
   return Object.freeze({ id: item.id, nodeId: item.nodeId, occurrenceKey: item.occurrenceKey, reason });
 }
 
-/** Whether the nearest visible surface is the anchor's own face/edge/vertex surface after mesh refinement. */
-function isOwnSurface(
-  item: AnnotationItem,
-  evalNodeId: string,
-  hit: SurfaceHit | null,
-  depthDeltaM: number,
-): boolean {
-  if (!hit || depthDeltaM > ANNOTATION_SELF_SURFACE_DEPTH_TOLERANCE_M) return false;
+/** Whether the nearest visible surface is the anchor's own face/edge/vertex surface after mesh refinement.
+ * Compares the anchor's perpendicular distance to the hit triangle plane with the coarsest mesh tolerance
+ * (`LOD_LEVELS[0].linear`, mm -> m); only the same instance and face (same node for an edge/vertex anchor) qualify. */
+function isOwnSurface(item: AnnotationItem, evalNodeId: string, hit: SurfaceHit | null, anchorWorld: THREE.Vector3): boolean {
+  if (!hit || !hit.normal) return false;
   if (hit.nodeId !== evalNodeId) return false;
   const kind = item.entityId ? entityKindAndToken(item.entityId)?.kind : undefined;
-  if (kind === 'face') return hit.entityId !== null && hit.entityId === item.entityId;
-  if (kind === 'edge' || kind === 'vertex') return true;
-  return hit.entityId !== null && item.entityId !== undefined && hit.entityId === item.entityId;
+  const sameSurface = kind === 'face'
+    ? hit.entityId !== null && hit.entityId === item.entityId
+    : kind === 'edge' || kind === 'vertex'
+      ? true
+      : hit.entityId !== null && item.entityId !== undefined && hit.entityId === item.entityId;
+  if (!sameSurface) return false;
+  const dx = anchorWorld.x - hit.point.x;
+  const dy = anchorWorld.y - hit.point.y;
+  const dz = anchorWorld.z - hit.point.z;
+  const perpendicular = Math.abs(dx * hit.normal.x + dy * hit.normal.y + dz * hit.normal.z);
+  return perpendicular <= LOD_LEVELS[0].linear / 1000 + 1e-12;
+}
+
+/** One frozen label layout per annotation item: computed once (Canvas2D measureText in the browser), reused across
+ * frames, and recomputed automatically when an edit replaces the item (new object). */
+const labelLayoutCache = new WeakMap<AnnotationItem, AnnotationLabelLayout>();
+function labelLayoutFor(item: AnnotationItem): AnnotationLabelLayout {
+  let layout = labelLayoutCache.get(item);
+  if (!layout) {
+    layout = layoutAnnotationLabel(item.text, ANNOTATION_STYLE);
+    labelLayoutCache.set(item, layout);
+  }
+  return layout;
 }
 
 /** Evaluate every annotation for one presented frame.  Pure apart from the live section/occlusion queries it reads. */
@@ -488,7 +540,7 @@ export function evaluateAnnotations(
   annotations: readonly AnnotationItem[],
   frame: PresentedFrame | null,
   host: Pick<AnnotationLayerHost, 'keepsPoint' | 'nearestVisibleSurface' | 'nodeOccurrence' | 'getSectionClip'> &
-    Partial<Pick<AnnotationLayerHost, 'nearestVisibleSurfaceHit' | 'modelRevision' | 'nodeIdForOccurrence'>>,
+    Partial<Pick<AnnotationLayerHost, 'nearestVisibleSurfaceHit' | 'prepareSurfaceQueries' | 'modelRevision' | 'nodeIdForOccurrence'>>,
 ): AnnotationSnapshot {
   const clip = host.getSectionClip();
   if (frame === null) {
@@ -517,6 +569,7 @@ export function evaluateAnnotations(
   const unavailable = frame.binding === null || (clip !== null && clip.poseRevision > frame.poseRevision);
   const bindingNow = frame.binding?.bindingId ?? null;
   const revisionNow = host.modelRevision?.() ?? null;
+  host.prepareSurfaceQueries?.();
 
   for (const item of annotations) {
     if (unavailable) {
@@ -525,7 +578,10 @@ export function evaluateAnnotations(
     }
     let evalNodeId = item.nodeId;
     if (item.bindingId !== undefined && item.bindingId !== bindingNow) {
-      // A different binding: never draw an old anchor on new geometry by occurrenceKey alone.
+      // A different binding: never draw an old anchor on new geometry by occurrenceKey alone.  With a verified
+      // revision both sides are compared; without it (E-02b not wired into the page yet) the creation-time
+      // definitionBindingKey is the safe transition: equal means the part geometry and tessellation tolerance are
+      // the same, so a uniquely resolved instance may show its local anchors again.
       const stored = item.modelRevision;
       if (revisionNow?.status === 'verified' && stored !== undefined) {
         if (stored !== revisionNow.modelRevision) {
@@ -533,14 +589,21 @@ export function evaluateAnnotations(
           continue;
         }
         const resolved = host.nodeIdForOccurrence?.(item.occurrenceKey) ?? null;
-        if (!resolved) {
+        const occurrence = resolved ? host.nodeOccurrence(resolved) : null;
+        if (!resolved || !occurrence || occurrence.occurrenceKey !== item.occurrenceKey) {
           hidden.push(hiddenOf(item, 'unverified'));
           continue;
         }
         evalNodeId = resolved;
       } else {
-        hidden.push(hiddenOf(item, 'unverified'));
-        continue;
+        const resolved = host.nodeIdForOccurrence?.(item.occurrenceKey) ?? null;
+        const occurrence = resolved ? host.nodeOccurrence(resolved) : null;
+        if (!resolved || !occurrence || occurrence.occurrenceKey !== item.occurrenceKey
+          || item.definitionBindingKey === undefined || occurrence.definitionBindingKey !== item.definitionBindingKey) {
+          hidden.push(hiddenOf(item, 'unverified'));
+          continue;
+        }
+        evalNodeId = resolved;
       }
     }
     const occurrence = host.nodeOccurrence(evalNodeId);
@@ -589,7 +652,7 @@ export function evaluateAnnotations(
     if (surfaceHit) {
       surfaceDepthM = surfaceHit.point.clone().sub(ray.origin).dot(ray.direction);
       const delta = anchorDepthM - surfaceDepthM;
-      if (delta > ANNOTATION_SAME_DEPTH_TOLERANCE_M && !isOwnSurface(item, evalNodeId, surfaceHit, delta)) {
+      if (delta > ANNOTATION_SAME_DEPTH_TOLERANCE_M && !isOwnSurface(item, evalNodeId, surfaceHit, anchorWorld)) {
         hidden.push(hiddenOf(item, 'occluded'));
         continue;
       }
@@ -612,7 +675,7 @@ export function evaluateAnnotations(
       labelClientCss: Object.freeze([labelClient[0], labelClient[1]] as const),
       anchorDepthM,
       surfaceDepthM,
-      labelBox: layoutAnnotationLabel(item.text, ANNOTATION_STYLE),
+      labelBox: labelLayoutFor(item),
     }));
   }
   return Object.freeze({

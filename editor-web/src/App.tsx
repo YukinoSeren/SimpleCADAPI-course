@@ -1750,7 +1750,7 @@ export function App() {
   // so the parts go back while one of them is in use (measurement picks entities, not positions: it keeps its routing)
   const explode = useExplodeSteps(viewRef, previewState, sceneVersion, otherToolActive || placingHole || mode !== "code");
   // annotations use M-03's single inspection-tool slot too: measurement and annotating stop each other first
-  const annotation = useAnnotations(viewRef, previewState, notebook ?? "", sceneVersion, otherToolActive || placingHole || mode !== "code");
+  const annotation = useAnnotations(viewRef, previewState, currentPath ?? "", sceneVersion, otherToolActive || placingHole || mode !== "code");
   const toggleMeasurement = () => {
     if (measurement.active) {
       measurement.stop();
