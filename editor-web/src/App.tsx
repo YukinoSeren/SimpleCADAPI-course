@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 
 import { CellEditor, type NotebookCell, type NotebookFeature, type ParamMeta } from "@/components/CellEditor";
 import type { ParamValue } from "@/components/ParamControl";
@@ -8,7 +9,7 @@ import { SelectionBar } from "@/components/SelectionBar";
 import { ExplodeStepsPanel } from "@/components/ExplodeStepsPanel";
 import { AnnotationsPanel } from "@/components/AnnotationsPanel";
 import { AnnotationsOverlay } from "@/components/AnnotationsOverlay";
-import { MeasurementSelectionPanel } from "@/components/MeasurementSelectionPanel";
+import { MeasurePanel } from "@/components/MeasurePanel";
 import { selectionAnchorMm } from "@/lib/selection-anchor";
 import { SketchScene } from "@/components/SketchScene";
 import { CommandBar } from "@/components/CommandBar";
@@ -45,6 +46,7 @@ import { useInspectionTools } from "@/lib/useInspectionTools";
 import { useExplodeSteps } from "@/lib/useExplodeSteps";
 import { useAnnotations } from "@/lib/useAnnotations";
 import { useMeasurementSelection } from "@/lib/useMeasurementSelection";
+import { useInspectionSwitch } from "@/lib/inspection-switch";
 import { activateMeasurement } from "@/lib/measure-selection";
 import { Header } from "@/components/Header";
 import { Inspector } from "@/components/Inspector";
@@ -1745,27 +1747,27 @@ export function App() {
   );
   const placingHole = dialog?.spec.id === "hole";
   const otherToolActive = !!(placing || drawing || sketching || session || guiBusy || (dialog && !placingHole));
-  const measurement = useMeasurementSelection(viewRef, sceneVersion, otherToolActive || placingHole);
+  const tools = useInspectionSwitch(viewRef, otherToolActive, placingHole, sceneVersion);
+  const measurement = useMeasurementSelection(viewRef, sceneVersion, tools, previewState);
   // explode steps move parts on screen only; the placing, drawing and sketching tools read positions from the screen,
   // so the parts go back while one of them is in use (measurement picks entities, not positions: it keeps its routing)
   const explode = useExplodeSteps(viewRef, previewState, sceneVersion, otherToolActive || placingHole || mode !== "code");
-  // annotations use M-03's single inspection-tool slot too: measurement and annotating stop each other first
-  const annotation = useAnnotations(viewRef, previewState, currentPath ?? "", sceneVersion, otherToolActive || placingHole || mode !== "code");
+  // annotations share M-04's InspectionSwitch: measurement and annotating switch through the same activation slot
+  const annotation = useAnnotations(viewRef, previewState, currentPath ?? "", sceneVersion, tools);
   const toggleMeasurement = () => {
     if (measurement.active) {
-      measurement.stop();
+      measurement.stop?.();
       return;
     }
-    annotation.stop();
-    activateMeasurement({ blocked: otherToolActive || loading !== null, placingHole }, closeDialog, measurement.start);
+    // Unmount HolePlacer (including its canvas handlers and ghosts) before giving the click to measurement.
+    activateMeasurement({ blocked: otherToolActive || loading !== null, placingHole }, () => flushSync(closeDialog), measurement.start);
   };
   const toggleAnnotation = () => {
     if (annotation.active) {
-      annotation.stop();
+      annotation.stop?.();
       return;
     }
     if (otherToolActive || loading !== null || mode !== "code") return;
-    measurement.stop();
     annotation.start();
   };
 
@@ -1853,28 +1855,19 @@ export function App() {
                   sketching={sketching}
                 />
                 {mode === "code" && <AnnotationsOverlay viewRef={viewRef} sceneVersion={sceneVersion} />}
-                <div className="pointer-events-none absolute left-2 top-2 z-10 flex items-start gap-2">
-                  <div className="pointer-events-auto">
-                    <Button size="sm" variant={measurement.active ? "default" : "outline"}
+                <div className="pointer-events-none absolute left-2 top-2 z-10 flex h-[calc(100%-1rem)] max-w-[calc(100%-1rem)] items-start gap-2">
+                  <div className="pointer-events-auto flex max-h-full min-w-0 flex-col items-start">
+                    <Button data-measure-toggle size="sm" className="shrink-0" variant={measurement.active ? "default" : "outline"}
                       aria-pressed={measurement.active}
                       disabled={!measurement.active && (otherToolActive || loading !== null)}
                       onClick={toggleMeasurement}>
                       {measurement.active ? t("Exit measurement") : t("Measure")}
                     </Button>
-                    {measurement.active && (
-                      <MeasurementSelectionPanel
-                        state={measurement.state}
-                        onFilter={measurement.filter}
-                        onHover={measurement.setHover}
-                        onChoose={measurement.choose}
-                        onCancelChoices={measurement.cancelChoices}
-                        onClear={measurement.clear}
-                      />
-                    )}
+                    {measurement.active && <MeasurePanel measurement={measurement} />}
                   </div>
                   {mode === "code" && (
-                    <div className="pointer-events-auto">
-                      <Button size="sm" variant={annotation.active ? "default" : "outline"}
+                    <div className="pointer-events-auto flex max-h-full min-w-0 flex-col items-start">
+                      <Button size="sm" className="shrink-0" variant={annotation.active ? "default" : "outline"}
                         aria-pressed={annotation.active}
                         disabled={!annotation.active && (otherToolActive || loading !== null)}
                         onClick={toggleAnnotation}>
@@ -1895,7 +1888,7 @@ export function App() {
                         onCancelEdit={annotation.cancelEdit}
                         onEdit={annotation.edit}
                         onDelete={annotation.remove}
-                        onStop={annotation.stop}
+                        onStop={() => annotation.stop?.()}
                         statuses={annotation.statuses}
                       />
                     </div>

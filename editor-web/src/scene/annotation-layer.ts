@@ -347,6 +347,7 @@ export type AnnotationLayerHost = {
   isOwnEdgeMeshPoint?(
     nodeId: string,
     entityId: string,
+    faceEntityId: string | null,
     pointLocalCadMm: AnnotationVec3Mm,
   ): boolean;
   /** Called once per annotation evaluation before the per-annotation queries (cache meshes/world matrices). */
@@ -423,6 +424,21 @@ export function annotationText(raw: string): string | null {
   return text.length > 0 ? text : null;
 }
 
+/** Whether a label box centered at (dx, dy) relative to the anchor leaves at least the arrowhead + leader clearance
+ * on one axis, so neither the arrowhead nor the visible part of the leader lies under the label. */
+function labelBoxClearsAnchor(
+  dx: number,
+  dy: number,
+  box: AnnotationLabelLayout,
+  style: AnnotationStyle,
+): boolean {
+  const clearance = style.arrowLengthPx + ANNOTATION_LABEL_LEADER_GAP_PX;
+  const halfWidth = box.widthPx / 2;
+  const halfHeight = box.heightPx / 2;
+  return dx + halfWidth <= -clearance || dx - halfWidth >= clearance
+    || dy + halfHeight <= -clearance || dy - halfHeight >= clearance;
+}
+
 /** Label-box center in canvas-local CSS px.  The box is kept at least `arrowLengthPx + leaderGap` away from the anchor
  * on one axis so multi-line text never covers the arrowhead or its leader; the preferred side is right/up, then the
  * other quadrants, always clamped inside the canvas. */
@@ -449,14 +465,7 @@ function placeLabelBox(
   for (const [dx, dy] of [[offsetX, -offsetY], [-offsetX, -offsetY], [offsetX, offsetY], [-offsetX, offsetY]] as const) {
     const cx = clampX(anchorX + dx);
     const cy = clampY(anchorY + dy);
-    const left = cx - halfWidth;
-    const right = cx + halfWidth;
-    const top = cy - halfHeight;
-    const bottom = cy + halfHeight;
-    if (right <= anchorX - clearance || left >= anchorX + clearance
-      || bottom <= anchorY - clearance || top >= anchorY + clearance) {
-      return [cx, cy];
-    }
+    if (labelBoxClearsAnchor(cx - anchorX, cy - anchorY, box, style)) return [cx, cy];
   }
   let dx: number = ANNOTATION_LABEL_OFFSET_PX.right;
   if (anchorX + dx + halfWidth > widthCss - margin) dx = -ANNOTATION_LABEL_OFFSET_PX.right;
@@ -548,20 +557,43 @@ export function createAnnotationItem(
   });
 }
 
-/** The same annotation with edited text.  Empty or blank text keeps null.  With the presented *frame*, the label
- * offset is refreshed for the new box so edited growth stays clear of the arrow and leader; without a usable frame
- * (or on an imported record) the saved local offset is kept. */
+/** The same annotation with edited text.  Empty or blank text keeps null.  The label offset is refreshed only when
+ * the anchor is currently visible in *frame* AND the old offset with the new box would cover the arrowhead/leader;
+ * editing a visible short note, or editing while the anchor is off-screen/occluded, keeps the saved local offset. */
 export function withAnnotationText(
   item: AnnotationItem,
   rawText: string,
   frame: PresentedFrame | null = null,
+  anchorVisible = false,
 ): AnnotationItem | null {
   const text = annotationText(rawText);
   if (text === null) return null;
   let labelOffset = item.label_offset_local_mm;
-  if (frame !== null && frameLocalCadToWorld(frame, item.nodeId) !== null) {
-    const next = defaultLabelOffsetLocalMm(frame, item.nodeId, item.localCadPointMm, text);
-    if (next !== FALLBACK_LABEL_OFFSET) labelOffset = next;
+  if (frame !== null && anchorVisible) {
+    const h = frameLocalCadToWorld(frame, item.nodeId);
+    if (h) {
+      const anchorWorld = new THREE.Vector3(item.localCadPointMm[0], item.localCadPointMm[1], item.localCadPointMm[2]).applyMatrix4(h);
+      const labelWorld = new THREE.Vector3(
+        item.localCadPointMm[0] + item.label_offset_local_mm[0],
+        item.localCadPointMm[1] + item.label_offset_local_mm[1],
+        item.localCadPointMm[2] + item.label_offset_local_mm[2],
+      ).applyMatrix4(h);
+      const anchorClient = frameWorldToClientCss(frame, anchorWorld);
+      const labelClient = frameWorldToClientCss(frame, labelWorld);
+      if (anchorClient && labelClient) {
+        const nextBox = layoutAnnotationLabel(text, ANNOTATION_STYLE);
+        const oldBox = layoutAnnotationLabel(item.text, ANNOTATION_STYLE);
+        const dx = labelClient[0] - anchorClient[0];
+        const dy = labelClient[1] - anchorClient[1];
+        // Recompute only when the edit itself introduces the overlap: if the old box already failed at this camera
+        // (e.g. zoomed far out), keeping the saved offset avoids moving the label when the camera returns.
+        if (!labelBoxClearsAnchor(dx, dy, nextBox, ANNOTATION_STYLE)
+          && labelBoxClearsAnchor(dx, dy, oldBox, ANNOTATION_STYLE)) {
+          const next = defaultLabelOffsetLocalMm(frame, item.nodeId, item.localCadPointMm, text);
+          if (next !== FALLBACK_LABEL_OFFSET) labelOffset = next;
+        }
+      }
+    }
   }
   return Object.freeze({ ...item, text, label_offset_local_mm: labelOffset });
 }
@@ -742,7 +774,7 @@ export function evaluateAnnotations(
           const determinant = inverse.determinant();
           if (Number.isFinite(determinant) && Math.abs(determinant) > 1e-30) {
             const local = surfaceHit.point.clone().applyMatrix4(inverse);
-            ownEdgeMismatch = host.isOwnEdgeMeshPoint(evalNodeId, item.entityId, [local.x, local.y, local.z]);
+            ownEdgeMismatch = host.isOwnEdgeMeshPoint(evalNodeId, item.entityId, surfaceHit.entityId, [local.x, local.y, local.z]);
           }
         }
         if (!ownEdgeMismatch) {

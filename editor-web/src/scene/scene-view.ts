@@ -126,8 +126,8 @@ export class SceneView implements InspectionSectionVisibility {
       prepareSurfaceQueries: () => this.prepareSurfaceQueries(),
       snapAnchorToMesh: (nodeId, anchorLocalCadMm, entityId, kind) =>
         this.snapAnnotationAnchor(nodeId, anchorLocalCadMm, entityId, kind),
-      isOwnEdgeMeshPoint: (nodeId, entityId, pointLocalCadMm) =>
-        this.isOwnEdgeMeshPoint(nodeId, entityId, pointLocalCadMm),
+      isOwnEdgeMeshPoint: (nodeId, entityId, faceEntityId, pointLocalCadMm) =>
+        this.isOwnEdgeMeshPoint(nodeId, entityId, faceEntityId, pointLocalCadMm),
       restoreGate: (frameBindingId) => {
         const gate = this.previewState?.gate();
         return gate?.allowed === true && frameBindingId !== null
@@ -357,13 +357,19 @@ export class SceneView implements InspectionSectionVisibility {
 
   /** Edge/adjacent-face mesh mismatch allowance: only a same-instance surface point inside a curved edge's chord band
    * qualifies; straight edges stay exact and thin/back faces remain occluders. */
-  private isOwnEdgeMeshPoint(nodeId: string, entityId: string, pointLocalCadMm: Vec3Mm): boolean {
+  private isOwnEdgeMeshPoint(
+    nodeId: string,
+    entityId: string,
+    faceEntityId: string | null,
+    pointLocalCadMm: Vec3Mm,
+  ): boolean {
     const node = this.engine.nodes.find((item) => item.node_id === nodeId);
     return isPointWithinOwnCurvedEdgeBand({
       nodeObject: this.engine.nodeObject(nodeId),
       nodeId,
       sidecar: this.sidecarFor(node),
       entityId,
+      faceEntityId,
       pointLocalCadMm,
       chordToleranceMm: this.nodeMeshChordToleranceMm(nodeId),
     });

@@ -123,22 +123,46 @@ describe('annotation anchor snapping for the occlusion sightline', () => {
     expectPoint(snapped, [12, 3, 0]);
   });
 
-  it('accepts a point near a curved edge polyline within its chord band and rejects straight edges or far points', () => {
+  it('accepts a point near a curved edge polyline only on an adjacent face sharing a polyline vertex', () => {
     const curvedGeometry = new THREE.BufferGeometry();
     curvedGeometry.setAttribute('position', gltf([[0, 0, 0], [10, 0, 0], [10, 0, 0], [10, 10, 0]]));
     curvedGeometry.setIndex([0, 1, 2, 3]);
     const curvedLine = new THREE.LineSegments(curvedGeometry, new THREE.LineBasicMaterial());
     curvedLine.name = 'cad-edge-pick';
-    const curvedNode = transformedNode(curvedLine);
-    const group = [{ entity_id: 'entity/cube/edge/e1', first_index: 0, index_count: 4 }];
-    const check = (nodeObject: THREE.Object3D, groups: EntitySidecar['edge_groups'], point: PointMm, toleranceMm = 0.03) =>
-      isPointWithinOwnCurvedEdgeBand({
-        nodeObject, nodeId: 'node/a', sidecar: sidecar([], groups), entityId: groups[0].entity_id,
-        pointLocalCadMm: point, chordToleranceMm: toleranceMm,
-      });
-    expect(check(curvedNode, group, [5, 0.02, 0])).toBe(true);
-    expect(check(curvedNode, group, [5, 0.07, 0])).toBe(false);
-    expect(check(curvedNode, group, [5, 0.02, 0], 0)).toBe(false);
+    // Face A shares vertex (10, 0, 0) with the curved polyline; face B (like a thin disk's top face) shares none.
+    const facesGeometry = new THREE.BufferGeometry();
+    facesGeometry.setAttribute('position', gltf([
+      [10, 0, 0], [20, 0, 0], [10, 10, 0],
+      [100, 0, 0], [110, 0, 0], [100, 10, 0],
+    ]));
+    facesGeometry.setIndex([0, 1, 2, 3, 4, 5]);
+    const faces = new THREE.Mesh(facesGeometry, new THREE.MeshBasicMaterial());
+    faces.name = 'cad-faces';
+    const content = new THREE.Group();
+    content.add(curvedLine, faces);
+    const curvedNode = transformedNode(content);
+    const edgeGroup = [{ entity_id: 'entity/cube/edge/e1', first_index: 0, index_count: 4 }];
+    const faceGroups = [
+      { entity_id: 'entity/cube/face/adjacent', first_index: 0, index_count: 3 },
+      { entity_id: 'entity/cube/face/top', first_index: 3, index_count: 3 },
+    ];
+    const check = (
+      nodeObject: THREE.Object3D,
+      groups: EntitySidecar['edge_groups'],
+      point: PointMm,
+      toleranceMm = 0.03,
+      faceEntityId: string | null = 'entity/cube/face/adjacent',
+    ) => isPointWithinOwnCurvedEdgeBand({
+      nodeObject, nodeId: 'node/a', sidecar: sidecar(faceGroups, groups), entityId: groups[0].entity_id,
+      faceEntityId, pointLocalCadMm: point, chordToleranceMm: toleranceMm,
+    });
+    expect(check(curvedNode, edgeGroup, [5, 0.02, 0])).toBe(true);
+    expect(check(curvedNode, edgeGroup, [5, 0.07, 0])).toBe(false);
+    expect(check(curvedNode, edgeGroup, [5, 0.02, 0], 0)).toBe(false);
+    // Non-adjacent face (no shared edge vertex) is never excused, even when its point is inside the wide L0 band.
+    expect(check(curvedNode, edgeGroup, [5, 0.6, 0], 0.35, 'entity/cube/face/top')).toBe(false);
+    expect(check(curvedNode, edgeGroup, [5, 0.6, 0], 0.35, 'entity/cube/face/adjacent')).toBe(true);
+    expect(check(curvedNode, edgeGroup, [5, 0.02, 0], 0.03, null)).toBe(false);
 
     const straightGeometry = new THREE.BufferGeometry();
     straightGeometry.setAttribute('position', gltf([[0, 0, 0], [10, 0, 0], [10, 0, 0], [20, 0, 0]]));
@@ -146,6 +170,6 @@ describe('annotation anchor snapping for the occlusion sightline', () => {
     const straightLine = new THREE.LineSegments(straightGeometry, new THREE.LineBasicMaterial());
     straightLine.name = 'cad-edge-pick';
     const straightNode = transformedNode(straightLine);
-    expect(check(straightNode, group, [5, 0.02, 0], 0.35)).toBe(false);
+    expect(check(straightNode, edgeGroup, [5, 0.02, 0], 0.35)).toBe(false);
   });
 });

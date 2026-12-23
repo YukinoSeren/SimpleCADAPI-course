@@ -1,11 +1,10 @@
 /** The annotation tool slot (IA-04): editable notes on the model, anchored to an instance and a part-local CAD point.
  *
  * The tool owns the annotation click callback, the text input state, the per-notebook annotation lists and their
- * binding/version status.  It registers its receiver through `SceneView.setInspectionTool` (M-03's single slot) and
- * never registers a window listener; editing keys (Esc included) are consumed by the text input itself, so modelling
- * and section shortcuts do not fire while typing.  When M-04's shared tool activation lands, the hook's callbacks map
- * onto `tools.activateAnnotation({ onHit, onExit, editing })`: `onExit` is `exitAnnotation()` (clears every temporary
- * tool state, keeps the committed annotations), and the direct tool registration below is replaced by the dispatcher. */
+ * binding/version status.  Tool ownership goes through M-04's `InspectionSwitch.activateAnnotation({ onHit, onExit,
+ * editing })`; the hook never writes `SceneView.setInspectionTool` itself and never registers a window listener.
+ * `onExit` clears every temporary state and keeps the committed notes; `editing()` is true while a draft or edit
+ * input is open so Esc stays with the text field; `tools` performs measurement/annotation switching and Esc. */
 
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { RefObject } from "react";
@@ -13,6 +12,7 @@ import type { RefObject } from "react";
 import { t } from "@/i18n";
 import type { InspectionHit } from "./inspection-contracts";
 import type { PreviewStateStore } from "./preview-state";
+import type { InspectionSwitch } from "./inspection-switch";
 import type { PresentedFrame } from "@/scene/presented-frame";
 import {
   createAnnotationItem,
@@ -38,10 +38,11 @@ export function useAnnotations(
   previewState: PreviewStateStore,
   scopeKey: string,
   sceneVersion: number,
-  blocked: boolean,
+  tools: InspectionSwitch,
 ) {
   const [annotations, setAnnotations] = useState<readonly AnnotationItem[]>([]);
-  const [active, setActive] = useState(false);
+  const [release, setRelease] = useState<(() => void) | null>(null);
+  const active = release !== null;
   const [draft, setDraft] = useState<AnnotationDraft | null>(null);
   const [editing, setEditing] = useState<AnnotationEditing | null>(null);
   const [hint, setHint] = useState<string | null>(null);
@@ -51,11 +52,11 @@ export function useAnnotations(
   const annotationsRef = useRef(annotations);
   const draftRef = useRef(draft);
   const editingRef = useRef(editing);
-  const activeRef = useRef(active);
+  const releaseRef = useRef<(() => void) | null>(null);
   useEffect(() => { annotationsRef.current = annotations; }, [annotations]);
   useEffect(() => { draftRef.current = draft; }, [draft]);
   useEffect(() => { editingRef.current = editing; }, [editing]);
-  useEffect(() => { activeRef.current = active; }, [active]);
+  useEffect(() => { releaseRef.current = release; }, [release]);
 
   // Push the list into the viewport layer whenever it changes (or the viewport remounts).
   useEffect(() => {
@@ -69,60 +70,51 @@ export function useAnnotations(
     if (scopeRef.current === scopeKey) return;
     scopes.current.set(scopeRef.current, annotationsRef.current);
     scopeRef.current = scopeKey;
+    releaseRef.current?.();
+    releaseRef.current = null;
+    setRelease(null);
     setAnnotations(scopes.current.get(scopeKey) ?? []);
-    setActive(false);
     setDraft(null);
     setEditing(null);
     setHint(null);
   }, [scopeKey]);
-
-  // Another tool took the viewport: leave the annotation tool (annotations stay visible and editable).
-  useEffect(() => {
-    if (active && blocked) {
-      setActive(false);
-      setDraft(null);
-      setEditing(null);
-      setHint(null);
-    }
-  }, [active, blocked]);
-
-  // The annotation tool's click receiver: every hit goes to this tool once; a blank click keeps the pick prompt and
-  // never reaches the normal selection or measurement.
-  useEffect(() => {
-    const view = viewRef.current;
-    if (!view || !active || blocked) return;
-    const handler = (event: PointerEvent) => {
-      const hit = view.pickInspectionHit(event);
-      if (!hit) {
-        setHint(t("Click a model surface to add an annotation."));
-        return;
-      }
-      setHint(null);
-      setEditing(null);
-      setDraft({ hit, text: "", frame: view.engine.presentedFrame });
-    };
-    view.setInspectionTool(handler);
-    return () => { view.setInspectionTool(null); };
-  }, [active, blocked, viewRef, sceneVersion]);
 
   const focusKey = draft !== null ? "draft" : editing !== null ? `edit:${editing.id}` : "";
   useEffect(() => {
     if (focusKey) inputRef.current?.focus();
   }, [focusKey]);
 
-  const start = useCallback(() => {
+  const exitAnnotation = useCallback((): boolean => {
+    const wasActive = releaseRef.current !== null || draftRef.current !== null || editingRef.current !== null;
+    releaseRef.current = null;
+    setRelease(null);
     setDraft(null);
     setEditing(null);
     setHint(null);
-    setActive(true);
+    return wasActive;
   }, []);
 
-  const stop = useCallback(() => {
-    setActive(false);
+  const onHit = useCallback((hit: InspectionHit) => {
+    setHint(null);
+    setEditing(null);
+    setDraft({ hit, text: "", frame: viewRef.current?.engine.presentedFrame ?? null });
+  }, [viewRef]);
+
+  const start = useCallback(() => {
+    if (!viewRef.current) return;
     setDraft(null);
     setEditing(null);
     setHint(null);
-  }, []);
+    const stop = tools.activateAnnotation({
+      onHit,
+      onExit: () => { exitAnnotation(); },
+      editing: () => draftRef.current !== null || editingRef.current !== null,
+    });
+    if (tools.active === "annotation") {
+      releaseRef.current = stop;
+      setRelease(() => stop);
+    }
+  }, [exitAnnotation, onHit, tools, viewRef]);
 
   const setDraftText = useCallback((text: string) => {
     setDraft((current) => (current ? { ...current, text } : current));
@@ -180,7 +172,11 @@ export function useAnnotations(
       setEditing(null);
       return;
     }
-    const updated = withAnnotationText(item, current.text, viewRef.current?.engine.presentedFrame ?? null);
+    const view = viewRef.current;
+    const frame = view?.engine.presentedFrame ?? null;
+    const snapshot = view?.annotationSnapshot();
+    const anchorVisible = snapshot?.visible.some((entry) => entry.id === item.id) ?? false;
+    const updated = withAnnotationText(item, current.text, frame, anchorVisible);
     if (!updated) {
       setHint(t("Annotation text is required."));
       return;
@@ -198,16 +194,6 @@ export function useAnnotations(
   const remove = useCallback((id: string) => {
     setAnnotations((list) => list.filter((entry) => entry.id !== id));
     if (editingRef.current?.id === id) setEditing(null);
-  }, []);
-
-  /** Full tool exit for a shared Esc dispatcher (M-04's `onExit`): clears every temporary state, keeps the notes. */
-  const exitAnnotation = useCallback((): boolean => {
-    const wasActive = activeRef.current || draftRef.current !== null || editingRef.current !== null;
-    setActive(false);
-    setDraft(null);
-    setEditing(null);
-    setHint(null);
-    return wasActive;
   }, []);
 
   // Model identity for the panel: the same shared binding rule as the overlay decides whether an old note is restored
@@ -267,7 +253,7 @@ export function useAnnotations(
     hint,
     inputRef,
     start,
-    stop,
+    stop: release,
     setDraftText,
     submitDraft,
     cancelDraft,

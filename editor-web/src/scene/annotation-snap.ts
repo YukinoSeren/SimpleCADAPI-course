@@ -236,6 +236,8 @@ export type EdgeBandInput = {
   readonly nodeId: string;
   readonly sidecar: EntitySidecar | null;
   readonly entityId: string;
+  /** Entity of the visible face the closer hit lies on; it must be adjacent to the edge (share a polyline vertex). */
+  readonly faceEntityId: string | null;
   readonly pointLocalCadMm: LocalCadPointMm;
   readonly chordToleranceMm: number;
 };
@@ -245,8 +247,9 @@ export type EdgeBandInput = {
  * so a parallel face at any real distance stays an occluder.  The band is twice the current tessellation's linear
  * chord tolerance (two independent chord approximations can differ by up to that much on either side of the curve). */
 export function isPointWithinOwnCurvedEdgeBand(input: EdgeBandInput): boolean {
-  const { nodeObject, nodeId, sidecar, entityId, pointLocalCadMm, chordToleranceMm } = input;
+  const { nodeObject, nodeId, sidecar, entityId, faceEntityId, pointLocalCadMm, chordToleranceMm } = input;
   if (!nodeObject || !sidecar || !(chordToleranceMm > 0) || !Number.isFinite(chordToleranceMm)) return false;
+  if (faceEntityId === null || faceEntityId === '') return false;
   const point = new THREE.Vector3(pointLocalCadMm[0], pointLocalCadMm[1], pointLocalCadMm[2]);
   if (!Number.isFinite(point.x) || !Number.isFinite(point.y) || !Number.isFinite(point.z)) return false;
   const groups = sidecar.edge_groups.filter((group) => group.entity_id === entityId);
@@ -259,6 +262,7 @@ export function isPointWithinOwnCurvedEdgeBand(input: EdgeBandInput): boolean {
   const toCad = nodeLocalToCadMm(nodeObject, line);
   if (!toCad) return false;
   const closest = new THREE.Vector3();
+  const edgeVertices: THREE.Vector3[] = [];
   let nearestSq = Infinity;
   let curved = false;
 
@@ -276,6 +280,7 @@ export function isPointWithinOwnCurvedEdgeBand(input: EdgeBandInput): boolean {
         id = coordinates.size;
         nodeIds.set(key, id);
         coordinates.set(id, point);
+        edgeVertices.push(point);
       }
       return { id, point };
     };
@@ -318,5 +323,61 @@ export function isPointWithinOwnCurvedEdgeBand(input: EdgeBandInput): boolean {
 
   if (!curved) return false;
   const bandMm = 2 * chordToleranceMm;
-  return nearestSq <= bandMm * bandMm + 1e-12;
+  if (!(nearestSq <= bandMm * bandMm + 1e-12)) return false;
+  if (!edgeVertices.length) return false;
+
+  // The closer surface must be a face adjacent to this edge: its current triangles share at least one vertex with
+  // the edge polyline (within 1 µm).  Non-adjacent faces (e.g. the top of a thin disk) share no vertex with the rim.
+  const faceGroups = sidecar.face_groups.filter((group) => group.entity_id === faceEntityId);
+  const mesh = findFaceMesh(nodeObject, nodeId);
+  if (!faceGroups.length || !mesh) return false;
+  const facePosition = mesh.geometry.getAttribute('position');
+  const faceIndex = mesh.geometry.index;
+  if (!facePosition) return false;
+  const faceTotalCount = faceIndex ? faceIndex.count : facePosition.count;
+  const faceToCad = nodeLocalToCadMm(nodeObject, mesh);
+  if (!faceToCad) return false;
+  const adjacencyToleranceMm = 1e-3; // 1 µm
+  const adjacencyToleranceSq = adjacencyToleranceMm * adjacencyToleranceMm;
+  const cell = adjacencyToleranceMm;
+  const cells = new Map<string, THREE.Vector3[]>();
+  const cellKey = (x: number, y: number, z: number): string =>
+    `${Math.floor(x / cell)},${Math.floor(y / cell)},${Math.floor(z / cell)}`;
+  for (const vertex of edgeVertices) {
+    const key = cellKey(vertex.x, vertex.y, vertex.z);
+    const bucket = cells.get(key);
+    if (bucket) bucket.push(vertex);
+    else cells.set(key, [vertex]);
+  }
+  const sharesEdgeVertex = (vertex: THREE.Vector3): boolean => {
+    const bx = Math.floor(vertex.x / cell);
+    const by = Math.floor(vertex.y / cell);
+    const bz = Math.floor(vertex.z / cell);
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dz = -1; dz <= 1; dz++) {
+          const bucket = cells.get(`${bx + dx},${by + dy},${bz + dz}`);
+          if (!bucket) continue;
+          for (const edgeVertex of bucket) {
+            if (edgeVertex.distanceToSquared(vertex) <= adjacencyToleranceSq + 1e-18) return true;
+          }
+        }
+      }
+    }
+    return false;
+  };
+  const faceVertex = new THREE.Vector3();
+  for (const group of faceGroups) {
+    if (!validGroup(group, 3, faceTotalCount)) continue;
+    const end = group.first_index + group.index_count;
+    for (let offset = group.first_index; offset + 2 < end; offset += 3) {
+      for (let k = 0; k < 3; k++) {
+        const vi = faceIndex ? faceIndex.getX(offset + k) : offset + k;
+        if (!Number.isInteger(vi) || vi < 0 || vi >= facePosition.count) continue;
+        faceVertex.fromBufferAttribute(facePosition, vi).applyMatrix4(faceToCad);
+        if (sharesEdgeVertex(faceVertex)) return true;
+      }
+    }
+  }
+  return false;
 }
