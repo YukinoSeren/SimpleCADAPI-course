@@ -180,7 +180,7 @@ export function useAnnotations(
       setEditing(null);
       return;
     }
-    const updated = withAnnotationText(item, current.text);
+    const updated = withAnnotationText(item, current.text, viewRef.current?.engine.presentedFrame ?? null);
     if (!updated) {
       setHint(t("Annotation text is required."));
       return;
@@ -188,7 +188,7 @@ export function useAnnotations(
     setAnnotations((list) => list.map((entry) => (entry.id === updated.id ? updated : entry)));
     setEditing(null);
     setHint(null);
-  }, []);
+  }, [viewRef]);
 
   const cancelEdit = useCallback(() => {
     setEditing(null);

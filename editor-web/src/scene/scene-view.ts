@@ -30,8 +30,9 @@ import {
 } from './section-pick';
 import type { PreviewStateStore } from '../lib/preview-state';
 import { SectionQueries } from '../lib/section-queries';
-import { AnnotationLayer, type AnnotationItem, type AnnotationSnapshot } from './annotation-layer';
-import { snapAnchorToEntityMesh } from './annotation-snap';
+import { AnnotationLayer, type AnnotationItem, type AnnotationSnapshot, type SurfaceHit } from './annotation-layer';
+import { isPointWithinOwnCurvedEdgeBand, snapAnchorToEntityMesh } from './annotation-snap';
+import { LOD_LEVELS } from './lod';
 import type { Vec3Mm } from './explode-pose';
 
 export type { LiveGeometryPayload, SectionClipInput, SectionClipState };
@@ -120,10 +121,13 @@ export class SceneView implements InspectionSectionVisibility {
     this.annotations = new AnnotationLayer({
       presentedFrame: () => this.engine.presentedFrame,
       keepsPoint: (nodeId, worldPoint) => this.keepsPoint(nodeId, worldPoint),
-      nearestVisibleSurface: (ray) => this.nearestVisibleSurfaceForAnnotations(ray),
+      nearestVisibleSurface: (ray) => this.nearestVisibleSurface(ray),
+      nearestVisibleSurfaceHit: (ray) => this.nearestVisibleSurfaceHit(ray),
       prepareSurfaceQueries: () => this.prepareSurfaceQueries(),
       snapAnchorToMesh: (nodeId, anchorLocalCadMm, entityId, kind) =>
         this.snapAnnotationAnchor(nodeId, anchorLocalCadMm, entityId, kind),
+      isOwnEdgeMeshPoint: (nodeId, entityId, pointLocalCadMm) =>
+        this.isOwnEdgeMeshPoint(nodeId, entityId, pointLocalCadMm),
       restoreGate: (frameBindingId) => {
         const gate = this.previewState?.gate();
         return gate?.allowed === true && frameBindingId !== null
@@ -344,14 +348,54 @@ export class SceneView implements InspectionSectionVisibility {
     return snapped;
   }
 
-  /** The occlusion query used by annotations: S-04's filters on the meshes precollected once per evaluation. */
-  private nearestVisibleSurfaceForAnnotations(ray: THREE.Ray): THREE.Vector3 | null {
-    if (!this.surfaceQueryMeshes) this.prepareSurfaceQueries();
-    return nearestVisibleSurfaceOnRoot(this.engine.modelRoot, ray, {
-      clip: this.activeSectionClip(),
-      isEffectivelyVisible: (object) => this.isEffectivelyVisible(object),
-      precollectedMeshes: this.surfaceQueryMeshes ?? undefined,
+  /** Current linear chord tolerance (mm) of the node's displayed mesh level; coarsest level when unknown/static. */
+  private nodeMeshChordToleranceMm(nodeId: string): number {
+    const partKey = this.engine.nodeObject(nodeId)?.userData.partKey;
+    const level = typeof partKey === 'string' ? this.engine.detailLevels.get(partKey) ?? 0 : 0;
+    return (LOD_LEVELS[level] ?? LOD_LEVELS[0]).linear;
+  }
+
+  /** Edge/adjacent-face mesh mismatch allowance: only a same-instance surface point inside a curved edge's chord band
+   * qualifies; straight edges stay exact and thin/back faces remain occluders. */
+  private isOwnEdgeMeshPoint(nodeId: string, entityId: string, pointLocalCadMm: Vec3Mm): boolean {
+    const node = this.engine.nodes.find((item) => item.node_id === nodeId);
+    return isPointWithinOwnCurvedEdgeBand({
+      nodeObject: this.engine.nodeObject(nodeId),
+      nodeId,
+      sidecar: this.sidecarFor(node),
+      entityId,
+      pointLocalCadMm,
+      chordToleranceMm: this.nodeMeshChordToleranceMm(nodeId),
     });
+  }
+
+  /** Annotation occlusion query: S-04's filters on the precollected visible meshes, plus the hit node/entity id. */
+  private nearestVisibleSurfaceHit(ray: THREE.Ray): SurfaceHit | null {
+    if (!Number.isFinite(ray.origin.x) || !Number.isFinite(ray.origin.y) || !Number.isFinite(ray.origin.z)) return null;
+    if (!Number.isFinite(ray.direction.x) || !Number.isFinite(ray.direction.y) || !Number.isFinite(ray.direction.z)) return null;
+    const dirLenSq = ray.direction.lengthSq();
+    if (!Number.isFinite(dirLenSq) || dirLenSq <= 1e-24) return null;
+    if (!this.surfaceQueryMeshes) this.prepareSurfaceQueries();
+    const meshes = this.surfaceQueryMeshes ?? [];
+    if (!meshes.length) return null;
+    const clip = this.activeSectionClip();
+    const raycaster = new THREE.Raycaster(ray.origin.clone(), ray.direction.clone().divideScalar(Math.sqrt(dirLenSq)), 0, Infinity);
+    const hits = raycaster.intersectObjects(meshes, false);
+    for (const hit of hits) {
+      if (!Number.isFinite(hit.distance) || hit.distance < 0) continue;
+      const nodeId = hit.object.userData.nodeId;
+      if (typeof nodeId !== 'string') continue;
+      if (!sectionClipKeepsPoint(clip, nodeId, hit.point)) continue;
+      let entityId: string | null = null;
+      if (typeof hit.faceIndex === 'number') {
+        const node = this.engine.nodes.find((item) => item.node_id === nodeId);
+        const sidecar = this.sidecarFor(node);
+        const index = hit.faceIndex * 3;
+        entityId = sidecar?.face_groups.find((group) => index >= group.first_index && index < group.first_index + group.index_count)?.entity_id ?? null;
+      }
+      return { point: hit.point.clone(), nodeId, entityId };
+    }
+    return null;
   }
 
   /** First visible model surface intersection along `ray` in world metres, excluding tool overlays and clipped geometry. */

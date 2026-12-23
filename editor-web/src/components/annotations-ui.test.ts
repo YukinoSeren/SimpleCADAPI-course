@@ -82,6 +82,13 @@ describe('annotations panel', () => {
     expect(html).toContain('Exit annotating');
   });
 
+  it('shows the pick prompt once after a blank click updates the hint', () => {
+    const prompt = 'Click a model surface to add an annotation.';
+    const html = panel({ active: true, hint: prompt });
+    expect(html.split(prompt).length - 1).toBe(1);
+    expect(html).toContain('role="status"');
+  });
+
   it('shows the text input for a new draft and for an edit, with the hint', () => {
     const draft = panel({ active: true, draft: { hit: {} as never, text: '草稿' }, hint: '请输入批注文字。' });
     expect(draft).toContain('New annotation');

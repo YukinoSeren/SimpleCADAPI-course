@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { RefObject } from "react";
+import { flushSync } from "react-dom";
 
 import { annotationArrowPoints, EMPTY_ANNOTATION_SNAPSHOT, type AnnotationSnapshot } from "@/scene/annotation-layer";
 import type { SceneView } from "@/scene/scene-view";
@@ -59,7 +60,11 @@ export function AnnotationsOverlayContent({ snapshot }: { snapshot: AnnotationSn
   );
 }
 
-/** Subscribes to the viewport's annotation layer inside the overlay, so camera motion only re-renders this component. */
+/** Subscribes to the viewport's annotation layer inside the overlay, so camera motion only re-renders this component.
+ * Frame snapshots are committed synchronously inside the renderer's presented-frame callback: the labels, arrows and
+ * visibility then land in the DOM before the same animation frame paints them alongside the canvas, so a moving part
+ * (explode step) cannot leave its annotation one frame behind.  List-only updates (e.g. deleting the last note) use a
+ * normal update; an empty list publishes no further frames, so it costs no per-frame React work. */
 export function AnnotationsOverlay({
   viewRef,
   sceneVersion = 0,
@@ -72,9 +77,11 @@ export function AnnotationsOverlay({
     const view = viewRef.current;
     if (!view) return;
     const layer = view.annotations;
-    const sync = () => setSnapshot(layer.snapshot());
-    const unsubscribe = layer.subscribe(sync);
-    sync();
+    const unsubscribe = layer.subscribe((next, reason) => {
+      if (reason === 'frame') flushSync(() => setSnapshot(next));
+      else setSnapshot(next);
+    });
+    setSnapshot(layer.snapshot());
     return unsubscribe;
   }, [viewRef, sceneVersion]);
   return <AnnotationsOverlayContent snapshot={snapshot} />;

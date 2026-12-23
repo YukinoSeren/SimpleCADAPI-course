@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
 
 import { cadPointToGltf } from './cad-three';
-import { snapAnchorToEntityMesh } from './annotation-snap';
+import { isPointWithinOwnCurvedEdgeBand, snapAnchorToEntityMesh } from './annotation-snap';
 import type { EntitySidecar } from './scene2';
 
 type PointMm = readonly [number, number, number];
@@ -103,5 +103,49 @@ describe('annotation anchor snapping for the occlusion sightline', () => {
     expect(snapAnchorToEntityMesh({
       nodeObject: node, nodeId: 'node/a', sidecar: sidecar(invalidRange, []), kind: 'face', entityId: 'entity/cube/face/f1', anchorLocalCadMm: anchor,
     })).toEqual(anchor);
+  });
+
+  it('applies the sub-object transform before converting glTF to CAD (non-identity child offset)', () => {
+    const mesh = new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshBasicMaterial());
+    mesh.geometry.setAttribute('position', gltf([[0, 0, 0], [10, 0, 0], [0, 10, 0]]));
+    mesh.geometry.setIndex([0, 1, 2]);
+    mesh.name = 'cad-faces';
+    // The child mesh is shifted +10 mm in CAD x relative to its node.
+    mesh.position.copy(cadPointToGltf([10, 0, 0]));
+    const node = new THREE.Group();
+    node.add(mesh);
+    node.updateMatrixWorld(true);
+    const groups = [{ entity_id: 'entity/cube/face/f1', first_index: 0, index_count: 3 }];
+    const snapped = snapAnchorToEntityMesh({
+      nodeObject: node, nodeId: 'node/a', sidecar: sidecar(groups, []), kind: 'face',
+      entityId: 'entity/cube/face/f1', anchorLocalCadMm: [12, 3, 0.2],
+    });
+    expectPoint(snapped, [12, 3, 0]);
+  });
+
+  it('accepts a point near a curved edge polyline within its chord band and rejects straight edges or far points', () => {
+    const curvedGeometry = new THREE.BufferGeometry();
+    curvedGeometry.setAttribute('position', gltf([[0, 0, 0], [10, 0, 0], [10, 0, 0], [10, 10, 0]]));
+    curvedGeometry.setIndex([0, 1, 2, 3]);
+    const curvedLine = new THREE.LineSegments(curvedGeometry, new THREE.LineBasicMaterial());
+    curvedLine.name = 'cad-edge-pick';
+    const curvedNode = transformedNode(curvedLine);
+    const group = [{ entity_id: 'entity/cube/edge/e1', first_index: 0, index_count: 4 }];
+    const check = (nodeObject: THREE.Object3D, groups: EntitySidecar['edge_groups'], point: PointMm, toleranceMm = 0.03) =>
+      isPointWithinOwnCurvedEdgeBand({
+        nodeObject, nodeId: 'node/a', sidecar: sidecar([], groups), entityId: groups[0].entity_id,
+        pointLocalCadMm: point, chordToleranceMm: toleranceMm,
+      });
+    expect(check(curvedNode, group, [5, 0.02, 0])).toBe(true);
+    expect(check(curvedNode, group, [5, 0.07, 0])).toBe(false);
+    expect(check(curvedNode, group, [5, 0.02, 0], 0)).toBe(false);
+
+    const straightGeometry = new THREE.BufferGeometry();
+    straightGeometry.setAttribute('position', gltf([[0, 0, 0], [10, 0, 0], [10, 0, 0], [20, 0, 0]]));
+    straightGeometry.setIndex([0, 1, 2, 3]);
+    const straightLine = new THREE.LineSegments(straightGeometry, new THREE.LineBasicMaterial());
+    straightLine.name = 'cad-edge-pick';
+    const straightNode = transformedNode(straightLine);
+    expect(check(straightNode, group, [5, 0.02, 0], 0.35)).toBe(false);
   });
 });

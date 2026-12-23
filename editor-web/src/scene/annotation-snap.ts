@@ -70,12 +70,15 @@ function findEdgeLines(nodeObject: THREE.Object3D, nodeId: string): THREE.LineSe
   return preferred ?? fallback;
 }
 
-/** Geometry-local glTF to the node's own part-local CAD mm (relative to `nodeObject`, so any placement is cancelled). */
+/** Geometry-local glTF to the node's own part-local CAD mm (relative to `nodeObject`, so any placement is cancelled):
+ * first bring the vertex into node-local glTF (`inverse * ownerWorld`), then convert glTF metres to CAD mm
+ * (`GLTF_TO_CAD * ...`). */
 function nodeLocalToCadMm(nodeObject: THREE.Object3D, geometryOwner: THREE.Object3D): THREE.Matrix4 | null {
   nodeObject.updateWorldMatrix(true, true);
   const inverse = nodeObject.matrixWorld.clone().invert();
   if (!Number.isFinite(inverse.determinant()) || Math.abs(inverse.determinant()) < 1e-30) return null;
-  return new THREE.Matrix4().multiplyMatrices(inverse, geometryOwner.matrixWorld).multiply(GLTF_TO_CAD);
+  const relative = new THREE.Matrix4().multiplyMatrices(inverse, geometryOwner.matrixWorld);
+  return new THREE.Matrix4().multiplyMatrices(GLTF_TO_CAD, relative);
 }
 
 function closestPointOnSegment(p: THREE.Vector3, a: THREE.Vector3, b: THREE.Vector3, target: THREE.Vector3): THREE.Vector3 {
@@ -225,4 +228,95 @@ export function snapAnchorToEntityMesh(input: AnchorSnapInput): LocalCadPointMm 
   if (!best || !(bestDistSq <= toleranceSq + 1e-12)) return anchorLocalCadMm;
   const snapped = best as THREE.Vector3;
   return Object.freeze([snapped.x, snapped.y, snapped.z] as const);
+}
+
+
+export type EdgeBandInput = {
+  readonly nodeObject: THREE.Object3D | undefined;
+  readonly nodeId: string;
+  readonly sidecar: EntitySidecar | null;
+  readonly entityId: string;
+  readonly pointLocalCadMm: LocalCadPointMm;
+  readonly chordToleranceMm: number;
+};
+
+/** Whether a surface point is close enough to the anchor edge's current polyline to be an own-edge / adjacent-face
+ * tessellation mismatch rather than a real occluder.  Only curved edge polylines qualify: straight edges are exact,
+ * so a parallel face at any real distance stays an occluder.  The band is twice the current tessellation's linear
+ * chord tolerance (two independent chord approximations can differ by up to that much on either side of the curve). */
+export function isPointWithinOwnCurvedEdgeBand(input: EdgeBandInput): boolean {
+  const { nodeObject, nodeId, sidecar, entityId, pointLocalCadMm, chordToleranceMm } = input;
+  if (!nodeObject || !sidecar || !(chordToleranceMm > 0) || !Number.isFinite(chordToleranceMm)) return false;
+  const point = new THREE.Vector3(pointLocalCadMm[0], pointLocalCadMm[1], pointLocalCadMm[2]);
+  if (!Number.isFinite(point.x) || !Number.isFinite(point.y) || !Number.isFinite(point.z)) return false;
+  const groups = sidecar.edge_groups.filter((group) => group.entity_id === entityId);
+  const line = findEdgeLines(nodeObject, nodeId);
+  if (!groups.length || !line) return false;
+  const position = line.geometry.getAttribute('position');
+  const index = line.geometry.index;
+  if (!position) return false;
+  const totalCount = index ? index.count : position.count;
+  const toCad = nodeLocalToCadMm(nodeObject, line);
+  if (!toCad) return false;
+  const closest = new THREE.Vector3();
+  let nearestSq = Infinity;
+  let curved = false;
+
+  for (const group of groups) {
+    if (!validGroup(group, 2, totalCount)) continue;
+    const nodeIds = new Map<string, number>();
+    const coordinates = new Map<number, THREE.Vector3>();
+    const neighbors = new Map<number, number[]>();
+    const nodeFor = (vi: number): { id: number; point: THREE.Vector3 } | null => {
+      if (!Number.isInteger(vi) || vi < 0 || vi >= position.count) return null;
+      const point = new THREE.Vector3().fromBufferAttribute(position, vi).applyMatrix4(toCad);
+      const key = `${point.x},${point.y},${point.z}`;
+      let id = nodeIds.get(key);
+      if (id === undefined) {
+        id = coordinates.size;
+        nodeIds.set(key, id);
+        coordinates.set(id, point);
+      }
+      return { id, point };
+    };
+    const connect = (from: number, to: number): void => {
+      const list = neighbors.get(from) ?? [];
+      list.push(to);
+      neighbors.set(from, list);
+    };
+    const end = group.first_index + group.index_count;
+    for (let offset = group.first_index; offset + 1 < end; offset += 2) {
+      const i0 = index ? index.getX(offset) : offset;
+      const i1 = index ? index.getX(offset + 1) : offset + 1;
+      const a = nodeFor(i0);
+      const b = nodeFor(i1);
+      if (!a || !b) continue;
+      closestPointOnSegment(point, a.point, b.point, closest);
+      const distanceSq = closest.distanceToSquared(point);
+      if (distanceSq < nearestSq) nearestSq = distanceSq;
+      if (a.id !== b.id) {
+        connect(a.id, b.id);
+        connect(b.id, a.id);
+      }
+    }
+    // Edge segments are canonically sorted, not stored in curve order: a polyline vertex has degree 2 and its two
+    // neighbours are not in opposite directions when the edge curves.
+    for (const [id, links] of neighbors) {
+      if (curved || links.length !== 2 || links[0] === links[1]) continue;
+      const p = coordinates.get(id);
+      const a = coordinates.get(links[0]);
+      const b = coordinates.get(links[1]);
+      if (!p || !a || !b) continue;
+      const u = a.clone().sub(p);
+      const v = b.clone().sub(p);
+      const lengths = u.length() * v.length();
+      if (!(lengths > 1e-18)) continue;
+      if (u.cross(v).length() / lengths > 1e-6) curved = true;
+    }
+    if (curved) break;
+  }
+
+  if (!curved) return false;
+  const bandMm = 2 * chordToleranceMm;
+  return nearestSq <= bandMm * bandMm + 1e-12;
 }

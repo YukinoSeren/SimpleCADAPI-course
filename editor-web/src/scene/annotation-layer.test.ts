@@ -21,6 +21,7 @@ import {
   withAnnotationText,
   type AnnotationItem,
   type AnnotationLayerHost,
+  type SurfaceHit,
 } from './annotation-layer';
 import type { EntitySidecar } from './scene2';
 
@@ -130,6 +131,8 @@ function host(options: {
   keeps?: boolean;
   occurrence?: string | null;
   surface?: (ray: THREE.Ray) => THREE.Vector3 | null;
+  hit?: (ray: THREE.Ray) => SurfaceHit | null;
+  ownEdgePoint?: AnnotationLayerHost['isOwnEdgeMeshPoint'];
   clip?: { nodeId: string; revision: number; poseRevision: number } | null;
   revision?: { status: 'verified' | 'unverifiable'; modelRevision: string | null } | null;
   resolve?: (occurrenceKey: string) => string | null;
@@ -138,11 +141,13 @@ function host(options: {
   restoreGate?: (frameBindingId: string | null) => boolean;
   snap?: AnnotationLayerHost['snapAnchorToMesh'];
 }): Pick<AnnotationLayerHost, 'keepsPoint' | 'nearestVisibleSurface' | 'nodeOccurrence' | 'getSectionClip' | 'restoreGate'> &
-  Partial<Pick<AnnotationLayerHost, 'modelRevision' | 'nodeIdForOccurrence' | 'prepareSurfaceQueries' | 'snapAnchorToMesh'>> {
+  Partial<Pick<AnnotationLayerHost, 'modelRevision' | 'nodeIdForOccurrence' | 'prepareSurfaceQueries' | 'snapAnchorToMesh' | 'nearestVisibleSurfaceHit' | 'isOwnEdgeMeshPoint'>> {
   return {
     keepsPoint: () => options.keeps ?? true,
-    nearestVisibleSurface: (ray) => options.surface?.(ray) ?? null,
+    nearestVisibleSurface: (ray) => options.surface?.(ray) ?? options.hit?.(ray)?.point ?? null,
     restoreGate: options.restoreGate ?? (() => options.restoreAllowed === true),
+    ...(options.hit ? { nearestVisibleSurfaceHit: options.hit } : {}),
+    ...(options.ownEdgePoint ? { isOwnEdgeMeshPoint: options.ownEdgePoint } : {}),
     ...(options.snap ? { snapAnchorToMesh: options.snap } : {}),
     ...(options.revision !== undefined ? { modelRevision: () => options.revision ?? null } : {}),
     ...(options.resolve ? { nodeIdForOccurrence: options.resolve } : {}),
@@ -216,6 +221,40 @@ describe('annotation creation and text', () => {
     expect(cx + box.widthPx / 2).toBeLessThanOrEqual(300 - 4 + 1e-6);
     expect(cy - box.heightPx / 2).toBeGreaterThanOrEqual(4 - 1e-6);
     expect(cy + box.heightPx / 2).toBeLessThanOrEqual(200 - 4 + 1e-6);
+  });
+
+  it('moves a multi-line label out far enough to leave the arrowhead and leader outside the box', () => {
+    const frame = makeFrame();
+    const anchorLocal: Vec3Mm = [0, 0, 0];
+    const line = '批注文字内容检查五行的边界';
+    const text = Array.from({ length: 5 }, () => line).join('\n');
+    const box = layoutAnnotationLabel(text, ANNOTATION_STYLE);
+    expect(box.widthPx).toBe(170);
+    expect(box.heightPx).toBe(86);
+    const offset = defaultLabelOffsetLocalMm(frame, NODE, anchorLocal, text);
+    const h = frameLocalCadToWorld(frame, NODE)!;
+    const labelWorld = new THREE.Vector3(...offset).applyMatrix4(h);
+    const anchorClient = frameWorldToClientCss(frame, new THREE.Vector3(...anchorLocal).applyMatrix4(h))!;
+    const labelClient = frameWorldToClientCss(frame, labelWorld)!;
+    const dx = labelClient[0] - anchorClient[0];
+    const dy = labelClient[1] - anchorClient[1];
+    // Box half extents 85 x 43; the 20 px clearance (arrow 8 + leader 12) pushes the center to (105, -63).
+    expect(dx).toBeCloseTo(105, 6);
+    expect(dy).toBeCloseTo(-63, 6);
+    const clearance = ANNOTATION_STYLE.arrowLengthPx + 12;
+    expect(dx - box.widthPx / 2).toBeGreaterThanOrEqual(clearance - 1e-6);
+    expect(-dy - box.heightPx / 2).toBeGreaterThanOrEqual(clearance - 1e-6);
+  });
+
+  it('refreshes the label offset when an edit grows the text, but preserves it without a frame', () => {
+    const frame = makeFrame();
+    const created = item([0, 0, 0], '短批注', frame);
+    const text = Array.from({ length: 5 }, () => '批注文字内容检查五行的边界').join('\n');
+    const edited = withAnnotationText(created, text, frame)!;
+    expect(edited.label_offset_local_mm).toEqual(defaultLabelOffsetLocalMm(frame, NODE, [0, 0, 0], text));
+    expect(edited.label_offset_local_mm).not.toEqual(created.label_offset_local_mm);
+    const noFrame = withAnnotationText(created, '新文字')!;
+    expect(noFrame.label_offset_local_mm).toEqual(created.label_offset_local_mm);
   });
 
   it('falls back without a frame and lays out wrapped label lines deterministically', () => {
@@ -478,6 +517,40 @@ describe('same-frame visibility', () => {
     const snap = vi.fn((_nodeId: string, local: Vec3Mm) => local);
     expect(evaluateAnnotations([vertex], frame, host({ frame, surface: topPlate, snap })).hidden[0].reason).toBe('occluded');
     expect(evaluateAnnotations([edge], frame, host({ frame, surface: topPlate, snap })).hidden[0].reason).toBe('occluded');
+  });
+
+  it('excuses a curved edge\'s own adjacent-face chord mismatch but not real occluders or straight edges', () => {
+    const frame = makeFrame();
+    const edgeHit = makeHit([0, 0, 0], [0, 0, 0], { kind: 'edge', entityId: 'entity/cube/edge/e-5', topologyToken: 'e-5' });
+    const edge = createAnnotationItem(edgeHit, 'edge', 'edge note', frame)!;
+    const anchor = new THREE.Vector3(0, 0, 0);
+    const mismatchHit = (nodeId: string | null) => (ray: THREE.Ray): SurfaceHit => ({
+      // Adjacent face is 19.15 µm closer along the ray than the snapped edge polyline point.
+      point: anchor.clone().addScaledVector(ray.direction, -19.15e-6),
+      nodeId,
+      entityId: 'entity/cube/face/adjacent',
+    });
+    const ownEdge = vi.fn((_nodeId: string, _entityId: string, local: Vec3Mm) => {
+      expect(local[0]).toBeCloseTo(0, 9);
+      expect(local[1]).toBeCloseTo(0, 9);
+      expect(local[2]).toBeCloseTo(0.01915, 6);
+      return true;
+    });
+    const visible = evaluateAnnotations([edge], frame, host({ frame, hit: mismatchHit(NODE), ownEdgePoint: ownEdge }));
+    expect(visible.hidden).toEqual([]);
+    expect(visible.visible).toHaveLength(1);
+    expect(ownEdge).toHaveBeenCalledWith(NODE, 'entity/cube/edge/e-5', expect.any(Array));
+    // Outside the curved-edge chord band (or on a straight edge in SceneView) the strict 1 µm test hides it.
+    expect(evaluateAnnotations([edge], frame, host({ frame, hit: mismatchHit(NODE), ownEdgePoint: () => false })).hidden[0].reason).toBe('occluded');
+    // A different instance is a real occluder even within that distance.
+    const otherOwn = vi.fn(() => true);
+    expect(evaluateAnnotations([edge], frame, host({ frame, hit: mismatchHit('node/pair/base'), ownEdgePoint: otherOwn })).hidden[0].reason).toBe('occluded');
+    expect(otherOwn).not.toHaveBeenCalled();
+    // Face anchors never get the edge-face allowance.
+    const faceOwn = vi.fn(() => true);
+    const face = item([0, 0, 0]);
+    expect(evaluateAnnotations([face], frame, host({ frame, hit: mismatchHit(NODE), ownEdgePoint: faceOwn })).hidden[0].reason).toBe('occluded');
+    expect(faceOwn).not.toHaveBeenCalled();
   });
 
   it('builds a view ray through the anchor for both clip depths', () => {

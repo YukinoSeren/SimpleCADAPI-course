@@ -20,8 +20,11 @@
  *   anchor is first put back onto the same entity's current mesh (`snapAnchorToMesh`: nearest triangle of the same
  *   face or nearest segment of the same edge polyline, within `LOD_LEVELS[0].linear`), so a finer tessellation does not
  *   hide its own anchor; the saved local anchor and the displayed point never move, vertex anchors need no snapping,
- *   and there is no same-node/whole-part exemption.  No surface along the ray means nothing is in front: a valid anchor
- *   that passed `keepsPoint` stays visible (outline vertices and edges included) with `surfaceDepthM: null`.
+ *   and there is no same-node/whole-part exemption.  An edge anchor additionally tolerates the independent chord
+ *   mismatch between its curved polyline and the adjacent face mesh (`isOwnEdgeMeshPoint`): only a same-instance hit
+ *   point inside the curved edge's chord band is excused, while straight edges and other instances keep the strict
+ *   1 µm comparison.  No surface along the ray means nothing is in front: a valid anchor that passed `keepsPoint`
+ *   stays visible (outline vertices and edges included) with `surfaceDepthM: null`.
  *
  * The snapshot carries the frame identity (E-05), the section target/revision/poseRevision it was evaluated under, the
  * visible annotations with client CSS pixels and canvas-local CSS pixels for the anchor and label, the frozen label
@@ -101,8 +104,11 @@ export type AnnotationLabelLayout = {
 };
 
 export const ANNOTATION_LABEL_MAX_WIDTH_PX = 224;
-/** Screen-space label offset chosen at creation, in CSS pixels: right 60 px and up 40 px, kept inside the canvas. */
+/** Screen-space label offset preference chosen at creation, in CSS pixels: right 60 px and up 40 px, kept inside
+ * the canvas and clear of the anchor/arrow/leader. */
 export const ANNOTATION_LABEL_OFFSET_PX = Object.freeze({ right: 60, up: 40, margin: 4 });
+/** Minimum visible leader-line length (CSS px) beyond the arrowhead between the label box and the anchor. */
+export const ANNOTATION_LABEL_LEADER_GAP_PX = 12;
 
 const LABEL_PADDING_X = 6;
 const LABEL_PADDING_Y = 2;
@@ -324,10 +330,25 @@ export type ModelRevisionInfo = {
 };
 
 /** What the annotation layer reads from the viewport (SceneView implements it). */
+export type SurfaceHit = {
+  readonly point: THREE.Vector3;
+  readonly nodeId: string | null;
+  readonly entityId: string | null;
+};
+
 export type AnnotationLayerHost = {
   presentedFrame(): PresentedFrame | null;
   keepsPoint(nodeId: string, worldPoint: THREE.Vector3): boolean;
   nearestVisibleSurface(ray: THREE.Ray): THREE.Vector3 | null;
+  /** The same query with the hit instance/entity identity (for the edge / adjacent-face mesh mismatch check). */
+  nearestVisibleSurfaceHit?(ray: THREE.Ray): SurfaceHit | null;
+  /** Whether a surface point (part-local CAD mm) lies within the chord band of this anchor edge's curved polyline;
+   * only such same-instance hits are excused as own mesh mismatch, not real occluders. */
+  isOwnEdgeMeshPoint?(
+    nodeId: string,
+    entityId: string,
+    pointLocalCadMm: AnnotationVec3Mm,
+  ): boolean;
   /** Called once per annotation evaluation before the per-annotation queries (cache meshes/world matrices). */
   prepareSurfaceQueries?(): void;
   /** Nearest point on the same entity's current mesh for the occlusion sightline only (cached per geometry/list). */
@@ -402,9 +423,53 @@ export function annotationText(raw: string): string | null {
   return text.length > 0 ? text : null;
 }
 
-/** A label offset in the part's local CAD mm, chosen once at creation: 60 CSS px right and 40 CSS px up from the
- * anchor in the creation frame, kept inside the canvas using the frozen label box, converted to local CAD mm through
- * the anchor's pose at the anchor's depth.  It then follows the part transform and is never rewritten by the camera. */
+/** Label-box center in canvas-local CSS px.  The box is kept at least `arrowLengthPx + leaderGap` away from the anchor
+ * on one axis so multi-line text never covers the arrowhead or its leader; the preferred side is right/up, then the
+ * other quadrants, always clamped inside the canvas. */
+function placeLabelBox(
+  anchorX: number,
+  anchorY: number,
+  box: AnnotationLabelLayout,
+  widthCss: number,
+  heightCss: number,
+  style: AnnotationStyle,
+): readonly [number, number] {
+  const margin = ANNOTATION_LABEL_OFFSET_PX.margin;
+  const halfWidth = box.widthPx / 2;
+  const halfHeight = box.heightPx / 2;
+  const minX = halfWidth + margin;
+  const maxX = widthCss - halfWidth - margin;
+  const minY = halfHeight + margin;
+  const maxY = heightCss - halfHeight - margin;
+  const clampX = (x: number): number => (minX <= maxX ? Math.min(maxX, Math.max(minX, x)) : widthCss / 2);
+  const clampY = (y: number): number => (minY <= maxY ? Math.min(maxY, Math.max(minY, y)) : heightCss / 2);
+  const clearance = style.arrowLengthPx + ANNOTATION_LABEL_LEADER_GAP_PX;
+  const offsetX = Math.max(ANNOTATION_LABEL_OFFSET_PX.right, halfWidth + clearance);
+  const offsetY = Math.max(ANNOTATION_LABEL_OFFSET_PX.up, halfHeight + clearance);
+  for (const [dx, dy] of [[offsetX, -offsetY], [-offsetX, -offsetY], [offsetX, offsetY], [-offsetX, offsetY]] as const) {
+    const cx = clampX(anchorX + dx);
+    const cy = clampY(anchorY + dy);
+    const left = cx - halfWidth;
+    const right = cx + halfWidth;
+    const top = cy - halfHeight;
+    const bottom = cy + halfHeight;
+    if (right <= anchorX - clearance || left >= anchorX + clearance
+      || bottom <= anchorY - clearance || top >= anchorY + clearance) {
+      return [cx, cy];
+    }
+  }
+  let dx: number = ANNOTATION_LABEL_OFFSET_PX.right;
+  if (anchorX + dx + halfWidth > widthCss - margin) dx = -ANNOTATION_LABEL_OFFSET_PX.right;
+  let dy: number = -ANNOTATION_LABEL_OFFSET_PX.up;
+  if (anchorY + dy - halfHeight < margin) dy = ANNOTATION_LABEL_OFFSET_PX.up;
+  return [clampX(anchorX + dx), clampY(anchorY + dy)];
+}
+
+/** A label offset in the part's local CAD mm, chosen at creation (and refreshed when edited): the default right 60 /
+ * up 40 CSS px preference in the frame, moved farther out when the frozen label box is too large so the box stays
+ * clear of the anchor, arrowhead and a short leader, and kept inside the canvas.  The screen placement is converted
+ * to local CAD mm through the anchor's pose at the anchor's depth, so it then follows the part transform and is not
+ * rewritten by camera moves. */
 export function defaultLabelOffsetLocalMm(
   frame: PresentedFrame | null,
   nodeId: string,
@@ -427,17 +492,7 @@ export function defaultLabelOffsetLocalMm(
   const anchorY = anchorClient[1] - originCss[1];
 
   const box = layoutAnnotationLabel(text || ' ', style);
-  const margin = ANNOTATION_LABEL_OFFSET_PX.margin;
-  let dx: number = ANNOTATION_LABEL_OFFSET_PX.right;
-  if (anchorX + dx + box.widthPx / 2 > widthCss - margin) dx = -ANNOTATION_LABEL_OFFSET_PX.right;
-  let dy: number = -ANNOTATION_LABEL_OFFSET_PX.up;
-  if (anchorY + dy - box.heightPx / 2 < margin) dy = ANNOTATION_LABEL_OFFSET_PX.up;
-  const minX = box.widthPx / 2 + margin;
-  const maxX = widthCss - box.widthPx / 2 - margin;
-  const minY = box.heightPx / 2 + margin;
-  const maxY = heightCss - box.heightPx / 2 - margin;
-  const labelX = minX <= maxX ? Math.min(maxX, Math.max(minX, anchorX + dx)) : widthCss / 2;
-  const labelY = minY <= maxY ? Math.min(maxY, Math.max(minY, anchorY + dy)) : heightCss / 2;
+  const [labelX, labelY] = placeLabelBox(anchorX, anchorY, box, widthCss, heightCss, style);
 
   const view = new THREE.Matrix4().fromArray(frame.camera.viewMatrix as number[]);
   const projection = new THREE.Matrix4().fromArray(frame.camera.projectionMatrix as number[]);
@@ -493,11 +548,22 @@ export function createAnnotationItem(
   });
 }
 
-/** The same annotation with edited text.  Empty or blank text keeps null. */
-export function withAnnotationText(item: AnnotationItem, rawText: string): AnnotationItem | null {
+/** The same annotation with edited text.  Empty or blank text keeps null.  With the presented *frame*, the label
+ * offset is refreshed for the new box so edited growth stays clear of the arrow and leader; without a usable frame
+ * (or on an imported record) the saved local offset is kept. */
+export function withAnnotationText(
+  item: AnnotationItem,
+  rawText: string,
+  frame: PresentedFrame | null = null,
+): AnnotationItem | null {
   const text = annotationText(rawText);
   if (text === null) return null;
-  return Object.freeze({ ...item, text });
+  let labelOffset = item.label_offset_local_mm;
+  if (frame !== null && frameLocalCadToWorld(frame, item.nodeId) !== null) {
+    const next = defaultLabelOffsetLocalMm(frame, item.nodeId, item.localCadPointMm, text);
+    if (next !== FALLBACK_LABEL_OFFSET) labelOffset = next;
+  }
+  return Object.freeze({ ...item, text, label_offset_local_mm: labelOffset });
 }
 
 /** Whether a hit still names the scene, instance and binding a draft annotation was placed on. */
@@ -561,7 +627,7 @@ export function evaluateAnnotations(
   annotations: readonly AnnotationItem[],
   frame: PresentedFrame | null,
   host: Pick<AnnotationLayerHost, 'keepsPoint' | 'nearestVisibleSurface' | 'nodeOccurrence' | 'getSectionClip'> &
-    Partial<Pick<AnnotationLayerHost, 'prepareSurfaceQueries' | 'snapAnchorToMesh' | 'restoreGate' | 'modelRevision' | 'nodeIdForOccurrence'>>,
+    Partial<Pick<AnnotationLayerHost, 'prepareSurfaceQueries' | 'nearestVisibleSurfaceHit' | 'isOwnEdgeMeshPoint' | 'snapAnchorToMesh' | 'restoreGate' | 'modelRevision' | 'nodeIdForOccurrence'>>,
 ): AnnotationSnapshot {
   const clip = host.getSectionClip();
   if (frame === null) {
@@ -660,13 +726,29 @@ export function evaluateAnnotations(
       }
     }
     const anchorDepthM = occlusionWorld.clone().sub(ray.origin).dot(ray.direction);
-    const surface = host.nearestVisibleSurface(ray);
+    const surfaceHit: SurfaceHit | null = host.nearestVisibleSurfaceHit
+      ? host.nearestVisibleSurfaceHit(ray)
+      : (() => {
+          const point = host.nearestVisibleSurface(ray);
+          return point ? { point, nodeId: null, entityId: null } : null;
+        })();
     let surfaceDepthM: number | null = null;
-    if (surface) {
-      surfaceDepthM = surface.clone().sub(ray.origin).dot(ray.direction);
+    if (surfaceHit) {
+      surfaceDepthM = surfaceHit.point.clone().sub(ray.origin).dot(ray.direction);
       if (anchorDepthM - surfaceDepthM > ANNOTATION_SAME_DEPTH_TOLERANCE_M) {
-        hidden.push(hiddenOf(item, 'occluded'));
-        continue;
+        let ownEdgeMismatch = false;
+        if (kind === 'edge' && item.entityId !== undefined && surfaceHit.nodeId === evalNodeId && host.isOwnEdgeMeshPoint) {
+          const inverse = h.clone().invert();
+          const determinant = inverse.determinant();
+          if (Number.isFinite(determinant) && Math.abs(determinant) > 1e-30) {
+            const local = surfaceHit.point.clone().applyMatrix4(inverse);
+            ownEdgeMismatch = host.isOwnEdgeMeshPoint(evalNodeId, item.entityId, [local.x, local.y, local.z]);
+          }
+        }
+        if (!ownEdgeMismatch) {
+          hidden.push(hiddenOf(item, 'occluded'));
+          continue;
+        }
       }
     }
     const originCss = frame.viewport.originCss;
@@ -704,10 +786,12 @@ export function evaluateAnnotations(
  * list and request one frame; evaluation happens in `onFramePresented` with that frame's poses, camera and the state
  * the render used, so a snapshot can never mix two frames.  An empty list clears the snapshot at once and publishes
  * nothing on later frames. */
+export type AnnotationLayerChangeReason = 'frame' | 'list';
+
 export class AnnotationLayer {
   private items: readonly AnnotationItem[] = Object.freeze([]);
   private snapshotValue: AnnotationSnapshot = EMPTY_ANNOTATION_SNAPSHOT;
-  private readonly listeners = new Set<() => void>();
+  private readonly listeners = new Set<(snapshot: AnnotationSnapshot, reason: AnnotationLayerChangeReason) => void>();
   private readonly unsubscribe: () => void;
   private disposed = false;
 
@@ -744,7 +828,7 @@ export class AnnotationLayer {
     return this.snapshotValue;
   }
 
-  subscribe(listener: () => void): () => void {
+  subscribe(listener: (snapshot: AnnotationSnapshot, reason: AnnotationLayerChangeReason) => void): () => void {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
   }
@@ -759,14 +843,14 @@ export class AnnotationLayer {
   private evaluate(frame: PresentedFrame | null): void {
     if (this.disposed || this.items.length === 0) return;
     this.snapshotValue = evaluateAnnotations(this.items, frame, this.host);
-    for (const listener of [...this.listeners]) listener();
+    for (const listener of [...this.listeners]) listener(this.snapshotValue, 'frame');
   }
 
   private clearSnapshot(): void {
     const prior = this.snapshotValue;
     this.snapshotValue = EMPTY_ANNOTATION_SNAPSHOT;
     if (prior.visible.length > 0 || prior.hidden.length > 0 || prior.frame !== null) {
-      for (const listener of [...this.listeners]) listener();
+      for (const listener of [...this.listeners]) listener(this.snapshotValue, 'list');
     }
   }
 }

@@ -41,10 +41,11 @@ export function AnnotationsPanel({
   onEdit, onDelete, onStop, statuses,
 }: Props) {
   if (!active && annotations.length === 0 && draft === null && editing === null && hint === null) return null;
+  const prompt = t("Click a model surface to add an annotation.");
   return (
     <section aria-label={t("Annotations")} className="mt-1 grid w-64 gap-2 rounded-md border bg-background p-2 text-sm shadow-sm">
-      {active && draft === null && editing === null && (
-        <p className="text-xs text-muted-foreground">{t("Click a model surface to add an annotation.")}</p>
+      {active && draft === null && editing === null && hint !== prompt && (
+        <p className="text-xs text-muted-foreground">{prompt}</p>
       )}
       {hint && <p role="status" className="text-xs text-muted-foreground">{hint}</p>}
       {draft && (
