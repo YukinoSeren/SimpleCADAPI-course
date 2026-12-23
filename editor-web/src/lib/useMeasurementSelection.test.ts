@@ -1,13 +1,31 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { handleMeasurementEscape } from "./useMeasurementSelection";
+import type { SceneView } from "@/scene/scene-view";
+import { InspectionSwitch } from "./inspection-switch";
+
+function handleMeasurementEscape(event: ReturnType<typeof keyEvent>, dismiss: () => void) {
+  const tools = new InspectionSwitch();
+  const host = event.control;
+  const off = tools.mount({
+    engine: { domElement: new EventTarget() }, setInspectionTool: vi.fn(),
+  } as unknown as SceneView, host as unknown as Window);
+  let testing = true;
+  tools.activateMeasurement({ click: vi.fn(), onExit: () => { if (testing) dismiss(); } });
+  host.dispatchEvent(event);
+  testing = false;
+  off();
+}
 
 function keyEvent(key: string, focusedSelector?: string, defaultPrevented = false) {
   const target = Object.assign(new EventTarget(), {
     closest: (query: string) => query.split(",").map((selector) => selector.trim()).includes(focusedSelector ?? "")
       ? target : null,
   });
-  return { key, target, defaultPrevented, preventDefault: vi.fn(), stopImmediatePropagation: vi.fn() };
+  const event = Object.assign(new Event("keydown", { cancelable: true }), { key, control: target });
+  if (defaultPrevented) event.preventDefault();
+  vi.spyOn(event, "preventDefault");
+  vi.spyOn(event, "stopImmediatePropagation");
+  return event;
 }
 
 describe("measurement Escape", () => {
