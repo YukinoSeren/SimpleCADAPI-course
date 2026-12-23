@@ -284,9 +284,9 @@ describe('BRepRenderer assembled and display matrices', () => {
     expect(seen[0].frames).toBe(framesBefore); // no frame drawn between the change and the notification
     seen[0].world.forEach((value, i) => expect(value).toBeCloseTo(expectedWorld[i], 12));
     expect(seen[0].ownFaces).toBe(true);
-    expect(holder.matrix.elements).not.toEqual(display.elements); // layers have not run yet
+    closeTo(holder.matrix, display); // layers follow on the notification, whichever before-render hook moved the part
 
-    // the next frame runs the layer sync, then draws: holder and node move in the same frame
+    // the next frame draws holder and node together
     expect(frame(renderer, pipeline)).toBe(framesBefore + 1);
     closeTo(holder.matrix, display);
     layers.dispose();
