@@ -304,7 +304,8 @@ export type VisibleAnnotation = {
   readonly topologyToken?: string;
   readonly localCadPointMm: AnnotationVec3Mm;
   readonly label_offset_local_mm: AnnotationVec3Mm;
-  /** World anchors (Three world metres) at this frame's poses. */
+  /** World anchors (Three world metres) at this frame's poses.  The label position is the displayed (arrow-avoiding)
+   * placement of this frame; `label_offset_local_mm` remains the annotation's saved local offset. */
   readonly anchorWorldM: AnnotationVec3Mm;
   readonly labelWorldM: AnnotationVec3Mm;
   /** Canvas-local CSS pixels (relative to the canvas top-left). */
@@ -777,7 +778,7 @@ export function evaluateAnnotations(
       continue;
     }
     const anchorWorld = new THREE.Vector3(item.localCadPointMm[0], item.localCadPointMm[1], item.localCadPointMm[2]).applyMatrix4(h);
-    const labelWorld = new THREE.Vector3(
+    let labelWorld = new THREE.Vector3(
       item.localCadPointMm[0] + item.label_offset_local_mm[0],
       item.localCadPointMm[1] + item.label_offset_local_mm[1],
       item.localCadPointMm[2] + item.label_offset_local_mm[2],
@@ -787,10 +788,33 @@ export function evaluateAnnotations(
       continue;
     }
     const anchorClient = frameWorldToClientCss(frame, anchorWorld);
-    const labelClient = frameWorldToClientCss(frame, labelWorld);
+    let labelClient = frameWorldToClientCss(frame, labelWorld);
     if (!anchorClient || !labelClient) {
       hidden.push(hiddenOf(item, 'behind-camera'));
       continue;
+    }
+    const displayBox = labelLayoutFor(item);
+    const savedDx = labelClient[0] - anchorClient[0];
+    const savedDy = labelClient[1] - anchorClient[1];
+    // An edit made while the anchor was off-screen or occluded keeps the saved local offset; when the anchor is
+    // visible again the label must still avoid the arrow/leader (and canvas edge).  Compute a display-only offset for
+    // this frame; the saved local offset is never rewritten and overlay + IA-06 both consume this snapshot position.
+    if (isPointInViewport(anchorClient, frame.viewport)
+      && (!labelBoxClearsAnchor(savedDx, savedDy, displayBox, ANNOTATION_STYLE)
+        || !labelBoxInsideViewport(labelClient[0], labelClient[1], displayBox, frame.viewport))) {
+      const displayedOffset = defaultLabelOffsetLocalMm(frame, evalNodeId, item.localCadPointMm, item.text);
+      if (displayedOffset !== FALLBACK_LABEL_OFFSET) {
+        const candidateWorld = new THREE.Vector3(
+          item.localCadPointMm[0] + displayedOffset[0],
+          item.localCadPointMm[1] + displayedOffset[1],
+          item.localCadPointMm[2] + displayedOffset[2],
+        ).applyMatrix4(h);
+        const candidateClient = finite(candidateWorld) ? frameWorldToClientCss(frame, candidateWorld) : null;
+        if (candidateClient) {
+          labelWorld = candidateWorld;
+          labelClient = candidateClient;
+        }
+      }
     }
     if (!host.keepsPoint(evalNodeId, anchorWorld)) {
       hidden.push(hiddenOf(item, 'clipped'));

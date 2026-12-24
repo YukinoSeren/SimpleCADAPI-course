@@ -43,6 +43,16 @@ export function isAnnotationInputFocused(
   return input !== null && doc !== null && doc.activeElement === input;
 }
 
+/** Whether a new model click must not replace an open annotation input carrying unsubmitted work.  A non-empty draft
+ * (even after it lost focus, e.g. Tab to Save or a canvas click) and any open edit form are preserved; an empty fresh
+ * draft may still move to the clicked surface. */
+export function hasUnsavedAnnotationInput(
+  draft: AnnotationDraft | null,
+  editing: AnnotationEditing | null,
+): boolean {
+  return (draft !== null && draft.text.length > 0) || editing !== null;
+}
+
 export function useAnnotations(
   viewRef: RefObject<SceneView | null>,
   previewState: PreviewStateStore,
@@ -105,6 +115,7 @@ export function useAnnotations(
   }, []);
 
   const onHit = useCallback((hit: InspectionHit) => {
+    if (hasUnsavedAnnotationInput(draftRef.current, editingRef.current)) return;
     setHint(null);
     setEditing(null);
     setDraft({ hit, text: "", frame: viewRef.current?.engine.presentedFrame ?? null });

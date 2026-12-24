@@ -339,6 +339,41 @@ describe('annotation creation and text', () => {
     expect(expandAnnotationTabs('ab\tcd')).toBe('ab  cd');
   });
 
+  it('avoids the arrow on screen after an off-screen edit without rewriting the saved local offset', () => {
+    const frame = makeFrame();
+    const created = item([0, 0, 0], '短批注', frame);
+    const fiveLines = Array.from({ length: 5 }, () => '确认紧固螺栓位置并复核孔距').join('\n');
+    // Edit while the anchor is off-screen/occluded: the saved local offset is preserved.
+    const edited = withAnnotationText(created, fiveLines, frame, false)!;
+    expect(edited.label_offset_local_mm).toEqual(created.label_offset_local_mm);
+    const anchor = new THREE.Vector3(0, 0, 0);
+    // While occluded the annotation stays hidden; once visible again the display position must avoid the arrow.
+    const occluded = evaluateAnnotations([edited], frame, host({
+      frame,
+      surface: (ray) => anchor.clone().addScaledVector(ray.direction, -2e-6),
+    }));
+    expect(occluded.hidden[0].reason).toBe('occluded');
+    const snapshot = evaluateAnnotations([edited], frame, host({ frame, surface: () => anchor.clone() }));
+    expect(snapshot.visible).toHaveLength(1);
+    const visible = snapshot.visible[0];
+    expect(visible.label_offset_local_mm).toEqual(edited.label_offset_local_mm);
+    const box = layoutAnnotationLabel(fiveLines, ANNOTATION_STYLE);
+    const dx = visible.labelClientCss[0] - visible.anchorClientCss[0];
+    const dy = visible.labelClientCss[1] - visible.anchorClientCss[1];
+    const clearance = ANNOTATION_STYLE.arrowLengthPx + 12;
+    const clears = dx + box.widthPx / 2 <= -clearance || dx - box.widthPx / 2 >= clearance
+      || dy + box.heightPx / 2 <= -clearance || dy - box.heightPx / 2 >= clearance;
+    expect(clears).toBe(true);
+    // The displayed world position follows the avoided placement, not the raw saved offset.
+    const h = frameLocalCadToWorld(frame, NODE)!;
+    const rawLabelWorld = new THREE.Vector3(
+      edited.localCadPointMm[0] + edited.label_offset_local_mm[0],
+      edited.localCadPointMm[1] + edited.label_offset_local_mm[1],
+      edited.localCadPointMm[2] + edited.label_offset_local_mm[2],
+    ).applyMatrix4(h);
+    expect(new THREE.Vector3(...visible.labelWorldM).distanceTo(rawLabelWorld)).toBeGreaterThan(1e-6);
+  });
+
   it('falls back without a frame and lays out wrapped label lines deterministically', () => {
     expect(defaultLabelOffsetLocalMm(null, NODE, LOCAL, 'x')).toEqual([6, 6, 0]);
     const box = layoutAnnotationLabel('line one\n第二行 second line', ANNOTATION_STYLE);
@@ -409,7 +444,7 @@ describe('annotation creation and text', () => {
 describe('same-frame visibility', () => {
   it('projects a visible annotation to the same client CSS pixels as the presented frame', () => {
     const frame = makeFrame({ cameraPosition: new THREE.Vector3(0, 0, 5), cameraTarget: new THREE.Vector3() });
-    const created = item();
+    const created = item(LOCAL, 'check this hole', frame);
     const h = frameLocalCadToWorld(frame, NODE)!;
     const anchor = new THREE.Vector3(...created.localCadPointMm).applyMatrix4(h);
     const label = new THREE.Vector3(
