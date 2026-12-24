@@ -180,8 +180,9 @@ describe('annotation anchor snapping for the occlusion sightline', () => {
     const straightNode = transformedNode(straightLine);
     expect(check(straightNode, edgeGroup, [5, 0.02, 0], 0.35)).toBe(false);
 
-    // A face triangulated with its own boundary sample (on the edge segment interior, not an edge vertex) is still
-    // adjacent when within the chord tolerance; farther than that is not.
+    // A planar adjacent face triangulated without an exact polyline vertex is accepted when the anchor lies in the
+    // hit triangle's plane within 1 µm; a parallel face at a real thickness is rejected even inside the L0 chord
+    // tolerance (e.g. a 0.3 mm thin disk top face at L0 where chordTolerance = 0.35 mm).
     const sampledPosition = gltf([[5, 0.02, 0], [6, 2, 0], [4, 2, 0]]);
     const sampledGeometry = new THREE.BufferGeometry();
     sampledGeometry.setAttribute('position', sampledPosition);
@@ -194,14 +195,18 @@ describe('annotation anchor snapping for the occlusion sightline', () => {
     sampledContent.add(sampledFace, sampledLine);
     const sampledNode = transformedNode(sampledContent);
     const sampledGroups = [{ entity_id: 'entity/cube/face/sampled', first_index: 0, index_count: 3 }];
-    const boundaryCheck = (tol: number) => isPointWithinOwnCurvedEdgeBand({
-      nodeObject: sampledNode, nodeId: 'node/a', sidecar: sidecar(sampledGroups, edgeGroup),
-      entityId: edgeGroup[0].entity_id, faceEntityId: 'entity/cube/face/sampled',
-      anchorLocalCadMm: [5, 0, 0], pointLocalCadMm: [5, 0.02, 0], facePlaneDistanceMm: 0.02,
-      chordToleranceMm: tol,
-    });
-    expect(boundaryCheck(0.03)).toBe(true);
-    expect(boundaryCheck(0.01)).toBe(false);
+    const boundaryCheck = (planeDistanceMm: number | null, entityId = 'entity/cube/face/sampled') =>
+      isPointWithinOwnCurvedEdgeBand({
+        nodeObject: sampledNode, nodeId: 'node/a', sidecar: sidecar(sampledGroups, edgeGroup),
+        entityId: edgeGroup[0].entity_id, faceEntityId: entityId,
+        anchorLocalCadMm: [5, 0, 0], pointLocalCadMm: [5, 0.02, 0], facePlaneDistanceMm: planeDistanceMm,
+        chordToleranceMm: 0.03,
+      });
+    expect(boundaryCheck(0.0005)).toBe(true);
+    expect(boundaryCheck(0.0015)).toBe(false);
+    expect(boundaryCheck(0.0005, null)).toBe(false);
+    // Thin 0.3 mm disk at L0: plane distance 0.3 mm is within chordTolerance 0.35 mm but must be rejected.
+    expect(check(curvedNode, edgeGroup, [5, 0.6, 0], 0.35, 'entity/cube/face/top', [5, 0, 0], 0.3)).toBe(false);
   });
 
   it('rejects a raking 92° cylinder occlusion 24.5 mm ahead while accepting a grazing own-face chord error', () => {
@@ -239,8 +244,8 @@ describe('annotation anchor snapping for the occlusion sightline', () => {
     const tangent: PointMm = [points[0][0] - 24.5, points[0][1] + 2, 0];
     expect(call(tangent, 0.2, 0.35)).toBe(false);
     expect(call(tangent, 0.8, 0.35)).toBe(false);
-    // A local own-face hit with a chord-sized plane distance passes.
-    expect(call([points[0][0] - 1, points[0][1] + 1, 0], 0.2, 0.35)).toBe(true);
+    // A local own-face hit whose anchor is in the hit plane within 1 µm passes.
+    expect(call([points[0][0] - 1, points[0][1] + 1, 0], 0.0005, 0.35)).toBe(true);
   });
 
   it('rejects the far side of the same circular edge (cylinder far-side face cannot borrow the near-side band)', () => {

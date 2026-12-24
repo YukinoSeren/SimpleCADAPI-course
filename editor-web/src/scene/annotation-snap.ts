@@ -271,7 +271,6 @@ export function isPointWithinOwnCurvedEdgeBand(input: EdgeBandInput): boolean {
   const anchorClosest = new THREE.Vector3();
   const hitClosest = new THREE.Vector3();
   const edgeVertices: THREE.Vector3[] = [];
-  const edgeSegments: [THREE.Vector3, THREE.Vector3][] = [];
   let anchorNearestSq = Infinity;
   let hitNearestSq = Infinity;
   let curved = false;
@@ -318,7 +317,6 @@ export function isPointWithinOwnCurvedEdgeBand(input: EdgeBandInput): boolean {
         anchorNearestSq = anchorDistanceSq;
         anchorClosest.copy(closestTemp);
       }
-      edgeSegments.push([a.point, b.point]);
       if (a.id !== b.id) {
         connect(a.id, b.id);
         connect(b.id, a.id);
@@ -409,27 +407,7 @@ export function isPointWithinOwnCurvedEdgeBand(input: EdgeBandInput): boolean {
       }
     }
   }
-  // Some adjacent faces (e.g. a cylinder cap) are triangulated with their own boundary samples and need not contain
-  // an exact edge-polyline vertex.  A face-boundary vertex within the current chord tolerance of the edge polyline
-  // also proves adjacency; a parallel non-adjacent face (a thin disk top) stays farther than that tolerance.
-  const boundaryToleranceSq = chordToleranceMm * chordToleranceMm + 1e-12;
-  const edgeBounds = new THREE.Box3().setFromPoints(edgeVertices).expandByScalar(chordToleranceMm);
-  const segmentClosest = new THREE.Vector3();
-  for (const group of faceGroups) {
-    if (!validGroup(group, 3, faceTotalCount)) continue;
-    const end = group.first_index + group.index_count;
-    for (let offset = group.first_index; offset + 2 < end; offset += 3) {
-      for (let k = 0; k < 3; k++) {
-        const vi = faceIndex ? faceIndex.getX(offset + k) : offset + k;
-        if (!Number.isInteger(vi) || vi < 0 || vi >= facePosition.count) continue;
-        faceVertex.fromBufferAttribute(facePosition, vi).applyMatrix4(faceToCad);
-        if (!edgeBounds.containsPoint(faceVertex)) continue;
-        for (const [a, b] of edgeSegments) {
-          closestPointOnSegment(faceVertex, a, b, segmentClosest);
-          if (segmentClosest.distanceToSquared(faceVertex) <= boundaryToleranceSq) return true;
-        }
-      }
-    }
-  }
-  return false;
+  // A planar adjacent face may be triangulated without an exact polyline vertex, but it contains the edge, so the
+  // anchor lies in the hit triangle's plane.  A parallel face (a thin disk top) is a full thickness away from it.
+  return facePlaneDistanceMm <= adjacencyToleranceMm;
 }
