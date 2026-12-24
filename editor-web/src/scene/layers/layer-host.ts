@@ -11,7 +11,7 @@
  *    darkened by ambient occlusion.
  *  - Items: `layer.add({ key, object, anchor?, fallback?, onState?, onFrame? })`.  The object lives in an item
  *    `holder`.  If `anchor` names a component (or a viewer node), the holder follows that node object's
- *    transform every frame: a solved joint or the exploded view moves the item with the part.  A component whose
+ *    transform in the same frame: a solved joint or the exploded view moves the item with the part.  A component whose
  *    node is not (yet) in the viewer uses `fallback` (a glTF-space matrix, e.g. its document placement) or, with
  *    no fallback, is hidden.  Without an anchor the item sits in the world.
  *  - State: `layer.setHover(key)`, `setSelected(keys)`, `setActive(keys)` propagate to each item's `onState`.
@@ -33,6 +33,8 @@ export interface LayerViewLike {
     readonly domElement: HTMLElement;
     readonly modelRoot: THREE.Object3D;
     onBeforeRender(listener: () => void): () => void;
+    /** Called synchronously after display matrices change, also from another before-render hook (the explode player). */
+    onDisplayMatrixChanged?(listener: () => void): () => void;
     invalidate(): void;
   };
   readonly nodes: ReadonlyArray<{ node_id: string; component_id?: string | null }>;
@@ -196,6 +198,7 @@ export class SceneLayerHost {
   private lastQuat = new THREE.Quaternion();
   private lastProjection = new THREE.Matrix4();
   private unsubscribeFrame: (() => void) | undefined;
+  private unsubscribePoses: (() => void) | undefined;
   private disposed = false;
   private readonly scratch = new THREE.Matrix4();
   private readonly inverse = new THREE.Matrix4();
@@ -318,12 +321,21 @@ export class SceneLayerHost {
 
   private start(): void {
     if (this.disposed) return;
-    this.unsubscribeFrame ??= this.view.engine.onBeforeRender(() => this.sync());
+    const { engine } = this.view;
+    this.unsubscribeFrame ??= engine.onBeforeRender(() => this.sync());
+    // An animation may move the parts from a before-render hook that runs after ours: follow at once, or the layers
+    // are drawn one frame behind the parts.
+    this.unsubscribePoses ??= engine.onDisplayMatrixChanged?.(() => {
+      engine.camera.updateMatrixWorld(); // poses also change between renders, and the hooks project with this camera
+      this.sync();
+    });
   }
 
   private stop(): void {
     this.unsubscribeFrame?.();
     this.unsubscribeFrame = undefined;
+    this.unsubscribePoses?.();
+    this.unsubscribePoses = undefined;
   }
 
   dispose(): void {

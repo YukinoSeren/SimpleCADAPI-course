@@ -104,6 +104,33 @@ describe("SceneLayerHost", () => {
     expect(listenerCount()).toBe(0);
   });
 
+  it("follows a pose changed after its own before-render hook, or between renders with the camera moved", () => {
+    const { view, modelRoot, camera, nodeObjects, beforeRender } = fakeView();
+    const poseListeners = new Set<() => void>();
+    view.engine.onDisplayMatrixChanged = (listener) => {
+      poseListeners.add(listener);
+      return () => { poseListeners.delete(listener); };
+    };
+    const node = new THREE.Group();
+    node.matrixAutoUpdate = false;
+    modelRoot.add(node);
+    nodeObjects.set("n1", node);
+    const host = new SceneLayerHost(view);
+    const item = host.layer("contours").add({ key: "outline", object: new THREE.Group(), anchor: { nodeId: "n1" } });
+    const seen: number[] = [];
+    host.subscribe(() => seen.push(camera.matrixWorld.elements[12]));
+    beforeRender();
+
+    node.matrix.makeTranslation(0.045, 0, 0);
+    camera.position.x = 0.2; // not rendered yet: its world matrix is still the old one
+    for (const listener of poseListeners) listener();
+
+    expect(item.holder.matrix.elements[12]).toBeCloseTo(0.045);
+    expect(seen.at(-1)).toBe(0.2);
+    host.dispose();
+    expect(poseListeners.size).toBe(0);
+  });
+
   it("refreshes a matrix-driven ancestor before following its nested anchor", () => {
     const { view, modelRoot, nodeObjects, beforeRender } = fakeView();
     const parent = new THREE.Group();

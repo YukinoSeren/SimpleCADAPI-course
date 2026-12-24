@@ -4,6 +4,23 @@
  * cover discovery, control, and the agent-facing selection contract.
  */
 
+import { isInspectionPayload, type MeasureReply, type MeasureRequest } from "./inspection-contracts";
+
+/** M-02 returns classified errors with echoed operands even on non-2xx responses. */
+export async function queryMeasurements(request: MeasureRequest, signal: AbortSignal): Promise<MeasureReply> {
+  const response = await fetch("/api/measure", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(request),
+    signal,
+  });
+  const reply: unknown = await response.json();
+  if (!isInspectionPayload("measure_reply", reply) || reply.ok !== response.ok) {
+    throw new Error("Invalid measurement response");
+  }
+  return reply;
+}
+
 export type NotebookRow = {
   name: string;
   path: string;

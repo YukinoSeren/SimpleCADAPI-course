@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 
 import { CellEditor, type NotebookCell, type NotebookFeature, type ParamMeta } from "@/components/CellEditor";
 import type { ParamValue } from "@/components/ParamControl";
@@ -6,9 +7,9 @@ import { Dock } from "@/components/Dock";
 import { FeatureDialog, type DialogRequest } from "@/components/FeatureDialog";
 import { SelectionBar } from "@/components/SelectionBar";
 import { ExplodeStepsPanel } from "@/components/ExplodeStepsPanel";
-import { MeasurementSelectionPanel } from "@/components/MeasurementSelectionPanel";
 import { SectionHandle } from "@/components/SectionHandle";
 import { SectionPanel, useSectionTool } from "@/components/SectionPanel";
+import { MeasurePanel } from "@/components/MeasurePanel";
 import { selectionAnchorMm } from "@/lib/selection-anchor";
 import { SketchScene } from "@/components/SketchScene";
 import { CommandBar } from "@/components/CommandBar";
@@ -44,6 +45,7 @@ import { useAssemblyEditor, useConnectorDraft } from "@/lib/useAssembly";
 import { useInspectionTools } from "@/lib/useInspectionTools";
 import { useExplodeSteps } from "@/lib/useExplodeSteps";
 import { useMeasurementSelection } from "@/lib/useMeasurementSelection";
+import { useInspectionSwitch } from "@/lib/inspection-switch";
 import { activateMeasurement } from "@/lib/measure-selection";
 import { Header } from "@/components/Header";
 import { Inspector } from "@/components/Inspector";
@@ -1744,7 +1746,8 @@ export function App() {
   );
   const placingHole = dialog?.spec.id === "hole";
   const otherToolActive = !!(placing || drawing || sketching || session || guiBusy || (dialog && !placingHole));
-  const measurement = useMeasurementSelection(viewRef, sceneVersion, otherToolActive || placingHole);
+  const tools = useInspectionSwitch(viewRef, otherToolActive, placingHole, sceneVersion);
+  const measurement = useMeasurementSelection(viewRef, sceneVersion, tools, previewState);
   // explode steps move parts on screen only; the placing, drawing and sketching tools read positions from the screen,
   // so the parts go back while one of them is in use (measurement picks entities, not positions: it keeps its routing)
   const explode = useExplodeSteps(viewRef, previewState, sceneVersion, otherToolActive || placingHole || mode !== "code");
@@ -1757,18 +1760,15 @@ export function App() {
   });
   useEffect(() => {
     if (!section.active) return;
-    const onKey = (event: KeyboardEvent) => {
-      section.registration.onKeyDown(event);
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [section.active, section.registration]);
+    return tools.registerSection(section.registration);
+  }, [tools, section.active, section.registration]);
   const toggleMeasurement = () => {
     if (measurement.active) {
-      measurement.stop();
+      measurement.stop?.();
       return;
     }
-    activateMeasurement({ blocked: otherToolActive || loading !== null, placingHole }, closeDialog, measurement.start);
+    // Unmount HolePlacer (including its canvas handlers and ghosts) before giving the click to measurement.
+    activateMeasurement({ blocked: otherToolActive || loading !== null, placingHole }, () => flushSync(closeDialog), measurement.start);
   };
 
   const viewportHighlights = useMemo(() => {
@@ -1854,24 +1854,15 @@ export function App() {
                   onSketchPick={pickSketch}
                   sketching={sketching}
                 />
-                <div className="pointer-events-none absolute left-2 top-2 z-10 flex items-start gap-2">
-                  <div className="pointer-events-auto flex flex-col items-start">
-                    <Button size="sm" variant={measurement.active ? "default" : "outline"}
+                <div className="pointer-events-none absolute left-2 top-2 z-10 flex h-[calc(100%-1rem)] max-w-[calc(100%-1rem)] items-start gap-2">
+                  <div className="pointer-events-auto flex max-h-full min-w-0 flex-col items-start">
+                    <Button data-measure-toggle size="sm" className="shrink-0" variant={measurement.active ? "default" : "outline"}
                       aria-pressed={measurement.active}
                       disabled={!measurement.active && (otherToolActive || loading !== null)}
                       onClick={toggleMeasurement}>
                       {measurement.active ? t("Exit measurement") : t("Measure")}
                     </Button>
-                    {measurement.active && (
-                      <MeasurementSelectionPanel
-                        state={measurement.state}
-                        onFilter={measurement.filter}
-                        onHover={measurement.setHover}
-                        onChoose={measurement.choose}
-                        onCancelChoices={measurement.cancelChoices}
-                        onClear={measurement.clear}
-                      />
-                    )}
+                    {measurement.active && <MeasurePanel measurement={measurement} />}
                   </div>
                   {mode === "code" && (
                     <div className="pointer-events-auto flex flex-col items-start">
