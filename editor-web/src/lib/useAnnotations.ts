@@ -17,6 +17,7 @@ import type { PresentedFrame } from "@/scene/presented-frame";
 import {
   createAnnotationItem,
   hitStillCurrent,
+  isPointInViewport,
   resolveAnnotationBinding,
   withAnnotationText,
   type AnnotationItem,
@@ -32,6 +33,15 @@ export type AnnotationDraft = {
 };
 export type AnnotationEditing = { readonly id: string; readonly text: string };
 export type AnnotationModelStatus = 'model-changed' | 'unverified';
+
+/** The annotation tool's `editing()` callback: only real textarea focus keeps Esc with the input; a draft/edit
+ * record whose textarea lost focus (e.g. Tab to Save) no longer blocks the shared Esc/tool exit. */
+export function isAnnotationInputFocused(
+  input: HTMLTextAreaElement | null,
+  doc: Document | null = typeof document === 'undefined' ? null : document,
+): boolean {
+  return input !== null && doc !== null && doc.activeElement === input;
+}
 
 export function useAnnotations(
   viewRef: RefObject<SceneView | null>,
@@ -108,7 +118,7 @@ export function useAnnotations(
     const stop = tools.activateAnnotation({
       onHit,
       onExit: () => { exitAnnotation(); },
-      editing: () => draftRef.current !== null || editingRef.current !== null,
+      editing: () => isAnnotationInputFocused(inputRef.current),
     });
     if (tools.active === "annotation") {
       releaseRef.current = stop;
@@ -175,7 +185,9 @@ export function useAnnotations(
     const view = viewRef.current;
     const frame = view?.engine.presentedFrame ?? null;
     const snapshot = view?.annotationSnapshot();
-    const anchorVisible = snapshot?.visible.some((entry) => entry.id === item.id) ?? false;
+    const visible = snapshot?.visible.find((entry) => entry.id === item.id);
+    const anchorVisible = visible !== undefined && snapshot?.viewport !== null && snapshot?.viewport !== undefined
+      && isPointInViewport(visible.anchorClientCss, snapshot.viewport);
     const updated = withAnnotationText(item, current.text, frame, anchorVisible);
     if (!updated) {
       setHint(t("Annotation text is required."));

@@ -152,9 +152,10 @@ describe('annotation anchor snapping for the occlusion sightline', () => {
       point: PointMm,
       toleranceMm = 0.03,
       faceEntityId: string | null = 'entity/cube/face/adjacent',
+      anchorPoint: PointMm = [5, 0, 0],
     ) => isPointWithinOwnCurvedEdgeBand({
       nodeObject, nodeId: 'node/a', sidecar: sidecar(faceGroups, groups), entityId: groups[0].entity_id,
-      faceEntityId, pointLocalCadMm: point, chordToleranceMm: toleranceMm,
+      faceEntityId, anchorLocalCadMm: anchorPoint, pointLocalCadMm: point, chordToleranceMm: toleranceMm,
     });
     expect(check(curvedNode, edgeGroup, [5, 0.02, 0])).toBe(true);
     expect(check(curvedNode, edgeGroup, [5, 0.07, 0])).toBe(false);
@@ -171,5 +172,63 @@ describe('annotation anchor snapping for the occlusion sightline', () => {
     straightLine.name = 'cad-edge-pick';
     const straightNode = transformedNode(straightLine);
     expect(check(straightNode, edgeGroup, [5, 0.02, 0], 0.35)).toBe(false);
+
+    // A face triangulated with its own boundary sample (on the edge segment interior, not an edge vertex) is still
+    // adjacent when within the chord tolerance; farther than that is not.
+    const sampledPosition = gltf([[5, 0.02, 0], [6, 2, 0], [4, 2, 0]]);
+    const sampledGeometry = new THREE.BufferGeometry();
+    sampledGeometry.setAttribute('position', sampledPosition);
+    sampledGeometry.setIndex([0, 1, 2]);
+    const sampledFace = new THREE.Mesh(sampledGeometry, new THREE.MeshBasicMaterial());
+    sampledFace.name = 'cad-faces';
+    const sampledLine = new THREE.LineSegments(curvedGeometry.clone(), new THREE.LineBasicMaterial());
+    sampledLine.name = 'cad-edge-pick';
+    const sampledContent = new THREE.Group();
+    sampledContent.add(sampledFace, sampledLine);
+    const sampledNode = transformedNode(sampledContent);
+    const sampledGroups = [{ entity_id: 'entity/cube/face/sampled', first_index: 0, index_count: 3 }];
+    const boundaryCheck = (tol: number) => isPointWithinOwnCurvedEdgeBand({
+      nodeObject: sampledNode, nodeId: 'node/a', sidecar: sidecar(sampledGroups, edgeGroup),
+      entityId: edgeGroup[0].entity_id, faceEntityId: 'entity/cube/face/sampled',
+      anchorLocalCadMm: [5, 0, 0], pointLocalCadMm: [5, 0.02, 0], chordToleranceMm: tol,
+    });
+    expect(boundaryCheck(0.03)).toBe(true);
+    expect(boundaryCheck(0.01)).toBe(false);
+  });
+
+  it('rejects the far side of the same circular edge (cylinder far-side face cannot borrow the near-side band)', () => {
+    const radius = 400;
+    const count = 16;
+    const points: PointMm[] = Array.from({ length: count }, (_, i) => {
+      const angle = (i * 2 * Math.PI) / count;
+      return [radius * Math.cos(angle), radius * Math.sin(angle), 0];
+    });
+    const rimGeometry = new THREE.BufferGeometry();
+    rimGeometry.setAttribute('position', gltf(points));
+    const indices: number[] = [];
+    for (let i = 0; i < count; i++) indices.push(i, (i + 1) % count);
+    rimGeometry.setIndex(indices);
+    const rim = new THREE.LineSegments(rimGeometry, new THREE.LineBasicMaterial());
+    rim.name = 'cad-edge-pick';
+    const faceGeometry = new THREE.BufferGeometry();
+    faceGeometry.setAttribute('position', gltf([points[0], points[1], [0, 0, 1]]));
+    faceGeometry.setIndex([0, 1, 2]);
+    const face = new THREE.Mesh(faceGeometry, new THREE.MeshBasicMaterial());
+    face.name = 'cad-faces';
+    const content = new THREE.Group();
+    content.add(rim, face);
+    const node = transformedNode(content);
+    const edgeGroups = [{ entity_id: 'entity/cyl/edge/rim', first_index: 0, index_count: count * 2 }];
+    const faceGroups = [{ entity_id: 'entity/cyl/face/side', first_index: 0, index_count: 3 }];
+    const mid = (a: PointMm, b: PointMm): PointMm => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, 0];
+    const near = mid(points[0], points[1]);
+    const far = mid(points[8], points[9]);
+    const check = (anchor: PointMm, point: PointMm) => isPointWithinOwnCurvedEdgeBand({
+      nodeObject: node, nodeId: 'node/cyl', sidecar: sidecar(faceGroups, edgeGroups), entityId: 'entity/cyl/edge/rim',
+      faceEntityId: 'entity/cyl/face/side', anchorLocalCadMm: anchor, pointLocalCadMm: point, chordToleranceMm: 0.03,
+    });
+    // A local adjacent-face mismatch near the near-side anchor is excused; the opposite side of the same rim is not.
+    expect(check(near, [near[0], near[1] + 0.02, 0])).toBe(true);
+    expect(check(near, far)).toBe(false);
   });
 });

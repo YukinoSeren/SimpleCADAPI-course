@@ -158,6 +158,27 @@ function textWidthPx(text: string, fontSize: number, fontFamily: string): number
   return estimatedWidthPx(text, fontSize);
 }
 
+/** Tabs in annotation labels expand at fixed 4-column stops (in code points) before measuring and wrapping.  The
+ * frozen `labelBox.lines` therefore contain spaces only, so the viewport overlay, IA-06's Canvas2D composition and the
+ * Canvas2D width measurement all use the same tab rule. */
+export const ANNOTATION_TAB_WIDTH_SPACES = 4;
+
+export function expandAnnotationTabs(line: string): string {
+  let expanded = '';
+  let column = 0;
+  for (const char of line) {
+    if (char === '\t') {
+      const spaces = ANNOTATION_TAB_WIDTH_SPACES - (column % ANNOTATION_TAB_WIDTH_SPACES);
+      expanded += ' '.repeat(spaces);
+      column += spaces;
+    } else {
+      expanded += char;
+      column += 1;
+    }
+  }
+  return expanded;
+}
+
 function wrapLine(raw: string, fontSize: number, fontFamily: string, contentMaxWidth: number): string[] {
   const chars = [...raw];
   const tokens: string[] = [];
@@ -209,7 +230,7 @@ function wrapLine(raw: string, fontSize: number, fontFamily: string, contentMaxW
 export function layoutAnnotationLabel(text: string, style: AnnotationStyle = ANNOTATION_STYLE): AnnotationLabelLayout {
   const fontSize = style.fontSizePx;
   const contentMaxWidth = ANNOTATION_LABEL_MAX_WIDTH_PX - 2 * (LABEL_PADDING_X + LABEL_BORDER);
-  const lines = text.split('\n').flatMap((line) => wrapLine(line, fontSize, style.fontFamily, contentMaxWidth));
+  const lines = text.split('\n').flatMap((line) => wrapLine(expandAnnotationTabs(line), fontSize, style.fontFamily, contentMaxWidth));
   if (!lines.length) lines.push('');
   const widest = Math.max(...lines.map((line) => textWidthPx(line, fontSize, style.fontFamily)));
   const widthPx = Math.max(1, Math.ceil(Math.min(contentMaxWidth, widest) + 2 * (LABEL_PADDING_X + LABEL_BORDER)));
@@ -348,6 +369,7 @@ export type AnnotationLayerHost = {
     nodeId: string,
     entityId: string,
     faceEntityId: string | null,
+    anchorLocalCadMm: AnnotationVec3Mm,
     pointLocalCadMm: AnnotationVec3Mm,
   ): boolean;
   /** Called once per annotation evaluation before the per-annotation queries (cache meshes/world matrices). */
@@ -422,6 +444,36 @@ const finite = (v: THREE.Vector3): boolean => Number.isFinite(v.x) && Number.isF
 export function annotationText(raw: string): string | null {
   const text = raw.trim();
   return text.length > 0 ? text : null;
+}
+
+export type ViewportRect = {
+  readonly originCss: readonly [number, number];
+  readonly widthCss: number;
+  readonly heightCss: number;
+};
+
+/** Whether a client CSS point lies inside the canvas viewport rectangle. */
+export function isPointInViewport(point: readonly [number, number], viewport: ViewportRect): boolean {
+  return point[0] >= viewport.originCss[0] && point[0] <= viewport.originCss[0] + viewport.widthCss
+    && point[1] >= viewport.originCss[1] && point[1] <= viewport.originCss[1] + viewport.heightCss;
+}
+
+/** Whether a label box centered at client CSS (x, y) stays inside the canvas with the placement margin. */
+function labelBoxInsideViewport(
+  centerX: number,
+  centerY: number,
+  box: AnnotationLabelLayout,
+  viewport: ViewportRect,
+): boolean {
+  const margin = ANNOTATION_LABEL_OFFSET_PX.margin;
+  const left = centerX - box.widthPx / 2;
+  const right = centerX + box.widthPx / 2;
+  const top = centerY - box.heightPx / 2;
+  const bottom = centerY + box.heightPx / 2;
+  return left >= viewport.originCss[0] + margin
+    && right <= viewport.originCss[0] + viewport.widthCss - margin
+    && top >= viewport.originCss[1] + margin
+    && bottom <= viewport.originCss[1] + viewport.heightCss - margin;
 }
 
 /** Whether a label box centered at (dx, dy) relative to the anchor leaves at least the arrowhead + leader clearance
@@ -580,15 +632,18 @@ export function withAnnotationText(
       ).applyMatrix4(h);
       const anchorClient = frameWorldToClientCss(frame, anchorWorld);
       const labelClient = frameWorldToClientCss(frame, labelWorld);
-      if (anchorClient && labelClient) {
+      if (anchorClient && labelClient && isPointInViewport(anchorClient, frame.viewport)) {
         const nextBox = layoutAnnotationLabel(text, ANNOTATION_STYLE);
         const oldBox = layoutAnnotationLabel(item.text, ANNOTATION_STYLE);
         const dx = labelClient[0] - anchorClient[0];
         const dy = labelClient[1] - anchorClient[1];
-        // Recompute only when the edit itself introduces the overlap: if the old box already failed at this camera
-        // (e.g. zoomed far out), keeping the saved offset avoids moving the label when the camera returns.
-        if (!labelBoxClearsAnchor(dx, dy, nextBox, ANNOTATION_STYLE)
-          && labelBoxClearsAnchor(dx, dy, oldBox, ANNOTATION_STYLE)) {
+        // Recompute only when the edit itself introduces the overlap or pushes the box out of the canvas: if the old
+        // box already failed at this camera (e.g. zoomed far out), keep the saved offset for when the camera returns.
+        const oldClears = labelBoxClearsAnchor(dx, dy, oldBox, ANNOTATION_STYLE);
+        const grewOverArrow = !labelBoxClearsAnchor(dx, dy, nextBox, ANNOTATION_STYLE) && oldClears;
+        const oldInside = labelBoxInsideViewport(labelClient[0], labelClient[1], oldBox, frame.viewport);
+        const leftCanvas = !labelBoxInsideViewport(labelClient[0], labelClient[1], nextBox, frame.viewport) && oldInside;
+        if (grewOverArrow || leftCanvas) {
           const next = defaultLabelOffsetLocalMm(frame, item.nodeId, item.localCadPointMm, text);
           if (next !== FALLBACK_LABEL_OFFSET) labelOffset = next;
         }
@@ -744,6 +799,7 @@ export function evaluateAnnotations(
       continue;
     }
     const kind = item.entityId ? entityKindAndToken(item.entityId)?.kind : undefined;
+    let occlusionLocal = item.localCadPointMm;
     let occlusionWorld = anchorWorld;
     let ray = anchorRay;
     if (item.entityId !== undefined && (kind === 'face' || kind === 'edge')) {
@@ -752,6 +808,7 @@ export function evaluateAnnotations(
         const candidateWorld = new THREE.Vector3(snapped[0], snapped[1], snapped[2]).applyMatrix4(h);
         const candidateRay = finite(candidateWorld) ? frameRayThroughPoint(frame, candidateWorld) : null;
         if (candidateRay) {
+          occlusionLocal = snapped;
           occlusionWorld = candidateWorld;
           ray = candidateRay;
         }
@@ -774,7 +831,13 @@ export function evaluateAnnotations(
           const determinant = inverse.determinant();
           if (Number.isFinite(determinant) && Math.abs(determinant) > 1e-30) {
             const local = surfaceHit.point.clone().applyMatrix4(inverse);
-            ownEdgeMismatch = host.isOwnEdgeMeshPoint(evalNodeId, item.entityId, surfaceHit.entityId, [local.x, local.y, local.z]);
+            ownEdgeMismatch = host.isOwnEdgeMeshPoint(
+              evalNodeId,
+              item.entityId,
+              surfaceHit.entityId,
+              occlusionLocal,
+              [local.x, local.y, local.z],
+            );
           }
         }
         if (!ownEdgeMismatch) {

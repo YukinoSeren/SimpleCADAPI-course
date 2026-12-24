@@ -90,7 +90,7 @@ export function AnnotationsPanel({
             const status = statuses?.get(item.id);
             return (
             <li key={item.id} className="flex items-start gap-1">
-              <span className="min-w-0 flex-1 whitespace-pre-wrap break-words text-xs">
+              <span className="min-w-0 flex-1 whitespace-pre-wrap break-words text-xs" style={{ tabSize: 4 }}>
                 {item.text}
                 {status && (
                   <span data-annotation-status={status} className="ml-1 text-[10px] text-muted-foreground">

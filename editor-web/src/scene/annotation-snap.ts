@@ -238,6 +238,8 @@ export type EdgeBandInput = {
   readonly entityId: string;
   /** Entity of the visible face the closer hit lies on; it must be adjacent to the edge (share a polyline vertex). */
   readonly faceEntityId: string | null;
+  /** The snapped sightline anchor (part-local CAD mm); the allowed mesh error must stay in its neighbourhood. */
+  readonly anchorLocalCadMm: LocalCadPointMm;
   readonly pointLocalCadMm: LocalCadPointMm;
   readonly chordToleranceMm: number;
 };
@@ -247,11 +249,13 @@ export type EdgeBandInput = {
  * so a parallel face at any real distance stays an occluder.  The band is twice the current tessellation's linear
  * chord tolerance (two independent chord approximations can differ by up to that much on either side of the curve). */
 export function isPointWithinOwnCurvedEdgeBand(input: EdgeBandInput): boolean {
-  const { nodeObject, nodeId, sidecar, entityId, faceEntityId, pointLocalCadMm, chordToleranceMm } = input;
+  const { nodeObject, nodeId, sidecar, entityId, faceEntityId, anchorLocalCadMm, pointLocalCadMm, chordToleranceMm } = input;
   if (!nodeObject || !sidecar || !(chordToleranceMm > 0) || !Number.isFinite(chordToleranceMm)) return false;
   if (faceEntityId === null || faceEntityId === '') return false;
   const point = new THREE.Vector3(pointLocalCadMm[0], pointLocalCadMm[1], pointLocalCadMm[2]);
+  const anchor = new THREE.Vector3(anchorLocalCadMm[0], anchorLocalCadMm[1], anchorLocalCadMm[2]);
   if (!Number.isFinite(point.x) || !Number.isFinite(point.y) || !Number.isFinite(point.z)) return false;
+  if (!Number.isFinite(anchor.x) || !Number.isFinite(anchor.y) || !Number.isFinite(anchor.z)) return false;
   const groups = sidecar.edge_groups.filter((group) => group.entity_id === entityId);
   const line = findEdgeLines(nodeObject, nodeId);
   if (!groups.length || !line) return false;
@@ -261,9 +265,14 @@ export function isPointWithinOwnCurvedEdgeBand(input: EdgeBandInput): boolean {
   const totalCount = index ? index.count : position.count;
   const toCad = nodeLocalToCadMm(nodeObject, line);
   if (!toCad) return false;
-  const closest = new THREE.Vector3();
+  const closestTemp = new THREE.Vector3();
+  const anchorClosest = new THREE.Vector3();
+  const hitClosest = new THREE.Vector3();
   const edgeVertices: THREE.Vector3[] = [];
-  let nearestSq = Infinity;
+  const edgeSegments: [THREE.Vector3, THREE.Vector3][] = [];
+  let anchorNearestSq = Infinity;
+  let hitNearestSq = Infinity;
+  let maxSegmentLength = 0;
   let curved = false;
 
   for (const group of groups) {
@@ -273,16 +282,16 @@ export function isPointWithinOwnCurvedEdgeBand(input: EdgeBandInput): boolean {
     const neighbors = new Map<number, number[]>();
     const nodeFor = (vi: number): { id: number; point: THREE.Vector3 } | null => {
       if (!Number.isInteger(vi) || vi < 0 || vi >= position.count) return null;
-      const point = new THREE.Vector3().fromBufferAttribute(position, vi).applyMatrix4(toCad);
-      const key = `${point.x},${point.y},${point.z}`;
+      const value = new THREE.Vector3().fromBufferAttribute(position, vi).applyMatrix4(toCad);
+      const key = `${value.x},${value.y},${value.z}`;
       let id = nodeIds.get(key);
       if (id === undefined) {
         id = coordinates.size;
         nodeIds.set(key, id);
-        coordinates.set(id, point);
-        edgeVertices.push(point);
+        coordinates.set(id, value);
+        edgeVertices.push(value);
       }
-      return { id, point };
+      return { id, point: value };
     };
     const connect = (from: number, to: number): void => {
       const list = neighbors.get(from) ?? [];
@@ -296,9 +305,21 @@ export function isPointWithinOwnCurvedEdgeBand(input: EdgeBandInput): boolean {
       const a = nodeFor(i0);
       const b = nodeFor(i1);
       if (!a || !b) continue;
-      closestPointOnSegment(point, a.point, b.point, closest);
-      const distanceSq = closest.distanceToSquared(point);
-      if (distanceSq < nearestSq) nearestSq = distanceSq;
+      const segmentLength = a.point.distanceTo(b.point);
+      if (segmentLength > maxSegmentLength) maxSegmentLength = segmentLength;
+      closestPointOnSegment(point, a.point, b.point, closestTemp);
+      const hitDistanceSq = closestTemp.distanceToSquared(point);
+      if (hitDistanceSq < hitNearestSq) {
+        hitNearestSq = hitDistanceSq;
+        hitClosest.copy(closestTemp);
+      }
+      closestPointOnSegment(anchor, a.point, b.point, closestTemp);
+      const anchorDistanceSq = closestTemp.distanceToSquared(anchor);
+      if (anchorDistanceSq < anchorNearestSq) {
+        anchorNearestSq = anchorDistanceSq;
+        anchorClosest.copy(closestTemp);
+      }
+      edgeSegments.push([a.point, b.point]);
       if (a.id !== b.id) {
         connect(a.id, b.id);
         connect(b.id, a.id);
@@ -323,7 +344,13 @@ export function isPointWithinOwnCurvedEdgeBand(input: EdgeBandInput): boolean {
 
   if (!curved) return false;
   const bandMm = 2 * chordToleranceMm;
-  if (!(nearestSq <= bandMm * bandMm + 1e-12)) return false;
+  const bandSq = bandMm * bandMm + 1e-12;
+  if (!(anchorNearestSq <= bandSq)) return false;
+  if (!(hitNearestSq <= bandSq)) return false;
+  // Restrict the own-mesh allowance to the edge neighbourhood of this annotation's snapped anchor: a whole circular
+  // edge is shared by the cylinder's near and far sides, so an opposite-side face must not borrow the near-side band.
+  const localSpanMm = 2 * maxSegmentLength + bandMm;
+  if (!(anchorClosest.distanceToSquared(hitClosest) <= localSpanMm * localSpanMm + 1e-12)) return false;
   if (!edgeVertices.length) return false;
 
   // The closer surface must be a face adjacent to this edge: its current triangles share at least one vertex with
@@ -376,6 +403,26 @@ export function isPointWithinOwnCurvedEdgeBand(input: EdgeBandInput): boolean {
         if (!Number.isInteger(vi) || vi < 0 || vi >= facePosition.count) continue;
         faceVertex.fromBufferAttribute(facePosition, vi).applyMatrix4(faceToCad);
         if (sharesEdgeVertex(faceVertex)) return true;
+      }
+    }
+  }
+  // Some adjacent faces (e.g. a cylinder cap) are triangulated with their own boundary samples and need not contain
+  // an exact edge-polyline vertex.  A face-boundary vertex within the current chord tolerance of the edge polyline
+  // also proves adjacency; a parallel non-adjacent face (a thin disk top) stays farther than that tolerance.
+  const boundaryToleranceSq = chordToleranceMm * chordToleranceMm + 1e-12;
+  const segmentClosest = new THREE.Vector3();
+  for (const group of faceGroups) {
+    if (!validGroup(group, 3, faceTotalCount)) continue;
+    const end = group.first_index + group.index_count;
+    for (let offset = group.first_index; offset + 2 < end; offset += 3) {
+      for (let k = 0; k < 3; k++) {
+        const vi = faceIndex ? faceIndex.getX(offset + k) : offset + k;
+        if (!Number.isInteger(vi) || vi < 0 || vi >= facePosition.count) continue;
+        faceVertex.fromBufferAttribute(facePosition, vi).applyMatrix4(faceToCad);
+        for (const [a, b] of edgeSegments) {
+          closestPointOnSegment(faceVertex, a, b, segmentClosest);
+          if (segmentClosest.distanceToSquared(faceVertex) <= boundaryToleranceSq) return true;
+        }
       }
     }
   }

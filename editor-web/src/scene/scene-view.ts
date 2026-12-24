@@ -126,8 +126,8 @@ export class SceneView implements InspectionSectionVisibility {
       prepareSurfaceQueries: () => this.prepareSurfaceQueries(),
       snapAnchorToMesh: (nodeId, anchorLocalCadMm, entityId, kind) =>
         this.snapAnnotationAnchor(nodeId, anchorLocalCadMm, entityId, kind),
-      isOwnEdgeMeshPoint: (nodeId, entityId, faceEntityId, pointLocalCadMm) =>
-        this.isOwnEdgeMeshPoint(nodeId, entityId, faceEntityId, pointLocalCadMm),
+      isOwnEdgeMeshPoint: (nodeId, entityId, faceEntityId, anchorLocalCadMm, pointLocalCadMm) =>
+        this.isOwnEdgeMeshPoint(nodeId, entityId, faceEntityId, anchorLocalCadMm, pointLocalCadMm),
       restoreGate: (frameBindingId) => {
         const gate = this.previewState?.gate();
         return gate?.allowed === true && frameBindingId !== null
@@ -361,6 +361,7 @@ export class SceneView implements InspectionSectionVisibility {
     nodeId: string,
     entityId: string,
     faceEntityId: string | null,
+    anchorLocalCadMm: Vec3Mm,
     pointLocalCadMm: Vec3Mm,
   ): boolean {
     const node = this.engine.nodes.find((item) => item.node_id === nodeId);
@@ -370,6 +371,7 @@ export class SceneView implements InspectionSectionVisibility {
       sidecar: this.sidecarFor(node),
       entityId,
       faceEntityId,
+      anchorLocalCadMm,
       pointLocalCadMm,
       chordToleranceMm: this.nodeMeshChordToleranceMm(nodeId),
     });

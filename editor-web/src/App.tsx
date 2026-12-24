@@ -1855,7 +1855,8 @@ export function App() {
                   sketching={sketching}
                 />
                 {mode === "code" && <AnnotationsOverlay viewRef={viewRef} sceneVersion={sceneVersion} />}
-                <div className="pointer-events-none absolute left-2 top-2 z-10 flex h-[calc(100%-1rem)] max-w-[calc(100%-1rem)] items-start gap-2">
+                {/* Below FloatingPanels (z-5): the top-centre selection chips stay clickable if a panel reaches them. */}
+                <div className="pointer-events-none absolute left-2 top-2 z-[4] flex h-[calc(100%-1rem)] max-w-[calc(100%-1rem)] items-start gap-2">
                   <div className="pointer-events-auto flex max-h-full min-w-0 flex-col items-start">
                     <Button data-measure-toggle size="sm" className="shrink-0" variant={measurement.active ? "default" : "outline"}
                       aria-pressed={measurement.active}

@@ -144,4 +144,15 @@ describe('annotations overlay', () => {
   it('renders nothing without a frame or visible annotations', () => {
     expect(renderToStaticMarkup(createElement(AnnotationsOverlayContent, { snapshot: { ...SNAPSHOT, visible: [] } }))).toBe('');
   });
+
+  it('renders tab-expanded snapshot lines so the end of a tabbed label stays visible', () => {
+    const labelBox = layoutAnnotationLabel('孔径\t\t\tM8', ANNOTATION_STYLE);
+    const visible = { ...VISIBLE, text: '孔径\t\t\tM8', labelBox };
+    const html = renderToStaticMarkup(createElement(AnnotationsOverlayContent, {
+      snapshot: { ...SNAPSHOT, visible: [visible] },
+    }));
+    expect(html).toContain(labelBox.lines[0]);
+    expect(html).toContain('M8');
+    expect(labelBox.lines[0]).not.toContain('\t');
+  });
 });

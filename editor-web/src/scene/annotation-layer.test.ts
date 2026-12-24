@@ -14,6 +14,7 @@ import {
   createAnnotationItem,
   defaultLabelOffsetLocalMm,
   evaluateAnnotations,
+  expandAnnotationTabs,
   frameRayThroughPoint,
   hitStillCurrent,
   layoutAnnotationLabel,
@@ -293,6 +294,51 @@ describe('annotation creation and text', () => {
     expect(edited.label_offset_local_mm).toEqual(created.label_offset_local_mm);
   });
 
+  it('recomputes a near-right-edge label so the full edited text (M8) stays inside the canvas', () => {
+    const frame = makeFrame();
+    const anchor: Vec3Mm = [420, 0, 0];
+    const full = '支架定位孔及紧固螺栓直径 M8';
+    const created = item(anchor, '短批注', frame);
+    const edited = withAnnotationText(created, full, frame, true)!;
+    expect(edited.label_offset_local_mm).toEqual(defaultLabelOffsetLocalMm(frame, NODE, anchor, full));
+    const h = frameLocalCadToWorld(frame, NODE)!;
+    const anchorWorld = new THREE.Vector3(...anchor).applyMatrix4(h);
+    const labelWorld = new THREE.Vector3(
+      anchor[0] + edited.label_offset_local_mm[0],
+      anchor[1] + edited.label_offset_local_mm[1],
+      anchor[2] + edited.label_offset_local_mm[2],
+    ).applyMatrix4(h);
+    const labelClient = frameWorldToClientCss(frame, labelWorld)!;
+    const box = layoutAnnotationLabel(full, ANNOTATION_STYLE);
+    const margin = 4;
+    expect(labelClient[0] - box.widthPx / 2).toBeGreaterThanOrEqual(frame.viewport.originCss[0] + margin - 1e-6);
+    expect(labelClient[0] + box.widthPx / 2).toBeLessThanOrEqual(frame.viewport.originCss[0] + frame.viewport.widthCss - margin + 1e-6);
+    expect(labelClient[1] - box.heightPx / 2).toBeGreaterThanOrEqual(frame.viewport.originCss[1] + margin - 1e-6);
+    expect(labelClient[1] + box.heightPx / 2).toBeLessThanOrEqual(frame.viewport.originCss[1] + frame.viewport.heightCss - margin + 1e-6);
+    // Creation with the full text already lands inside the canvas too.
+    const fresh = createAnnotationItem(makeHit(anchor, [0, 0, 0]), 'fresh', full, frame)!;
+    expect(fresh.label_offset_local_mm).toEqual(edited.label_offset_local_mm);
+  });
+
+  it('does not move the label when editing with the anchor projected off the canvas', () => {
+    const frame = makeFrame();
+    const anchor: Vec3Mm = [1000, 0, 0];
+    const created = item(anchor, '短批注', frame);
+    const anchorClient = frameWorldToClientCss(frame, new THREE.Vector3(...anchor).applyMatrix4(frameLocalCadToWorld(frame, NODE)!))!;
+    expect(anchorClient[0]).toBeGreaterThan(frame.viewport.originCss[0] + frame.viewport.widthCss);
+    const edited = withAnnotationText(created, Array.from({ length: 5 }, () => '批注文字内容检查五行的边界').join('\n'), frame, true)!;
+    expect(edited.label_offset_local_mm).toEqual(created.label_offset_local_mm);
+  });
+
+  it('expands tabs deterministically before measuring, wrapping and freezing the snapshot lines', () => {
+    const raw = '孔径\t\t\tM8';
+    const box = layoutAnnotationLabel(raw, ANNOTATION_STYLE);
+    expect(box.lines).toEqual([expandAnnotationTabs(raw)]);
+    expect(box.lines[0]).not.toContain('\t');
+    expect(box.lines[0].endsWith('M8')).toBe(true);
+    expect(expandAnnotationTabs('ab\tcd')).toBe('ab  cd');
+  });
+
   it('falls back without a frame and lays out wrapped label lines deterministically', () => {
     expect(defaultLabelOffsetLocalMm(null, NODE, LOCAL, 'x')).toEqual([6, 6, 0]);
     const box = layoutAnnotationLabel('line one\n第二行 second line', ANNOTATION_STYLE);
@@ -566,7 +612,7 @@ describe('same-frame visibility', () => {
       nodeId,
       entityId: 'entity/cube/face/adjacent',
     });
-    const ownEdge = vi.fn((_nodeId: string, _entityId: string, faceEntityId: string | null, local: Vec3Mm) => {
+    const ownEdge = vi.fn((_nodeId: string, _entityId: string, faceEntityId: string | null, _anchor: Vec3Mm, local: Vec3Mm) => {
       expect(faceEntityId).toBe('entity/cube/face/adjacent');
       expect(local[0]).toBeCloseTo(0, 9);
       expect(local[1]).toBeCloseTo(0, 9);
@@ -576,7 +622,9 @@ describe('same-frame visibility', () => {
     const visible = evaluateAnnotations([edge], frame, host({ frame, hit: mismatchHit(NODE), ownEdgePoint: ownEdge }));
     expect(visible.hidden).toEqual([]);
     expect(visible.visible).toHaveLength(1);
-    expect(ownEdge).toHaveBeenCalledWith(NODE, 'entity/cube/edge/e-5', 'entity/cube/face/adjacent', expect.any(Array));
+    expect(ownEdge).toHaveBeenCalledWith(
+      NODE, 'entity/cube/edge/e-5', 'entity/cube/face/adjacent', [0, 0, 0], expect.any(Array),
+    );
     // Outside the curved-edge chord band (or on a straight edge in SceneView) the strict 1 µm test hides it.
     expect(evaluateAnnotations([edge], frame, host({ frame, hit: mismatchHit(NODE), ownEdgePoint: () => false })).hidden[0].reason).toBe('occluded');
     // A different instance is a real occluder even within that distance.
