@@ -126,8 +126,8 @@ export class SceneView implements InspectionSectionVisibility {
       prepareSurfaceQueries: () => this.prepareSurfaceQueries(),
       snapAnchorToMesh: (nodeId, anchorLocalCadMm, entityId, kind) =>
         this.snapAnnotationAnchor(nodeId, anchorLocalCadMm, entityId, kind),
-      isOwnEdgeMeshPoint: (nodeId, entityId, faceEntityId, anchorLocalCadMm, pointLocalCadMm) =>
-        this.isOwnEdgeMeshPoint(nodeId, entityId, faceEntityId, anchorLocalCadMm, pointLocalCadMm),
+      isOwnEdgeMeshPoint: (nodeId, entityId, faceEntityId, anchorLocalCadMm, pointLocalCadMm, facePlaneDistanceMm) =>
+        this.isOwnEdgeMeshPoint(nodeId, entityId, faceEntityId, anchorLocalCadMm, pointLocalCadMm, facePlaneDistanceMm),
       restoreGate: (frameBindingId) => {
         const gate = this.previewState?.gate();
         return gate?.allowed === true && frameBindingId !== null
@@ -363,6 +363,7 @@ export class SceneView implements InspectionSectionVisibility {
     faceEntityId: string | null,
     anchorLocalCadMm: Vec3Mm,
     pointLocalCadMm: Vec3Mm,
+    facePlaneDistanceMm: number | null,
   ): boolean {
     const node = this.engine.nodes.find((item) => item.node_id === nodeId);
     return isPointWithinOwnCurvedEdgeBand({
@@ -373,8 +374,23 @@ export class SceneView implements InspectionSectionVisibility {
       faceEntityId,
       anchorLocalCadMm,
       pointLocalCadMm,
+      facePlaneDistanceMm,
       chordToleranceMm: this.nodeMeshChordToleranceMm(nodeId),
     });
+  }
+
+  /** World-space normal of the hit triangle (null when the hit carries no usable triangle). */
+  private hitTriangleNormal(hit: THREE.Intersection): THREE.Vector3 | null {
+    const face = hit.face;
+    if (!face) return null;
+    const object = hit.object as THREE.Mesh;
+    const position = object.geometry?.getAttribute?.('position') as THREE.BufferAttribute | undefined;
+    if (!position) return null;
+    const a = new THREE.Vector3().fromBufferAttribute(position, face.a).applyMatrix4(object.matrixWorld);
+    const b = new THREE.Vector3().fromBufferAttribute(position, face.b).applyMatrix4(object.matrixWorld);
+    const c = new THREE.Vector3().fromBufferAttribute(position, face.c).applyMatrix4(object.matrixWorld);
+    const normal = b.sub(a).cross(c.sub(a));
+    return normal.lengthSq() > 1e-24 ? normal.normalize() : null;
   }
 
   /** Annotation occlusion query: S-04's filters on the precollected visible meshes, plus the hit node/entity id. */
@@ -401,7 +417,7 @@ export class SceneView implements InspectionSectionVisibility {
         const index = hit.faceIndex * 3;
         entityId = sidecar?.face_groups.find((group) => index >= group.first_index && index < group.first_index + group.index_count)?.entity_id ?? null;
       }
-      return { point: hit.point.clone(), nodeId, entityId };
+      return { point: hit.point.clone(), nodeId, entityId, normal: this.hitTriangleNormal(hit) };
     }
     return null;
   }

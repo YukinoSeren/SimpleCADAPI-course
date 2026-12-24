@@ -153,16 +153,23 @@ describe('annotation anchor snapping for the occlusion sightline', () => {
       toleranceMm = 0.03,
       faceEntityId: string | null = 'entity/cube/face/adjacent',
       anchorPoint: PointMm = [5, 0, 0],
+      facePlaneDistanceMm: number | null = 0.02,
     ) => isPointWithinOwnCurvedEdgeBand({
       nodeObject, nodeId: 'node/a', sidecar: sidecar(faceGroups, groups), entityId: groups[0].entity_id,
-      faceEntityId, anchorLocalCadMm: anchorPoint, pointLocalCadMm: point, chordToleranceMm: toleranceMm,
+      faceEntityId, anchorLocalCadMm: anchorPoint, pointLocalCadMm: point,
+      facePlaneDistanceMm, chordToleranceMm: toleranceMm,
     });
     expect(check(curvedNode, edgeGroup, [5, 0.02, 0])).toBe(true);
-    expect(check(curvedNode, edgeGroup, [5, 0.07, 0])).toBe(false);
+    // Grazing projection can move the hit along the edge by ~tan(80°)×chord error; 0.2 mm at L2 (8×0.03=0.24) passes.
+    expect(check(curvedNode, edgeGroup, [5.2, 0.02, 0])).toBe(true);
+    expect(check(curvedNode, edgeGroup, [5.5, 0.02, 0])).toBe(false);
+    // A hit plane farther than the chord tolerance is real occlusion, even near the edge (e.g. 92° raking).
+    expect(check(curvedNode, edgeGroup, [5, 0.02, 0], 0.03, undefined, [5, 0, 0], 0.04)).toBe(false);
+    expect(check(curvedNode, edgeGroup, [5, 0.02, 0], 0.03, undefined, [5, 0, 0], null)).toBe(false);
     expect(check(curvedNode, edgeGroup, [5, 0.02, 0], 0)).toBe(false);
     // Non-adjacent face (no shared edge vertex) is never excused, even when its point is inside the wide L0 band.
-    expect(check(curvedNode, edgeGroup, [5, 0.6, 0], 0.35, 'entity/cube/face/top')).toBe(false);
-    expect(check(curvedNode, edgeGroup, [5, 0.6, 0], 0.35, 'entity/cube/face/adjacent')).toBe(true);
+    expect(check(curvedNode, edgeGroup, [5, 0.6, 0], 0.35, 'entity/cube/face/top', [5, 0, 0], 0.02)).toBe(false);
+    expect(check(curvedNode, edgeGroup, [5, 0.6, 0], 0.35, 'entity/cube/face/adjacent', [5, 0, 0], 0.02)).toBe(true);
     expect(check(curvedNode, edgeGroup, [5, 0.02, 0], 0.03, null)).toBe(false);
 
     const straightGeometry = new THREE.BufferGeometry();
@@ -190,10 +197,50 @@ describe('annotation anchor snapping for the occlusion sightline', () => {
     const boundaryCheck = (tol: number) => isPointWithinOwnCurvedEdgeBand({
       nodeObject: sampledNode, nodeId: 'node/a', sidecar: sidecar(sampledGroups, edgeGroup),
       entityId: edgeGroup[0].entity_id, faceEntityId: 'entity/cube/face/sampled',
-      anchorLocalCadMm: [5, 0, 0], pointLocalCadMm: [5, 0.02, 0], chordToleranceMm: tol,
+      anchorLocalCadMm: [5, 0, 0], pointLocalCadMm: [5, 0.02, 0], facePlaneDistanceMm: 0.02,
+      chordToleranceMm: tol,
     });
     expect(boundaryCheck(0.03)).toBe(true);
     expect(boundaryCheck(0.01)).toBe(false);
+  });
+
+  it('rejects a raking 92° cylinder occlusion 24.5 mm ahead while accepting a grazing own-face chord error', () => {
+    const radius = 400;
+    const count = 16;
+    const points: PointMm[] = Array.from({ length: count }, (_, i) => {
+      const angle = (i * 2 * Math.PI) / count;
+      return [radius * Math.cos(angle), radius * Math.sin(angle), 0];
+    });
+    const rimGeometry = new THREE.BufferGeometry();
+    rimGeometry.setAttribute('position', gltf(points));
+    const indices: number[] = [];
+    for (let i = 0; i < count; i++) indices.push(i, (i + 1) % count);
+    rimGeometry.setIndex(indices);
+    const rim = new THREE.LineSegments(rimGeometry, new THREE.LineBasicMaterial());
+    rim.name = 'cad-edge-pick';
+    const faceGeometry = new THREE.BufferGeometry();
+    faceGeometry.setAttribute('position', gltf([points[0], points[1], [0, 0, 1]]));
+    faceGeometry.setIndex([0, 1, 2]);
+    const face = new THREE.Mesh(faceGeometry, new THREE.MeshBasicMaterial());
+    face.name = 'cad-faces';
+    const content = new THREE.Group();
+    content.add(rim, face);
+    const node = transformedNode(content);
+    const edgeGroups = [{ entity_id: 'entity/cyl/edge/rim', first_index: 0, index_count: count * 2 }];
+    const faceGroups = [{ entity_id: 'entity/cyl/face/side', first_index: 0, index_count: 3 }];
+    const anchor: PointMm = [points[0][0], points[0][1], 0];
+    const call = (point: PointMm, planeDistanceMm: number | null, toleranceMm: number) =>
+      isPointWithinOwnCurvedEdgeBand({
+        nodeObject: node, nodeId: 'node/cyl', sidecar: sidecar(faceGroups, edgeGroups), entityId: 'entity/cyl/edge/rim',
+        faceEntityId: 'entity/cyl/face/side', anchorLocalCadMm: anchor, pointLocalCadMm: point,
+        facePlaneDistanceMm: planeDistanceMm, chordToleranceMm: toleranceMm,
+      });
+    // L0: a 24.5 mm raking hit projected far along the rim is outside the tight local span even with a small plane gap.
+    const tangent: PointMm = [points[0][0] - 24.5, points[0][1] + 2, 0];
+    expect(call(tangent, 0.2, 0.35)).toBe(false);
+    expect(call(tangent, 0.8, 0.35)).toBe(false);
+    // A local own-face hit with a chord-sized plane distance passes.
+    expect(call([points[0][0] - 1, points[0][1] + 1, 0], 0.2, 0.35)).toBe(true);
   });
 
   it('rejects the far side of the same circular edge (cylinder far-side face cannot borrow the near-side band)', () => {
@@ -225,7 +272,8 @@ describe('annotation anchor snapping for the occlusion sightline', () => {
     const far = mid(points[8], points[9]);
     const check = (anchor: PointMm, point: PointMm) => isPointWithinOwnCurvedEdgeBand({
       nodeObject: node, nodeId: 'node/cyl', sidecar: sidecar(faceGroups, edgeGroups), entityId: 'entity/cyl/edge/rim',
-      faceEntityId: 'entity/cyl/face/side', anchorLocalCadMm: anchor, pointLocalCadMm: point, chordToleranceMm: 0.03,
+      faceEntityId: 'entity/cyl/face/side', anchorLocalCadMm: anchor, pointLocalCadMm: point,
+      facePlaneDistanceMm: 0.02, chordToleranceMm: 0.03,
     });
     // A local adjacent-face mismatch near the near-side anchor is excused; the opposite side of the same rim is not.
     expect(check(near, [near[0], near[1] + 0.02, 0])).toBe(true);

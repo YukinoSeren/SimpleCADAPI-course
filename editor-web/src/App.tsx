@@ -1855,45 +1855,54 @@ export function App() {
                   sketching={sketching}
                 />
                 {mode === "code" && <AnnotationsOverlay viewRef={viewRef} sceneVersion={sceneVersion} />}
-                {/* Below FloatingPanels (z-5): the top-centre selection chips stay clickable if a panel reaches them. */}
-                <div className="pointer-events-none absolute left-2 top-2 z-[4] flex h-[calc(100%-1rem)] max-w-[calc(100%-1rem)] items-start gap-2">
-                  <div className="pointer-events-auto flex max-h-full min-w-0 flex-col items-start">
+                <div className="pointer-events-none absolute left-2 top-2 z-10 flex h-[calc(100%-1rem)] max-w-[calc(100%-1rem)] flex-col items-start gap-2">
+                  {/* The tool buttons sit in their own row so an opened panel below cannot push them into the top-centre
+                      selection chips (the chips and buttons are separate rows now). */}
+                  <div className="pointer-events-auto flex shrink-0 items-center gap-2">
                     <Button data-measure-toggle size="sm" className="shrink-0" variant={measurement.active ? "default" : "outline"}
                       aria-pressed={measurement.active}
                       disabled={!measurement.active && (otherToolActive || loading !== null)}
                       onClick={toggleMeasurement}>
                       {measurement.active ? t("Exit measurement") : t("Measure")}
                     </Button>
-                    {measurement.active && <MeasurePanel measurement={measurement} />}
-                  </div>
-                  {mode === "code" && (
-                    <div className="pointer-events-auto flex max-h-full min-w-0 flex-col items-start">
+                    {mode === "code" && (
                       <Button size="sm" className="shrink-0" variant={annotation.active ? "default" : "outline"}
                         aria-pressed={annotation.active}
                         disabled={!annotation.active && (otherToolActive || loading !== null)}
                         onClick={toggleAnnotation}>
                         {annotation.active ? t("Exit annotating") : t("Annotate")}
                       </Button>
-                      <AnnotationsPanel
-                        annotations={annotation.annotations}
-                        active={annotation.active}
-                        draft={annotation.draft}
-                        editing={annotation.editing}
-                        hint={annotation.hint}
-                        inputRef={annotation.inputRef}
-                        onChangeDraft={annotation.setDraftText}
-                        onSubmitDraft={annotation.submitDraft}
-                        onCancelDraft={annotation.cancelDraft}
-                        onChangeEdit={annotation.setEditText}
-                        onSubmitEdit={annotation.submitEdit}
-                        onCancelEdit={annotation.cancelEdit}
-                        onEdit={annotation.edit}
-                        onDelete={annotation.remove}
-                        onStop={() => annotation.stop?.()}
-                        statuses={annotation.statuses}
-                      />
-                    </div>
-                  )}
+                    )}
+                  </div>
+                  <div className="pointer-events-none flex min-h-0 w-full flex-1 items-start gap-2">
+                    {measurement.active && (
+                      <div className="pointer-events-auto flex max-h-full min-h-0 min-w-0 flex-col items-start">
+                        <MeasurePanel measurement={measurement} />
+                      </div>
+                    )}
+                    {mode === "code" && (
+                      <div className="pointer-events-auto flex max-h-full min-h-0 min-w-0 flex-col items-start">
+                        <AnnotationsPanel
+                          annotations={annotation.annotations}
+                          active={annotation.active}
+                          draft={annotation.draft}
+                          editing={annotation.editing}
+                          hint={annotation.hint}
+                          inputRef={annotation.inputRef}
+                          onChangeDraft={annotation.setDraftText}
+                          onSubmitDraft={annotation.submitDraft}
+                          onCancelDraft={annotation.cancelDraft}
+                          onChangeEdit={annotation.setEditText}
+                          onSubmitEdit={annotation.submitEdit}
+                          onCancelEdit={annotation.cancelEdit}
+                          onEdit={annotation.edit}
+                          onDelete={annotation.remove}
+                          onStop={() => annotation.stop?.()}
+                          statuses={annotation.statuses}
+                        />
+                      </div>
+                    )}
+                  </div>
                 </div>
                 {mode === "code" && (
                   <div className="absolute bottom-3 left-1/2 z-10 max-w-[calc(100%-1rem)] -translate-x-1/2">

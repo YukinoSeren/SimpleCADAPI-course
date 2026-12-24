@@ -611,19 +611,28 @@ describe('same-frame visibility', () => {
       point: anchor.clone().addScaledVector(ray.direction, -19.15e-6),
       nodeId,
       entityId: 'entity/cube/face/adjacent',
+      normal: ray.direction.clone(),
     });
-    const ownEdge = vi.fn((_nodeId: string, _entityId: string, faceEntityId: string | null, _anchor: Vec3Mm, local: Vec3Mm) => {
+    const ownEdge = vi.fn((
+      _nodeId: string,
+      _entityId: string,
+      faceEntityId: string | null,
+      _anchor: Vec3Mm,
+      local: Vec3Mm,
+      facePlaneDistanceMm: number | null,
+    ) => {
       expect(faceEntityId).toBe('entity/cube/face/adjacent');
       expect(local[0]).toBeCloseTo(0, 9);
       expect(local[1]).toBeCloseTo(0, 9);
       expect(local[2]).toBeCloseTo(0.01915, 6);
+      expect(facePlaneDistanceMm).toBeCloseTo(0.01915, 6);
       return true;
     });
     const visible = evaluateAnnotations([edge], frame, host({ frame, hit: mismatchHit(NODE), ownEdgePoint: ownEdge }));
     expect(visible.hidden).toEqual([]);
     expect(visible.visible).toHaveLength(1);
     expect(ownEdge).toHaveBeenCalledWith(
-      NODE, 'entity/cube/edge/e-5', 'entity/cube/face/adjacent', [0, 0, 0], expect.any(Array),
+      NODE, 'entity/cube/edge/e-5', 'entity/cube/face/adjacent', [0, 0, 0], expect.any(Array), expect.any(Number),
     );
     // Outside the curved-edge chord band (or on a straight edge in SceneView) the strict 1 µm test hides it.
     expect(evaluateAnnotations([edge], frame, host({ frame, hit: mismatchHit(NODE), ownEdgePoint: () => false })).hidden[0].reason).toBe('occluded');

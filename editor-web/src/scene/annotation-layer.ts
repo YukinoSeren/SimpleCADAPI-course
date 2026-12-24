@@ -355,6 +355,8 @@ export type SurfaceHit = {
   readonly point: THREE.Vector3;
   readonly nodeId: string | null;
   readonly entityId: string | null;
+  /** World-space normal of the hit triangle plane (for the edge / adjacent-face mismatch check). */
+  readonly normal?: THREE.Vector3 | null;
 };
 
 export type AnnotationLayerHost = {
@@ -371,6 +373,7 @@ export type AnnotationLayerHost = {
     faceEntityId: string | null,
     anchorLocalCadMm: AnnotationVec3Mm,
     pointLocalCadMm: AnnotationVec3Mm,
+    facePlaneDistanceMm: number | null,
   ): boolean;
   /** Called once per annotation evaluation before the per-annotation queries (cache meshes/world matrices). */
   prepareSurfaceQueries?(): void;
@@ -831,12 +834,18 @@ export function evaluateAnnotations(
           const determinant = inverse.determinant();
           if (Number.isFinite(determinant) && Math.abs(determinant) > 1e-30) {
             const local = surfaceHit.point.clone().applyMatrix4(inverse);
+            let facePlaneDistanceMm: number | null = null;
+            if (surfaceHit.normal) {
+              const planeDistanceM = Math.abs(occlusionWorld.clone().sub(surfaceHit.point).dot(surfaceHit.normal));
+              if (Number.isFinite(planeDistanceM)) facePlaneDistanceMm = planeDistanceM * 1000;
+            }
             ownEdgeMismatch = host.isOwnEdgeMeshPoint(
               evalNodeId,
               item.entityId,
               surfaceHit.entityId,
               occlusionLocal,
               [local.x, local.y, local.z],
+              facePlaneDistanceMm,
             );
           }
         }

@@ -241,6 +241,8 @@ export type EdgeBandInput = {
   /** The snapped sightline anchor (part-local CAD mm); the allowed mesh error must stay in its neighbourhood. */
   readonly anchorLocalCadMm: LocalCadPointMm;
   readonly pointLocalCadMm: LocalCadPointMm;
+  /** Perpendicular distance (mm) from the snapped anchor to the hit triangle plane, or null when unavailable. */
+  readonly facePlaneDistanceMm: number | null;
   readonly chordToleranceMm: number;
 };
 
@@ -249,7 +251,7 @@ export type EdgeBandInput = {
  * so a parallel face at any real distance stays an occluder.  The band is twice the current tessellation's linear
  * chord tolerance (two independent chord approximations can differ by up to that much on either side of the curve). */
 export function isPointWithinOwnCurvedEdgeBand(input: EdgeBandInput): boolean {
-  const { nodeObject, nodeId, sidecar, entityId, faceEntityId, anchorLocalCadMm, pointLocalCadMm, chordToleranceMm } = input;
+  const { nodeObject, nodeId, sidecar, entityId, faceEntityId, anchorLocalCadMm, pointLocalCadMm, facePlaneDistanceMm, chordToleranceMm } = input;
   if (!nodeObject || !sidecar || !(chordToleranceMm > 0) || !Number.isFinite(chordToleranceMm)) return false;
   if (faceEntityId === null || faceEntityId === '') return false;
   const point = new THREE.Vector3(pointLocalCadMm[0], pointLocalCadMm[1], pointLocalCadMm[2]);
@@ -272,7 +274,6 @@ export function isPointWithinOwnCurvedEdgeBand(input: EdgeBandInput): boolean {
   const edgeSegments: [THREE.Vector3, THREE.Vector3][] = [];
   let anchorNearestSq = Infinity;
   let hitNearestSq = Infinity;
-  let maxSegmentLength = 0;
   let curved = false;
 
   for (const group of groups) {
@@ -305,8 +306,6 @@ export function isPointWithinOwnCurvedEdgeBand(input: EdgeBandInput): boolean {
       const a = nodeFor(i0);
       const b = nodeFor(i1);
       if (!a || !b) continue;
-      const segmentLength = a.point.distanceTo(b.point);
-      if (segmentLength > maxSegmentLength) maxSegmentLength = segmentLength;
       closestPointOnSegment(point, a.point, b.point, closestTemp);
       const hitDistanceSq = closestTemp.distanceToSquared(point);
       if (hitDistanceSq < hitNearestSq) {
@@ -346,10 +345,14 @@ export function isPointWithinOwnCurvedEdgeBand(input: EdgeBandInput): boolean {
   const bandMm = 2 * chordToleranceMm;
   const bandSq = bandMm * bandMm + 1e-12;
   if (!(anchorNearestSq <= bandSq)) return false;
-  if (!(hitNearestSq <= bandSq)) return false;
-  // Restrict the own-mesh allowance to the edge neighbourhood of this annotation's snapped anchor: a whole circular
-  // edge is shared by the cylinder's near and far sides, so an opposite-side face must not borrow the near-side band.
-  const localSpanMm = 2 * maxSegmentLength + bandMm;
+  // Measure the actual mesh error perpendicular to the hit face plane rather than along the view ray: at a grazing
+  // view a tiny radial chord error is amplified along the cylinder wall (tan 80° ≈ 5.7), so a 3D point-to-edge
+  // distance would reject a visible own edge while a real 24.5 mm occlusion in front stays far from the plane.
+  if (facePlaneDistanceMm === null || !Number.isFinite(facePlaneDistanceMm)
+    || facePlaneDistanceMm > chordToleranceMm + 1e-12) return false;
+  // The projection along the edge polyline may move by the grazing amplification (tan 80° ≈ 5.7) of the chord
+  // error; 8× the chord tolerance keeps genuine own-mesh mismatch while rejecting far-side / raking occluders.
+  const localSpanMm = 8 * chordToleranceMm;
   if (!(anchorClosest.distanceToSquared(hitClosest) <= localSpanMm * localSpanMm + 1e-12)) return false;
   if (!edgeVertices.length) return false;
 
@@ -410,6 +413,7 @@ export function isPointWithinOwnCurvedEdgeBand(input: EdgeBandInput): boolean {
   // an exact edge-polyline vertex.  A face-boundary vertex within the current chord tolerance of the edge polyline
   // also proves adjacency; a parallel non-adjacent face (a thin disk top) stays farther than that tolerance.
   const boundaryToleranceSq = chordToleranceMm * chordToleranceMm + 1e-12;
+  const edgeBounds = new THREE.Box3().setFromPoints(edgeVertices).expandByScalar(chordToleranceMm);
   const segmentClosest = new THREE.Vector3();
   for (const group of faceGroups) {
     if (!validGroup(group, 3, faceTotalCount)) continue;
@@ -419,6 +423,7 @@ export function isPointWithinOwnCurvedEdgeBand(input: EdgeBandInput): boolean {
         const vi = faceIndex ? faceIndex.getX(offset + k) : offset + k;
         if (!Number.isInteger(vi) || vi < 0 || vi >= facePosition.count) continue;
         faceVertex.fromBufferAttribute(facePosition, vi).applyMatrix4(faceToCad);
+        if (!edgeBounds.containsPoint(faceVertex)) continue;
         for (const [a, b] of edgeSegments) {
           closestPointOnSegment(faceVertex, a, b, segmentClosest);
           if (segmentClosest.distanceToSquared(faceVertex) <= boundaryToleranceSq) return true;
