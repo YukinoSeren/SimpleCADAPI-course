@@ -52,7 +52,7 @@ export function AnnotationsPanel({
   if (!hasRecordControls && !active && annotations.length === 0 && draft === null && editing === null && hint === null && recordMessage === null) return null;
   const prompt = t("Click a model surface to add an annotation.");
   return (
-    <section aria-label={t("Annotations")} className="mt-1 grid w-64 gap-2 rounded-md border bg-background p-2 text-sm shadow-sm">
+    <section aria-label={t("Annotations")} className="mt-1 grid w-64 max-w-full min-w-0 gap-2 rounded-md border bg-background p-2 text-sm shadow-sm">
       {hasRecordControls && (
         <div className="grid gap-1" data-inspection-record-controls>
           <div className="flex flex-wrap gap-1">

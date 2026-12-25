@@ -7,6 +7,7 @@ by E-02b; only the marimo process is replaced, as in the publish-state tests.
 
 from __future__ import annotations
 
+import json
 import unittest
 from pathlib import Path
 
@@ -14,8 +15,11 @@ import pytest
 
 pytest.importorskip("starlette")
 
-from simplecadapi.editor.server import _revision_model_matches_preview
-from test_editor_publish_state import PAIR_NOTEBOOK, ServerCase, pair_scene
+import simplecadapi as scad
+from simplecadapi.scene import preview as P
+from simplecadapi.editor.server import _model_digests_match, _preview_mapping_complete
+from simplecadapi.runtime.live import _scene_model_digest
+from test_editor_publish_state import PAIR_NOTEBOOK, FakeKernel, ServerCase, pair_scene
 
 UNVERIFIABLE_NOTEBOOK = (
     PAIR_NOTEBOOK.replace('id = "pair"', 'id = "unverifiable"').replace(
@@ -25,6 +29,66 @@ UNVERIFIABLE_NOTEBOOK = (
 )
 
 
+GAP_NOTEBOOK = '''# /// script
+# requires-python = ">=3.10"
+# dependencies = ["simplecadapi"]
+#
+# [tool.simplecadapi]
+# id = "gap"
+# revision = "1.0.0"
+# ///
+import marimo
+
+app = marimo.App()
+
+with app.setup:
+    import simplecadapi as scad
+
+
+@app.cell
+def _():
+    # ---- params: height ----
+    height = 2.0
+    return (height,)
+
+
+@app.cell
+def _(height):
+    cube = scad.make_part_rpart("cube", scad.make_box_rsolid(2, 2, height))
+    pair = scad.make_assembly_rassembly("gap")
+    pair = scad.add_component_rassembly(pair, cube, "base", scad.identity_placement_rplacement())
+    pair = scad.add_component_rassembly(pair, cube, "lid", scad.make_placement_rplacement((3, 0, 0)))
+    return (pair,)
+
+
+if __name__ == "__main__":
+    app.run()
+'''
+
+COLON_COMPONENT = "id:1"
+COLON_NOTEBOOK = (GAP_NOTEBOOK.replace('id = "gap"', 'id = "colon"').replace('rassembly("gap")', 'rassembly("colon")').replace('cube, "lid",', 'cube, "id:1",'))
+
+
+def height_scene(height: float, component_id: str = "lid") -> P.PreviewScene:
+    cube = scad.make_part_rpart("cube", scad.make_box_rsolid(2, 2, height))
+    pair = scad.make_assembly_rassembly("gap" if component_id != COLON_COMPONENT else "colon")
+    pair = scad.add_component_rassembly(pair, cube, "base", scad.identity_placement_rplacement())
+    pair = scad.add_component_rassembly(pair, cube, component_id, scad.make_placement_rplacement((3, 0, 0)))
+    return P.compile_preview(pair)
+
+
+class ParameterFakeKernel(FakeKernel):
+    """FakeKernel that reports the effective parameter values that built its scene."""
+
+    effective_params: dict[str, float | int | bool] = {}
+
+    def publish_preview(self, url: str, step: str = "") -> dict:
+        out = super().publish_preview(url, step)
+        if isinstance(out.get("binding"), dict):
+            out = {**out, "binding": {**out["binding"], "effective_params": dict(self.effective_params)}}
+        return out
+
+
 class ModelRevisionRouteTest(ServerCase):
     def ready(self, name: str = "pair.py") -> dict:
         self.kernel.binds = True
@@ -32,6 +96,9 @@ class ModelRevisionRouteTest(ServerCase):
         self.settle()
         state = self.state.publish.current.to_wire()
         self.assertEqual(state["binding_status"], "ready", state)
+        signing = self.state.take_published_signing(state["binding_id"])
+        self.assertIsNotNone(signing)
+        self.assertTrue(signing.done.wait(5))
         return state
 
     @staticmethod
@@ -84,18 +151,84 @@ class ModelRevisionRouteTest(ServerCase):
                 self.assertEqual(data["error_code"], code)
         self.assertEqual(self.client.post("/api/model/revision", content=b"not json", headers={"Content-Type": "application/json"}).status_code, 400)
 
-    def test_a_parameter_change_still_being_applied_is_not_ready(self) -> None:
+    def test_the_revision_is_computed_from_the_frozen_effective_parameters_of_the_live_binding(self) -> None:
+        from simplecadapi.runtime.config import read_notebook_config
+        from simplecadapi.runtime.params import write_saved_params
+        from simplecadapi.runtime.provenance import model_revision
+
+        (self.workspace / "gap.py").write_text(GAP_NOTEBOOK, encoding="utf-8")
+        self.kernel = ParameterFakeKernel(self.client)
+        self.kernel.binds = True
+        self.kernel.scene = height_scene(4.0)
+        self.kernel.effective_params = {"height": 4.0}
+        self.open("gap.py")
+        self.settle()
+        state = self.state.publish.current.to_wire()
+        self.assertEqual(state["binding_status"], "ready", state)
+        signing = self.state.take_published_signing(state["binding_id"])
+        self.assertIsNotNone(signing)
+        self.assertTrue(signing.done.wait(5))
+
+        # The model displayed at 4 mm was built before the saved parameter changed to 5 mm.
+        config = read_notebook_config(self.workspace / "gap.py")
+        assert config is not None
+        write_saved_params(config, {"height": 5.0})
+        reply = self.client.post("/api/model/revision", json=self.request_body(state))
+        self.assertEqual(reply.status_code, 200, reply.text)
+        revision = reply.json()["model_revision"]
+        self.assertEqual(revision["status"], "verified", revision)
+        recorded = revision["model_revision"]
+
+        # The same revision is what a reopen with the 4 mm saved value computes, and it is not the 5 mm revision.
+        write_saved_params(config, {"height": 4.0})
+        self.assertEqual(model_revision(self.workspace / "gap.py", root=self.workspace).revision, recorded)
+        write_saved_params(config, {"height": 5.0})
+        self.assertNotEqual(model_revision(self.workspace / "gap.py", root=self.workspace).revision, recorded)
+
+        # Even if the saved file says 5 mm, a frozen model/effective-parameter mismatch is refused, never stamped.
+        self.kernel.scene = height_scene(5.0)
+        self.kernel.effective_params = {"height": 4.0}
+        self.settle()
+        mismatch_state = self.state.publish.current.to_wire()
+        self.assertEqual(mismatch_state["binding_status"], "ready", mismatch_state)
+        mismatch = self.client.post("/api/model/revision", json=self.request_body(mismatch_state))
+        self.assertEqual(mismatch.status_code, 409, mismatch.text)
+        self.assertEqual(mismatch.json()["error_code"], "stale_model")
+
+    def test_an_unfinished_signature_returns_not_ready_without_waiting_or_running(self) -> None:
+        from simplecadapi.editor.server import _Signing
+
         state = self.ready()
-        with self.state._rebuild_cond:
-            self.state._pending_params["gap"] = 4.0
-        try:
-            reply = self.client.post("/api/model/revision", json=self.request_body(state))
-        finally:
-            with self.state._rebuild_cond:
-                self.state._pending_params.clear()
+        unfinished = _Signing()  # done is never set
+        self.state.register_publish_signing(state["binding_id"], unfinished)
+        import time
+
+        began = time.monotonic()
+        reply = self.client.post("/api/model/revision", json=self.request_body(state))
+        elapsed = time.monotonic() - began
         self.assertEqual(reply.status_code, 409, reply.text)
         self.assertEqual(reply.json()["error_code"], "not_ready")
-        self.assertIn("parameters", reply.json()["message"])
+        self.assertIn("signature", reply.json()["message"])
+        self.assertLess(elapsed, 2.0)
+
+    def test_a_component_name_with_a_colon_resolves_the_same_path_in_revision_and_live_digest(self) -> None:
+        (self.workspace / "colon.py").write_text(COLON_NOTEBOOK, encoding="utf-8")
+        self.kernel = ParameterFakeKernel(self.client)
+        self.kernel.binds = True
+        self.kernel.scene = height_scene(2.0, COLON_COMPONENT)
+        self.kernel.effective_params = {"height": 2.0}
+        self.open("colon.py")
+        self.settle()
+        state = self.state.publish.current.to_wire()
+        self.assertEqual(state["binding_status"], "ready", state)
+        signing = self.state.take_published_signing(state["binding_id"])
+        self.assertIsNotNone(signing)
+        self.assertTrue(signing.done.wait(5))
+        reply = self.client.post("/api/model/revision", json=self.request_body(state))
+        self.assertEqual(reply.status_code, 200, reply.text)
+        self.assertEqual(reply.json()["model_revision"]["status"], "verified", reply.json())
+        digest = self.state.binding_inputs(state["binding_id"])["model_digest"]
+        self.assertEqual(sorted(tuple(item["path"]) for item in digest["occurrences"]), [("base",), (COLON_COMPONENT,)])
 
     def test_a_changed_source_signature_or_parameter_is_refused_until_the_model_is_republished(self) -> None:
         state = self.ready()
@@ -117,6 +250,9 @@ class ModelRevisionRouteTest(ServerCase):
         self.settle()
         new_state = self.state.publish.current.to_wire()
         self.assertEqual(new_state["binding_status"], "ready", new_state)
+        signing = self.state.take_published_signing(new_state["binding_id"])
+        self.assertIsNotNone(signing)
+        self.assertTrue(signing.done.wait(5))
         reply = self.client.post("/api/model/revision", json=self.request_body(new_state))
         self.assertEqual(reply.status_code, 409, reply.text)
         self.assertEqual(reply.json()["error_code"], "stale_model")
@@ -136,47 +272,34 @@ class ModelRevisionRouteTest(ServerCase):
         self.assertIsNone(revision["model_revision"])
         self.assertIn("dynamic-import", [problem["code"] for problem in revision["problems"]])
 
-    def test_preview_matching_covers_paths_definitions_and_placements(self) -> None:
-        from simplecadapi.runtime.provenance import ModelRevision
+    def test_model_digest_matching_covers_paths_definitions_placements_and_extra_surfaces(self) -> None:
+        scene = height_scene(2.0, COLON_COMPONENT)
+        digest = _scene_model_digest(scene)
+        assert digest is not None
+        self.assertEqual(digest["root"], "colon")
+        self.assertEqual(sorted(tuple(item["path"]) for item in digest["occurrences"]), [("base",), (COLON_COMPONENT,)])
+        self.assertTrue(_model_digests_match(digest, digest))
 
-        scene = pair_scene()
-        payload = {
-            "model": {
-                "root": "pair",
-                "occurrences": [
-                    {
-                        "path": ["base"], "definition": "cube",
-                        "placement": {"origin": [0, 0, 0], "x_axis": [1, 0, 0], "y_axis": [0, 1, 0], "z_axis": [0, 0, 1]},
-                    },
-                    {
-                        "path": ["lid"], "definition": "cube",
-                        "placement": {"origin": [3, 0, 0], "x_axis": [1, 0, 0], "y_axis": [0, 1, 0], "z_axis": [0, 0, 1]},
-                    },
-                ],
-            }
-        }
-        revision = ModelRevision("verified", "sha256:" + "a" * 64, None, (), payload)  # type: ignore[arg-type]
-        nodes = [
-            {
-                "kind": "assembly-occurrence", "occurrence_key": "occ/pair/base", "definition_id": "cube",
-                "transform": {"origin": [0.0, 0.0, 0.0], "x_axis": [1.0, 0.0, 0.0], "y_axis": [0.0, 1.0, 0.0], "z_axis": [0.0, 0.0, 1.0]},
-            },
-            {
-                "kind": "assembly-occurrence", "occurrence_key": "occ/pair/lid", "definition_id": "cube",
-                "transform": {"origin": [3.0, 0.0, 0.0], "x_axis": [1.0, 0.0, 0.0], "y_axis": [0.0, 1.0, 0.0], "z_axis": [0.0, 0.0, 1.0]},
-            },
-        ]
-        self.assertTrue(_revision_model_matches_preview(revision, nodes))
-        # A loose surface drawn beside the product is not a model occurrence and must not block the revision gate.
-        self.assertTrue(_revision_model_matches_preview(revision, [
-            *nodes, {"kind": "loose-surface", "occurrence_key": "surface/note", "definition_id": "note"},
+        changed = json.loads(json.dumps(digest))
+        changed["occurrences"][1]["placement"]["origin"][0] = 4.0
+        self.assertFalse(_model_digests_match(digest, changed))
+        changed = json.loads(json.dumps(digest))
+        changed["definitions"]["cube"] = "other-geometry"
+        self.assertFalse(_model_digests_match(digest, changed))
+        changed = json.loads(json.dumps(digest))
+        changed["occurrences"] = changed["occurrences"][:1]
+        self.assertFalse(_model_digests_match(digest, changed))
+        self.assertFalse(_model_digests_match(digest, None))
+        self.assertTrue(_preview_mapping_complete([
+            {"occurrence_key": "occ/a", "definition_binding_key": "def/a@x"},
+            {"occurrence_key": "occ/b", "definition_binding_key": "def/b@y"},
         ]))
-        self.assertFalse(_revision_model_matches_preview(revision, [
-            nodes[0], {**nodes[1], "transform": {**nodes[1]["transform"], "origin": [4.0, 0.0, 0.0]}},
+        self.assertFalse(_preview_mapping_complete([{"occurrence_key": "occ/a", "definition_binding_key": "def/a@x"}, {}]))
+        self.assertFalse(_preview_mapping_complete([
+            {"occurrence_key": "occ/a", "definition_binding_key": "def/a@x"},
+            {"occurrence_key": "occ/a", "definition_binding_key": "def/a@x"},
         ]))
-        self.assertFalse(_revision_model_matches_preview(revision, [nodes[0], {**nodes[1], "definition_id": "other"}]))
-        self.assertFalse(_revision_model_matches_preview(revision, [nodes[0]]))
-        self.assertFalse(_revision_model_matches_preview(ModelRevision("unverifiable", None, None), nodes))  # type: ignore[arg-type]
+        self.assertFalse(_preview_mapping_complete([]))
 
 
 if __name__ == "__main__":

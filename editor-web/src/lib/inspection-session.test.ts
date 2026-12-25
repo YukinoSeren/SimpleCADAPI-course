@@ -11,8 +11,10 @@ import {
 import {
   InspectionImportCoordinator,
   anchorsStillResolve,
+  annotationMappingProblems,
   annotationRecordOf,
   buildInspectionRecord,
+  incompleteInstanceMappings,
   cameraRecordOf,
   commitInspectionRestore,
   inspectionRecordJson,
@@ -187,6 +189,19 @@ describe('record serialisation', () => {
     if (!built.ok) expect(built.errors).toEqual(expect.arrayContaining([expect.objectContaining({ path: 'camera.up', code: 'invalid-value' })]));
   });
 
+  it('rejects a numerically collinear camera after normalization (the 0.02/0.05/0.03 vs 2/5/3 case)', () => {
+    const built = buildInspectionRecord({
+      notebook: 'pair.py',
+      modelRevision: SHA_A,
+      camera: {
+        ...cameraRecordOf(CAMERA), position: [0.02, 0.05, 0.03], target: [0, 0, 0], up: [2, 5, 3],
+      },
+      annotations: [],
+    });
+    expect(built.ok).toBe(false);
+    if (!built.ok) expect(built.errors).toEqual(expect.arrayContaining([expect.objectContaining({ path: 'camera.up', code: 'invalid-value' })]));
+  });
+
   it('omits runtime-only annotation fields from the JSON record', () => {
     const record = annotationRecordOf(item('a1'));
     expect(record).toEqual({
@@ -269,6 +284,55 @@ describe('import coordinator', () => {
   });
 });
 
+describe('instance mapping and note binding checks', () => {
+  it('flags missing, duplicate and non-reversible instance mappings', () => {
+    const source: AnchorSource = {
+      nodeIdForOccurrence: (key) => (key === 'occ/a' ? 'node/a' : key === 'occ/b' ? 'node/b' : null),
+      nodeOccurrence: (nodeId) => {
+        if (nodeId === 'node/a') return { occurrenceKey: 'occ/a', definitionBindingKey: 'def/a' };
+        if (nodeId === 'node/b') return { occurrenceKey: 'occ/a', definitionBindingKey: 'def/a' }; // duplicate
+        if (nodeId === 'node/c') return { occurrenceKey: 'occ/c', definitionBindingKey: 'def/c' }; // reverse missing
+        return null; // node/d unmapped
+      },
+    };
+    expect(incompleteInstanceMappings([{ node_id: 'node/a' }], source)).toEqual([]);
+    expect(incompleteInstanceMappings([
+      { node_id: 'node/a' }, { node_id: 'node/b' }, { node_id: 'node/c' }, { node_id: 'node/d' },
+    ], source)).toEqual(['node/b', 'node/c', 'node/d']);
+  });
+
+  it('refuses an old pending note instead of re-stamping it with the new version', () => {
+    const source: AnchorSource = {
+      nodeIdForOccurrence: () => 'node/new',
+      nodeOccurrence: () => ({ occurrenceKey: 'occ/root/shell', definitionBindingKey: 'def/shell@new-geometry' }),
+    };
+    const old = item('old', {
+      nodeId: 'node/old', bindingId: 'old-binding', definitionBindingKey: 'def/shell@old-geometry',
+    });
+    const problems = annotationMappingProblems([old], source, {
+      bindingId: STATE.bindingId,
+      gateAllowed: true,
+      revision: { status: 'verified', modelRevision: SHA_B },
+    });
+    expect(problems).toEqual([{ index: 0, id: 'old', problem: 'binding', value: 'old-binding' }]);
+  });
+
+  it('allows a current note and a safely restored note with the same definition binding', () => {
+    const source = anchorSource();
+    const current = item('current', { bindingId: STATE.bindingId });
+    const restored = item('restored', {
+      bindingId: 'old-binding', nodeId: 'node/old', definitionBindingKey: 'def/shell@sha', modelRevision: SHA_A,
+    });
+    expect(annotationMappingProblems([current, restored], source, {
+      bindingId: STATE.bindingId, gateAllowed: true, revision: { status: 'verified', modelRevision: SHA_A },
+    })).toEqual([]);
+    // Once the revision differs, the old note is model-changed and must not be saved as the new version.
+    expect(annotationMappingProblems([restored], source, {
+      bindingId: STATE.bindingId, gateAllowed: true, revision: { status: 'verified', modelRevision: SHA_B },
+    })).toEqual([{ index: 0, id: 'restored', problem: 'binding', value: 'old-binding' }]);
+  });
+});
+
 describe('import transaction', () => {
   it('validates and commits a valid record once, in the expected transaction steps', async () => {
     const coordinator = new InspectionImportCoordinator();
@@ -295,6 +359,9 @@ describe('import transaction', () => {
       }))],
       ['collinear camera', JSON.stringify(recordValue({
         camera: { ...(recordValue().camera as object), position: [0, 0, 5], target: [0, 0, 0], up: [0, 0, 1] },
+      }))],
+      ['normalized collinear camera', JSON.stringify(recordValue({
+        camera: { ...(recordValue().camera as object), position: [0.02, 0.05, 0.03], target: [0, 0, 0], up: [2, 5, 3] },
       }))],
       ['legacy only', JSON.stringify(recordValue({
         model: { notebook: 'pair.py', previewSignature: SHA_B },
@@ -390,6 +457,34 @@ describe('import transaction', () => {
       expect(snapshot).not.toHaveBeenCalled();
       expect(rollback).not.toHaveBeenCalled();
     }
+  });
+
+  it('ends an import before reading the file when the live instance mapping is incomplete', async () => {
+    const coordinator = new InspectionImportCoordinator();
+    const read = vi.fn(() => '{}');
+    const { hooks, apply, loadRevision } = importHooks({ instanceMappingReady: () => false });
+    const outcome = await performInspectionImport(read, coordinator, hooks);
+    expect(outcome).toMatchObject({ kind: 'not-ready', reason: 'mapping' });
+    expect(read).not.toHaveBeenCalled();
+    expect(loadRevision).not.toHaveBeenCalled();
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it('cancels an import whose connection/state token was invalidated during preparation, even if the same binding returns', async () => {
+    const coordinator = new InspectionImportCoordinator();
+    let token = 1;
+    const { hooks, apply, snapshot, rollback } = importHooks({
+      invalidationToken: () => token,
+      loadRevision: async () => {
+        token += 1; // disconnect + reconnect replaying the same binding
+        return { ok: true, revision: VERIFIED };
+      },
+    });
+    const outcome = await performInspectionImport(JSON.stringify(recordValue()), coordinator, hooks);
+    expect(outcome).toMatchObject({ kind: 'stale-before-commit', reason: 'invalidated' });
+    expect(apply).not.toHaveBeenCalled();
+    expect(snapshot).not.toHaveBeenCalled();
+    expect(rollback).not.toHaveBeenCalled();
   });
 
   it('stops when the pre-commit mapping/version recheck rejects the plan', async () => {
@@ -536,11 +631,40 @@ describe('save transaction', () => {
     expect(await performInspectionSave(hooks)).toEqual({ kind: 'stale', reason: 'binding' });
   });
 
+  it('cancels a save whose connection/state token was invalidated during the revision request', async () => {
+    let token = 1;
+    const { hooks } = saveHooks({
+      invalidationToken: () => token,
+      loadRevision: async () => {
+        token += 1;
+        return { ok: true, revision: VERIFIED };
+      },
+    });
+    expect(await performInspectionSave(hooks)).toEqual({ kind: 'stale', reason: 'invalidated' });
+  });
+
   it('maps a revision server stale/not-ready refusal to a manual retry prompt', async () => {
     const { hooks } = saveHooks({
       loadRevision: async () => ({ ok: false, code: 'stale_model', message: 'parameters changed', status: 409 }),
     });
     expect(await performInspectionSave(hooks)).toEqual({ kind: 'not-ready', reason: 'stale_model', message: 'parameters changed' });
+  });
+
+  it('ends before the revision request when any live instance mapping is incomplete', async () => {
+    const { hooks, loadRevision } = saveHooks({ instanceMappingReady: () => false });
+    expect(await performInspectionSave(hooks)).toEqual({ kind: 'not-ready', reason: 'mapping' });
+    expect(loadRevision).not.toHaveBeenCalled();
+  });
+
+  it('uses the current displayed world anchor when re-saving after a reset', async () => {
+    const { hooks } = saveHooks({
+      anchorWorldMm: (entry) => (entry.id === 'a1' ? [10.0147, 0.5, -1.8287] : null),
+    });
+    const outcome = await performInspectionSave(hooks);
+    expect(outcome.kind).toBe('saved');
+    if (outcome.kind !== 'saved') return;
+    expect(outcome.record.annotations[0].anchor_world_mm_at_save).toEqual([10.0147, 0.5, -1.8287]);
+    expect(outcome.record.annotations[1].anchor_world_mm_at_save).toEqual([11, 22, 33]);
   });
 
   it('rejects an invalid camera at the commit point without producing a record', async () => {

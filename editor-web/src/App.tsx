@@ -64,8 +64,8 @@ import { PreviewStateStore, type PreviewState } from "@/lib/preview-state";
 import { modelRevisionRequest, requestModelRevision, type RevisionLoadResult } from "@/lib/model-revision-transport";
 import { checkRecordRevision } from "@/lib/inspection-record";
 import {
-  InspectionImportCoordinator, anchorsStillResolve, annotationRecordOf, commitInspectionRestore,
-  isSameImportBinding, performInspectionImport, performInspectionSave,
+  InspectionImportCoordinator, anchorsStillResolve, annotationMappingProblems, commitInspectionRestore,
+  incompleteInstanceMappings, isSameImportBinding, performInspectionImport, performInspectionSave,
   resolveAnnotationRecords, type AnchorProblem, type AnchorSource, type ImportOutcome,
   type SaveOutcome,
 } from "@/lib/inspection-session";
@@ -86,6 +86,7 @@ import { cn } from "@/lib/utils";
 import { Boxes, Cable, Play, Square } from "lucide-react";
 import { Viewport, type PickResult, type SelectionMode } from "@/scene/Viewport";
 import type { SceneView } from "@/scene/scene-view";
+import { localCadPointToWorld } from "@/scene/explode-pose";
 import { t, useI18n } from "@/i18n";
 
 /** The pick intents and their keys: 1 vertex, 2 edge, 3 face, 4 solid (Plasticity's order), 5 component, 6 sketch. */
@@ -112,6 +113,9 @@ function anchorSourceOf(view: SceneView | null): AnchorSource {
 }
 
 function anchorProblemLine(problem: AnchorProblem): string {
+  if (problem.problem === "binding") {
+    return t("Annotation {{id}}: it has not been verified against the current model and cannot be saved as a new version.", { id: problem.id });
+  }
   return problem.problem === "occurrence"
     ? t("Annotation {{id}}: occurrence {{value}} cannot be located in the current model.", { id: problem.id, value: problem.value })
     : t("Annotation {{id}}: node {{value}} cannot be located in the current model.", { id: problem.id, value: problem.value });
@@ -161,6 +165,8 @@ function notReadyMessage(reason: string, detail?: string): string {
       return t("The model binding is not ready. Wait until the model is bound, then retry.");
     case "viewport":
       return t("The viewport has not applied the current model yet. Wait for it to load, then retry.");
+    case "mapping":
+      return t("The model's instance mapping is incomplete. Wait for the model to reload, then retry.");
     case "stale_model":
       return t("Model parameters or binding changed while verifying. Wait for the model to settle, then retry.");
     case "not_ready":
@@ -201,7 +207,9 @@ function importOutcomeMessage(outcome: Exclude<ImportOutcome, { kind: "imported"
         text: `${t("Some annotation anchors cannot be located in the current model; nothing was imported:")}\n${formatAnchorProblems(outcome.problems)}`,
       };
     case "stale-before-commit":
-      return { kind: "error", text: t("The model or binding changed during import. Nothing was imported; retry when the model is ready.") };
+      return outcome.reason === "invalidated"
+        ? { kind: "error", text: t("The connection or model state changed during import. Nothing was imported; retry when the model is ready.") }
+        : { kind: "error", text: t("The model or binding changed during import. Nothing was imported; retry when the model is ready.") };
     case "commit-failed":
       return outcome.rolledBack
         ? { kind: "error", text: t("Import failed: {{message}}. The previous view was restored.", { message: outcome.message }) }
@@ -229,7 +237,9 @@ function saveOutcomeMessage(outcome: Exclude<SaveOutcome, { kind: "saved" }>): R
       return { kind: "error", text: `${t("The inspection record could not be built:")}\n${lines.join("\n")}` };
     }
     case "stale":
-      return { kind: "error", text: t("The model or binding changed while saving. Nothing was saved; retry when the model is ready.") };
+      return outcome.reason === "invalidated"
+        ? { kind: "error", text: t("The connection or model state changed during saving. Nothing was saved; retry when the model is ready.") }
+        : { kind: "error", text: t("The model or binding changed while saving. Nothing was saved; retry when the model is ready.") };
   }
 }
 
@@ -1948,6 +1958,10 @@ export function App() {
     setRecordBusy(false);
     setRecordMessage(message);
   };
+  const instanceMappingReady = (): boolean => {
+    const view = viewRef.current;
+    return view !== null && incompleteInstanceMappings(view.engine.nodes, anchorSourceOf(view)).length === 0;
+  };
 
   const handleSaveRecord = async () => {
     if (recordBusyRef.current) return;
@@ -1965,6 +1979,8 @@ export function App() {
       outcome = await performInspectionSave({
         notebook: notebookPath,
         gate: () => previewState.gate(),
+        invalidationToken: () => previewState.invalidation,
+        instanceMappingReady,
         loadRevision: loadStableRevision,
         annotations: () => annotationRef.current.snapshot(),
         camera: () => {
@@ -1972,12 +1988,23 @@ export function App() {
           if (!view) throw new Error(t("The viewport is not ready."));
           return view.getCameraState();
         },
-        resolveMapping: (annotations, state) => {
-          const result = resolveAnnotationRecords(annotations.map(annotationRecordOf), anchorSourceOf(viewRef.current), {
+        resolveMapping: (annotations, state, revision) => annotationMappingProblems(
+          annotations,
+          anchorSourceOf(viewRef.current),
+          {
             bindingId: state.bindingId,
-            modelRevision: "",
-          });
-          return result.ok ? [] : result.problems;
+            gateAllowed: previewState.gate().allowed,
+            ...(revision === null
+              ? {}
+              : { revision: { status: revision.status, modelRevision: revision.modelRevision } }),
+          },
+        ),
+        anchorWorldMm: (item) => {
+          const view = viewRef.current;
+          const posed = view?.inspectionPose(item.nodeId);
+          if (!posed) return null;
+          const world = localCadPointToWorld(posed.pose, item.localCadPointMm);
+          return [world.x * 1000, world.y * 1000, world.z * 1000] as readonly [number, number, number];
         },
       });
     } catch (error) {
@@ -2013,6 +2040,8 @@ export function App() {
         importCoordinator,
         {
           gate: () => previewState.gate(),
+          invalidationToken: () => previewState.invalidation,
+          instanceMappingReady,
           loadRevision: async (state: PreviewState) => loadStableRevision(state),
           resolve: (record, state, revision) => {
             const view = viewRef.current;
@@ -2027,6 +2056,7 @@ export function App() {
             const view = viewRef.current;
             if (!view) return "viewport";
             if (view.engine.currentBindingId !== state.bindingId) return "mapping";
+            if (!instanceMappingReady()) return "mapping";
             if (!anchorsStillResolve(plan, anchorSourceOf(view))) return "mapping";
             const verdict = checkRecordRevision(plan.record, {
               status: "verified",
@@ -2036,9 +2066,22 @@ export function App() {
           },
           snapshot: () => {
             const view = viewRef.current;
+            const sectionNow = sectionRef.current;
+            const explodeNow = explodeRef.current.state;
             return {
               camera: view?.getCameraState() ?? null,
               annotations: annotationRef.current.snapshot(),
+              tools: {
+                sectionActive: sectionNow.active,
+                sectionTarget: sectionNow.targetNodeId,
+                sectionAxis: sectionNow.axis,
+                sectionFlipped: sectionNow.flipped,
+                sectionOffset: sectionNow.offsetMm,
+                sectionHideFrame: sectionNow.hideFrame,
+                measurementActive: measurementRef.current.active,
+                annotationInput: annotationRef.current.inputSnapshot(),
+                explodeTarget: explodeNow.status === "ready" ? explodeNow.target : 0,
+              },
             };
           },
           apply: (plan) => {
@@ -2073,6 +2116,21 @@ export function App() {
             const view = viewRef.current;
             annotationRef.current.replaceAll(snapshot.annotations);
             if (view && snapshot.camera) view.setCameraState(snapshot.camera);
+            // P1: restore the tool state a failed commit interrupted (only called while this operation still owns
+            // the latest transaction and binding).
+            const tools = snapshot.tools;
+            if (tools.explodeTarget > 0) explodeRef.current.restoreInstant(tools.explodeTarget);
+            const sectionNow = sectionRef.current;
+            if (tools.sectionActive && tools.sectionTarget && !sectionNow.active) {
+              sectionNow.toggle();
+              if (tools.sectionTarget) sectionNow.selectTarget(tools.sectionTarget);
+              if (tools.sectionAxis !== "z") sectionNow.selectAxis(tools.sectionAxis);
+              if (tools.sectionFlipped) sectionNow.toggleFlip();
+              sectionNow.commitOffset(tools.sectionOffset);
+              if (tools.sectionHideFrame) sectionNow.setHideFrame(true);
+            }
+            annotationRef.current.restoreInput(tools.annotationInput);
+            if (tools.measurementActive && !measurementRef.current.active) measurementRef.current.start();
             view?.engine.requestFrame();
           },
         },

@@ -10,7 +10,7 @@
  * camera and the whole annotation list once, and request one presented frame.
  */
 
-import type { AnnotationItem, AnnotationVec3Mm } from '../scene/annotation-layer';
+import { resolveAnnotationBinding, type AnnotationItem, type AnnotationVec3Mm } from '../scene/annotation-layer';
 import type { CameraState } from '../scene/renderer';
 import type { InspectionGate, PreviewState } from './preview-state';
 import type { RevisionLoadResult, ModelRevisionAnswer } from './model-revision-transport';
@@ -125,10 +125,36 @@ export type AnchorSource = {
   nodeOccurrence(nodeId: string): OccurrenceInfo | null;
 };
 
+/** Model nodes that have no complete, unique occurrence mapping on the current binding. */
+export function incompleteInstanceMappings(
+  nodes: readonly { readonly node_id: string }[],
+  source: AnchorSource,
+): readonly string[] {
+  const seen = new Set<string>();
+  const missing: string[] = [];
+  for (const node of nodes) {
+    const occurrence = source.nodeOccurrence(node.node_id);
+    if (!occurrence || occurrence.occurrenceKey.length === 0) {
+      missing.push(node.node_id);
+      continue;
+    }
+    if (seen.has(occurrence.occurrenceKey)) {
+      missing.push(node.node_id);
+      continue;
+    }
+    if (source.nodeIdForOccurrence(occurrence.occurrenceKey) !== node.node_id) {
+      missing.push(node.node_id);
+      continue;
+    }
+    seen.add(occurrence.occurrenceKey);
+  }
+  return Object.freeze(missing);
+}
+
 export type AnchorProblem = {
   readonly index: number;
   readonly id: string;
-  readonly problem: 'occurrence' | 'node';
+  readonly problem: 'occurrence' | 'node' | 'binding';
   readonly value: string;
 };
 
@@ -201,6 +227,51 @@ export function resolveAnnotationRecords(
   return problems.length > 0 ? { ok: false, problems } : { ok: true, items };
 }
 
+export type AnnotationMappingContext = {
+  readonly bindingId: string | null;
+  readonly gateAllowed: boolean;
+  readonly revision?: { readonly status: 'verified' | 'unverifiable'; readonly modelRevision: string | null } | null;
+};
+
+/** Save-side mapping check: every note must resolve on the live instance map and be current or safely restored for
+ * the current binding/revision.  An old note left "pending model check" (e.g. geometry changed 2→1 mm) is refused
+ * instead of being re-stamped with the new version. */
+export function annotationMappingProblems(
+  items: readonly AnnotationItem[],
+  source: AnchorSource,
+  context: AnnotationMappingContext,
+): readonly AnchorProblem[] {
+  const problems: AnchorProblem[] = [];
+  items.forEach((item, index) => {
+    const nodeId = source.nodeIdForOccurrence(item.occurrenceKey);
+    const occurrence = nodeId === null ? null : source.nodeOccurrence(nodeId);
+    if (nodeId === null || occurrence === null || occurrence.occurrenceKey !== item.occurrenceKey) {
+      problems.push({ index, id: item.id, problem: 'occurrence', value: item.occurrenceKey });
+      return;
+    }
+    if (context.bindingId === null || item.bindingId === undefined || item.bindingId === null) {
+      problems.push({ index, id: item.id, problem: 'binding', value: item.bindingId ?? 'none' });
+      return;
+    }
+    const resolution = resolveAnnotationBinding(item, {
+      bindingId: context.bindingId,
+      gateAllowed: context.gateAllowed,
+      revision: context.revision ?? null,
+      nodeOccurrence: (id) => {
+        const found = source.nodeOccurrence(id);
+        return found && found.definitionBindingKey !== undefined
+          ? { occurrenceKey: found.occurrenceKey, definitionBindingKey: found.definitionBindingKey }
+          : null;
+      },
+      nodeIdForOccurrence: (key) => source.nodeIdForOccurrence(key),
+    });
+    if (resolution.status !== 'current' && resolution.status !== 'restored') {
+      problems.push({ index, id: item.id, problem: 'binding', value: item.bindingId });
+    }
+  });
+  return Object.freeze(problems);
+}
+
 // -- import transaction ------------------------------------------------------------------------
 
 export type ImportOwner = {
@@ -265,6 +336,10 @@ export type ImportOutcome =
 export type ImportHooks<Snapshot> = {
   /** Current publish gate. */
   gate(): InspectionGate;
+  /** Monotonic invalidation token from PreviewStateStore; changing across an await invalidates this operation. */
+  invalidationToken?(): number | string | null;
+  /** Whether every live model node has a complete unique occurrence mapping on *state*'s binding. */
+  instanceMappingReady?(state: PreviewState): boolean;
   /** Read or validate the file; receives the operation's owner so the page can abort an older read. */
   readText?: (owner: ImportOwner) => Promise<string> | string;
   /** Parse JSON text (defaults to `parseInspectionRecordJson`, for tests/alternate editors). */
@@ -295,9 +370,15 @@ export async function performInspectionImport<Snapshot>(
 ): Promise<ImportOutcome> {
   const initialGate = hooks.gate();
   const initialKey = bindingKeyOfGate(initialGate);
+  const initialToken = hooks.invalidationToken?.() ?? null;
+  const tokenStillValid = () => hooks.invalidationToken === undefined
+    || Object.is(hooks.invalidationToken(), initialToken);
   const owner = coordinator.begin(initialKey ?? '');
   if (!initialGate.allowed) {
     return { kind: 'not-ready', owner, reason: initialGate.reason };
+  }
+  if (hooks.instanceMappingReady && !hooks.instanceMappingReady(initialGate.state)) {
+    return { kind: 'not-ready', owner, reason: 'mapping' };
   }
 
   let text: string;
@@ -314,6 +395,7 @@ export async function performInspectionImport<Snapshot>(
 
   // A newer file read may have started while this one was loading.
   if (!coordinator.isLatest(owner)) return { kind: 'superseded', owner };
+  if (!tokenStillValid()) return { kind: 'stale-before-commit', owner, reason: 'invalidated' };
   const afterRead = hooks.gate();
   if (!coordinator.isCurrent(owner, bindingKeyOfGate(afterRead))) {
     return { kind: 'stale-before-commit', owner, reason: 'binding' };
@@ -329,9 +411,13 @@ export async function performInspectionImport<Snapshot>(
     loaded = { ok: false, code: 'transport_error', message: errorMessage(error), status: 0 };
   }
   if (!coordinator.isLatest(owner)) return { kind: 'superseded', owner };
+  if (!tokenStillValid()) return { kind: 'stale-before-commit', owner, reason: 'invalidated' };
   const afterRevisionGate = hooks.gate();
   if (!coordinator.isCurrent(owner, bindingKeyOfGate(afterRevisionGate))) {
     return { kind: 'stale-before-commit', owner, reason: 'binding' };
+  }
+  if (afterRevisionGate.allowed && hooks.instanceMappingReady && !hooks.instanceMappingReady(afterRevisionGate.state)) {
+    return { kind: 'stale-before-commit', owner, reason: 'mapping' };
   }
   if (!loaded.ok) {
     if (loaded.code === 'stale_model' || loaded.code === 'not_ready') {
@@ -385,6 +471,7 @@ export async function performInspectionImport<Snapshot>(
   // Recheck before touching the viewport: newer import, rebind/invalidation, gate close or changed mapping all exit
   // before stopping an animation or cleaning a tool.
   if (!coordinator.isLatest(owner)) return { kind: 'superseded', owner };
+  if (!tokenStillValid()) return { kind: 'stale-before-commit', owner, reason: 'invalidated' };
   const preGate = hooks.gate();
   const preKey = bindingKeyOfGate(preGate);
   if (!preGate.allowed) return { kind: 'stale-before-commit', owner, reason: preGate.reason };
@@ -393,6 +480,7 @@ export async function performInspectionImport<Snapshot>(
   if (recheck !== null) return { kind: 'stale-before-commit', owner, reason: recheck };
 
   // One last owner check immediately before the synchronous commit.
+  if (!tokenStillValid()) return { kind: 'stale-before-commit', owner, reason: 'invalidated' };
   if (!coordinator.isCurrent(owner, bindingKeyOfGate(hooks.gate()))) {
     return { kind: 'stale-before-commit', owner, reason: 'binding' };
   }
@@ -440,13 +528,23 @@ export type SaveOutcome =
 export type SaveHooks = {
   notebook: string;
   gate(): InspectionGate;
+  /** Monotonic invalidation token; a change while the revision request is in flight cancels the save. */
+  invalidationToken?(): number | string | null;
+  /** Whether every live model node has a complete unique occurrence mapping on *state*'s binding. */
+  instanceMappingReady?(state: PreviewState): boolean;
   loadRevision(state: PreviewState): Promise<RevisionLoadResult>;
   /** The current annotation list (all notes, including clipped/occluded ones). */
   annotations(): readonly AnnotationItem[];
   /** The current viewport camera. */
   camera(): CameraState;
-  /** Check that every current annotation resolves on the live model. */
-  resolveMapping(annotations: readonly AnnotationItem[], state: PreviewState, revision: ModelRevisionAnswer): readonly AnchorProblem[];
+  /** Check that every current annotation resolves on the live model and belongs to the current model/binding. */
+  resolveMapping(
+    annotations: readonly AnnotationItem[],
+    state: PreviewState,
+    revision: ModelRevisionAnswer | null,
+  ): readonly AnchorProblem[];
+  /** Current displayed world anchor (CAD mm) for an annotation, so a re-save after reset does not keep a stale point. */
+  anchorWorldMm?(item: AnnotationItem, state: PreviewState): readonly [number, number, number] | null;
 };
 
 /**
@@ -457,11 +555,15 @@ export async function performInspectionSave(hooks: SaveHooks): Promise<SaveOutco
   const initialGate = hooks.gate();
   if (!initialGate.allowed) return { kind: 'not-ready', reason: initialGate.reason };
   const initialKey = previewBindingKey(initialGate.state);
+  const initialToken = hooks.invalidationToken?.() ?? null;
+  const tokenStillValid = () => hooks.invalidationToken === undefined
+    || Object.is(hooks.invalidationToken(), initialToken);
+  if (hooks.instanceMappingReady && !hooks.instanceMappingReady(initialGate.state)) {
+    return { kind: 'not-ready', reason: 'mapping' };
+  }
 
   const before = hooks.annotations();
-  const mappingBefore = hooks.resolveMapping(before, initialGate.state, {
-    status: 'verified', modelRevision: '', problems: [], wire: null,
-  });
+  const mappingBefore = hooks.resolveMapping(before, initialGate.state, null);
   if (mappingBefore.length > 0) return { kind: 'mapping-incomplete', problems: mappingBefore };
 
   let loaded: RevisionLoadResult;
@@ -470,9 +572,13 @@ export async function performInspectionSave(hooks: SaveHooks): Promise<SaveOutco
   } catch (error) {
     loaded = { ok: false, code: 'transport_error', message: errorMessage(error), status: 0 };
   }
+  if (!tokenStillValid()) return { kind: 'stale', reason: 'invalidated' };
   const afterGate = hooks.gate();
   if (!afterGate.allowed) return { kind: 'stale', reason: afterGate.reason };
   if (previewBindingKey(afterGate.state) !== initialKey) return { kind: 'stale', reason: 'binding' };
+  if (hooks.instanceMappingReady && !hooks.instanceMappingReady(afterGate.state)) {
+    return { kind: 'stale', reason: 'mapping' };
+  }
   if (!loaded.ok) {
     if (loaded.code === 'stale_model' || loaded.code === 'not_ready') {
       return { kind: 'not-ready', reason: loaded.code, message: loaded.message };
@@ -490,13 +596,22 @@ export async function performInspectionSave(hooks: SaveHooks): Promise<SaveOutco
   const annotations = hooks.annotations();
   const mapping = hooks.resolveMapping(annotations, afterGate.state, revision);
   if (mapping.length > 0) return { kind: 'mapping-incomplete', problems: mapping };
+  // The saved world point is the displayed pose at this save, not the pose from when an imported note was created.
+  const savedAnnotations = hooks.anchorWorldMm
+    ? annotations.map((item) => {
+        const world = hooks.anchorWorldMm!(item, afterGate.state);
+        return world === null || !world.every(Number.isFinite)
+          ? item
+          : Object.freeze({ ...item, anchor_world_mm_at_save: Object.freeze([world[0], world[1], world[2]] as const) });
+      })
+    : annotations;
   const camera = hooks.camera();
   const built = buildInspectionRecord({
     notebook: hooks.notebook,
     modelRevision: revision.modelRevision,
     bindingId: afterGate.state.bindingId,
     camera: cameraRecordOf(camera),
-    annotations,
+    annotations: savedAnnotations,
   });
   if (!built.ok) return { kind: 'invalid-record', errors: built.errors };
   return { kind: 'saved', record: built.value, json: inspectionRecordJson(built.value) };

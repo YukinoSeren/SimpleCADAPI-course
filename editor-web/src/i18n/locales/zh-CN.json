@@ -1411,5 +1411,9 @@
   "Saved {{count}} annotations to the inspection record JSON.": "已保存 {{count}} 条批注到检查记录 JSON。",
   "Could not import the inspection record: {{message}}": "无法导入检查记录：{{message}}",
   "Imported {{count}} annotations and restored the saved camera.": "已导入 {{count}} 条批注并恢复保存的相机。",
-  "Verifying the model revision…": "正在验证模型版本…"
+  "Verifying the model revision…": "正在验证模型版本…",
+  "The connection or model state changed during import. Nothing was imported; retry when the model is ready.": "导入期间连接或模型状态发生变化，本次未导入任何内容，请等待模型就绪后重试。",
+  "The connection or model state changed during saving. Nothing was saved; retry when the model is ready.": "保存期间连接或模型状态发生变化，本次未保存，请等待模型就绪后重试。",
+  "The model's instance mapping is incomplete. Wait for the model to reload, then retry.": "模型实例映射尚未完整就绪，请等待模型重新加载后重试。",
+  "Annotation {{id}}: it has not been verified against the current model and cannot be saved as a new version.": "批注 {{id}} 尚未通过当前模型核对，不能保存为新版本。"
 }

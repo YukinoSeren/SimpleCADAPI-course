@@ -277,13 +277,25 @@ function validateCamera(value: unknown, issues: Issues): InspectionRecordCamera 
     if (!(Number.isFinite(distanceSquared) && distanceSquared > 0)) {
       add(issues, 'invalid-value', 'camera.position', 'camera.position and camera.target must be a finite, non-zero distance apart');
     } else if (up) {
-      // CameraRig.set normalizes up and calls lookAt; a zero cross product makes that view matrix singular/NaN.
-      const cx = up[1] * dz - up[2] * dy;
-      const cy = up[2] * dx - up[0] * dz;
-      const cz = up[0] * dy - up[1] * dx;
-      const cross = cx * cx + cy * cy + cz * cz;
-      if (!(Number.isFinite(cross) && cross > 0)) {
-        add(issues, 'invalid-value', 'camera.up', 'camera.up must not be collinear with the view direction');
+      // CameraRig.set normalizes up and calls lookAt.  Compare normalized directions: a raw cross product of parallel
+      // vectors such as [0.02, 0.05, 0.03] / [2, 5, 3] leaves a floating-point residue and must still be refused.
+      const dxn = dx / Math.sqrt(distanceSquared);
+      const dyn = dy / Math.sqrt(distanceSquared);
+      const dzn = dz / Math.sqrt(distanceSquared);
+      const upLength = Math.hypot(up[0], up[1], up[2]);
+      if (!(Number.isFinite(upLength) && upLength > 0)) {
+        add(issues, 'invalid-value', 'camera.up', 'camera.up must be a finite non-zero direction');
+      } else {
+        const ux = up[0] / upLength;
+        const uy = up[1] / upLength;
+        const uz = up[2] / upLength;
+        const cx = dyn * uz - dzn * uy;
+        const cy = dzn * ux - dxn * uz;
+        const cz = dxn * uy - dyn * ux;
+        const sine = Math.hypot(cx, cy, cz);
+        if (!(Number.isFinite(sine) && sine > 1e-6)) {
+          add(issues, 'invalid-value', 'camera.up', 'camera.up must not be collinear with the view direction');
+        }
       }
     }
   }
