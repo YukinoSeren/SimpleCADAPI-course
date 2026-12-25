@@ -189,19 +189,21 @@ describe('record serialisation', () => {
     if (!built.ok) expect(built.errors).toEqual(expect.arrayContaining([expect.objectContaining({ path: 'camera.up', code: 'invalid-value' })]));
   });
 
-  it('rejects a subnormal FOV whose projection/inverse matrices are not finite', () => {
+  it.each([1e-320, 6e-153, 1e-40])('rejects a FOV whose projection/inverse are not Float32-finite or invertible (%s)', (fovDeg) => {
     for (const projection of ['perspective', 'orthographic'] as const) {
-      const built = buildInspectionRecord({
-        notebook: 'pair.py',
-        modelRevision: SHA_A,
-        camera: { ...cameraRecordOf(CAMERA), fov_deg: 1e-320, projection },
-        annotations: [],
-      });
-      expect(built.ok).toBe(false);
-      if (!built.ok) {
-        expect(built.errors).toEqual(expect.arrayContaining([
-          expect.objectContaining({ path: 'camera.fov_deg', code: 'invalid-value' }),
-        ]));
+      for (const dimensions of [{ width: 1113, height: 857 }, { width: 1920, height: 720 }]) {
+        const built = buildInspectionRecord({
+          notebook: 'pair.py',
+          modelRevision: SHA_A,
+          camera: { ...cameraRecordOf(CAMERA), ...dimensions, fov_deg: fovDeg, projection },
+          annotations: [],
+        });
+        expect(built.ok, `${projection} ${dimensions.width}x${dimensions.height}`).toBe(false);
+        if (!built.ok) {
+          expect(built.errors).toEqual(expect.arrayContaining([
+            expect.objectContaining({ path: 'camera.fov_deg', code: 'invalid-value' }),
+          ]));
+        }
       }
     }
   });
@@ -447,6 +449,21 @@ describe('import transaction', () => {
     );
     expect(legacyOutcome).toMatchObject({ kind: 'rejected-version', verdict: { verdict: 'legacy-signature' } });
     expect(legacy.apply).not.toHaveBeenCalled();
+  });
+
+  it('rejects a camera whose projection is only unusable in the actual receiving viewport', async () => {
+    const coordinator = new InspectionImportCoordinator();
+    const base = recordOf();
+    const camera = { ...base.camera, fov_deg: 5e-37, width: 800, height: 600 };
+    const { hooks, apply, snapshot, rollback } = importHooks({
+      parse: () => ({ ok: true, value: { ...base, camera } }),
+      viewportSize: () => ({ width: 1, height: 1000 }),
+    });
+    const outcome = await performInspectionImport('{}', coordinator, hooks);
+    expect(outcome).toMatchObject({ kind: 'invalid-record', errors: [{ path: 'camera.fov_deg' }] });
+    expect(apply).not.toHaveBeenCalled();
+    expect(snapshot).not.toHaveBeenCalled();
+    expect(rollback).not.toHaveBeenCalled();
   });
 
   it('lists all invalid anchors in order and applies none of them', async () => {

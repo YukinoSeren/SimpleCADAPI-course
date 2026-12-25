@@ -135,13 +135,19 @@ export function cameraProjectionUsable(state: UsableCameraInput): boolean {
     });
     camera.updateMatrixWorld(true);
     camera.updateProjectionMatrix();
+    // The renderer uploads matrices as Float32: an element that is finite in double but overflows to Infinity (or
+    // underflows to zero where it must be non-zero) in Float32 produces a blank viewport or non-finite SVG maths.
+    const finiteInRenderPrecision = (matrix: THREE.Matrix4): boolean => matrix.elements.every(
+      (value) => Number.isFinite(value) && Number.isFinite(Math.fround(value)),
+    );
     const matrices = [camera.matrixWorld, camera.matrixWorldInverse, camera.projectionMatrix, camera.projectionMatrixInverse];
-    if (!matrices.every((matrix) => matrix.elements.every(Number.isFinite))) return false;
+    if (!matrices.every(finiteInRenderPrecision)) return false;
     const inverse = new THREE.Matrix4().copy(camera.projectionMatrix).invert();
-    if (!inverse.elements.every(Number.isFinite)) return false;
+    if (!finiteInRenderPrecision(inverse)) return false;
     const product = new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix, inverse);
     const identity = new THREE.Matrix4();
-    return product.elements.every((value, index) => Number.isFinite(value) && Math.abs(value - identity.elements[index]) <= 1e-6);
+    if (!finiteInRenderPrecision(product)) return false;
+    return product.elements.every((value, index) => Math.abs(value - identity.elements[index]) <= 1e-6);
   } catch {
     return false;
   }

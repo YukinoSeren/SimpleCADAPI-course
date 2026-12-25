@@ -217,6 +217,41 @@ class ModelRevisionRouteTest(ServerCase):
         # No summary is ever issued for the later disk source B.
         self.assertFalse(reply.json().get("ok"))
 
+    def test_a_downstream_readonly_cell_does_not_replace_the_run_start_inputs(self) -> None:
+        import hashlib
+
+        path = self.workspace / "pair.py"
+        source_a = PAIR_NOTEBOOK + "\n# label A\n"
+        source_b = PAIR_NOTEBOOK + "\n# label B\n"
+        path.write_text(source_a, encoding="utf-8")
+        digest_a = hashlib.sha256(path.read_bytes()).hexdigest()
+        self.kernel = FakeKernel(self.client)
+        self.kernel.binds = True
+        self.kernel.scene = pair_scene()
+        self.open("pair.py")
+        # The model cell starts and captures A; the downstream read-only cell starts after the disk changed to B.
+        self.state.cell_status("model-cell", "running")
+        path.write_text(source_b, encoding="utf-8")
+        digest_b = hashlib.sha256(path.read_bytes()).hexdigest()
+        self.state.cell_status("readonly-downstream", "running")
+        pair_file = next(entry for entry in self.state._run_inputs["files"] if entry[0] == "pair.py")
+        self.assertEqual(pair_file[2], digest_a)
+        self.settle()
+        state = self.state.publish.current.to_wire()
+        self.assertEqual(state["binding_status"], "ready", state)
+        signing = self.state.take_published_signing(state["binding_id"])
+        self.assertIsNotNone(signing)
+        self.assertTrue(signing.done.wait(5))
+        reply = self.client.post("/api/model/revision", json=self.request_body(state))
+        self.assertEqual(reply.status_code, 409, reply.text)
+        self.assertEqual(reply.json()["error_code"], "stale_model")
+        self.assertIn("inputs changed", reply.json()["message"])
+        # A finished batch releases the latch; the next run's first cell captures the then-current disk inputs.
+        self.state.run_ended()
+        self.state.cell_status("next-run", "running")
+        pair_file = next(entry for entry in self.state._run_inputs["files"] if entry[0] == "pair.py")
+        self.assertEqual(pair_file[2], digest_b)
+
     def test_an_explicitly_saved_default_parameter_is_preserved_in_the_frozen_snapshot(self) -> None:
         from simplecadapi.runtime.config import read_notebook_config
         from simplecadapi.runtime.params import write_saved_params

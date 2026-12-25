@@ -342,6 +342,8 @@ export type ImportHooks<Snapshot> = {
   invalidationToken?(): number | string | null;
   /** Whether every live model node has a complete unique occurrence mapping on *state*'s binding. */
   instanceMappingReady?(state: PreviewState): boolean;
+  /** The actual viewport receiving the restored camera (CSS pixels); validation uses this aspect, not file size. */
+  viewportSize?(): { readonly width: number; readonly height: number } | null;
   /** Read or validate the file; receives the operation's owner so the page can abort an older read. */
   readText?: (owner: ImportOwner) => Promise<string> | string;
   /** Parse JSON text (defaults to `parseInspectionRecordJson`, for tests/alternate editors). */
@@ -362,6 +364,18 @@ export type ImportHooks<Snapshot> = {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function cameraUsableForViewport(
+  camera: InspectionRecord['camera'],
+  viewport: { readonly width: number; readonly height: number } | null,
+): boolean {
+  if (!cameraProjectionUsable(camera)) return false;
+  if (viewport === null) return true;
+  const width = Math.max(1, Math.round(viewport.width));
+  const height = Math.max(1, Math.round(viewport.height));
+  if (width === camera.width && height === camera.height) return true;
+  return cameraProjectionUsable({ ...camera, width, height });
 }
 
 /** Run one import through validation, pre-commit rechecks and one synchronous commit. */
@@ -405,6 +419,17 @@ export async function performInspectionImport<Snapshot>(
 
   const parsed = (hooks.parse ?? parseInspectionRecordJson)(text);
   if (!parsed.ok) return { kind: 'invalid-record', owner, errors: parsed.errors };
+  if (!cameraUsableForViewport(parsed.value.camera, hooks.viewportSize?.() ?? null)) {
+    return {
+      kind: 'invalid-record',
+      owner,
+      errors: [{
+        code: 'invalid-value',
+        path: 'camera.fov_deg',
+        message: 'camera projection matrix and its inverse must be usable in the actual viewport',
+      }],
+    };
+  }
 
   let loaded: RevisionLoadResult;
   try {
@@ -481,15 +506,16 @@ export async function performInspectionImport<Snapshot>(
   const recheck = hooks.recheck(plan, preGate.state, revision, owner);
   if (recheck !== null) return { kind: 'stale-before-commit', owner, reason: recheck };
 
-  // The candidate projection must stay usable right up to the commit (finite, invertible view/projection matrices).
-  if (!cameraProjectionUsable(parsed.value.camera)) {
+  // The candidate projection must stay usable in the actual receiving viewport right up to the commit (finite,
+  // invertible matrices at renderer precision); re-read the viewport in case it was resized while preparing.
+  if (!cameraUsableForViewport(parsed.value.camera, hooks.viewportSize?.() ?? null)) {
     return {
       kind: 'invalid-record',
       owner,
       errors: [{
         code: 'invalid-value',
         path: 'camera.fov_deg',
-        message: 'camera projection matrix and its inverse must be finite and invertible',
+        message: 'camera projection matrix and its inverse must be usable in the actual viewport',
       }],
     };
   }

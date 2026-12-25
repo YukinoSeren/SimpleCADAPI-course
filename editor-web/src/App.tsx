@@ -1962,6 +1962,13 @@ export function App() {
     const view = viewRef.current;
     return view !== null && incompleteInstanceMappings(view.engine.nodes, anchorSourceOf(view)).length === 0;
   };
+  const viewportSize = (): { width: number; height: number } | null => {
+    const view = viewRef.current;
+    if (!view) return null;
+    const rect = view.engine.domElement.getBoundingClientRect();
+    if (!(rect.width > 0) || !(rect.height > 0)) return null;
+    return { width: Math.max(1, Math.round(rect.width)), height: Math.max(1, Math.round(rect.height)) };
+  };
 
   const handleSaveRecord = async () => {
     if (recordBusyRef.current) return;
@@ -2043,6 +2050,7 @@ export function App() {
           gate: () => previewState.gate(),
           invalidationToken: () => previewState.invalidation,
           instanceMappingReady,
+          viewportSize,
           loadRevision: async (state: PreviewState) => loadStableRevision(state),
           resolve: (record, state, revision) => {
             const view = viewRef.current;

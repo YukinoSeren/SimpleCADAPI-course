@@ -316,6 +316,7 @@ class WorkspaceState:
         # Source/input identity captured at the start of the actual kernel cell run (before any disk edits made
         # while a cell is still running).  Used with the binding to prove the revision belongs to the same run.
         self._run_inputs: dict[str, Any] | None = None
+        self._run_capture_active = False
         self._run_inputs_lock = threading.Lock()
         self._stopped = False
         self._selection_code: str | None = None
@@ -405,6 +406,7 @@ class WorkspaceState:
             self.emit_state(composite)
             with self._run_inputs_lock:
                 self._run_inputs = None
+                self._run_capture_active = False
             self._drop_kernel()
         return True
 
@@ -453,6 +455,7 @@ class WorkspaceState:
             server_port=self.port,
             on_run_complete=lambda: self._superseded(generation) or self.schedule_settle(),
             on_cell_status=lambda cell_id, status: self._superseded(generation) or self.cell_status(cell_id, status),
+            on_run_end=lambda: self._superseded(generation) or self.run_ended(),
         )
         with self.lock:
             if self._superseded(generation):
@@ -461,7 +464,8 @@ class WorkspaceState:
         # The notebook file and saved params as they are when the kernel begins running its cells.
         with self._run_inputs_lock:
             self._run_inputs = None
-        self.capture_run_inputs()
+            self._run_capture_active = False
+        self.capture_run_inputs(force=True)
         try:
             kernel.start()
             with self.lock:
@@ -1023,7 +1027,7 @@ class WorkspaceState:
 
     def _rerun_changed(self, kernel: MarimoKernel, changed: list[str]) -> None:
         self._begin_run()
-        self.capture_run_inputs()
+        self.capture_run_inputs(force=True)
         kernel.run_until_settled(changed)
         self.schedule_settle()
 
@@ -1077,20 +1081,22 @@ class WorkspaceState:
                     continue
                 own_names = self._own_module_names()
                 _mtimes, _own, own_inputs = self._watched_files()
-                self.capture_run_inputs()
                 if any(file in paths for file in own_names.values()):
                     shown = ", ".join(Path(path).name for path in sorted(paths))
                     self.hub.broadcast({"type": "status", "working": f"reloading {shown}…"})
+                    self.capture_run_inputs(force=True)
                     kernel.reload_modules(list(own_names))
                     kernel.wait_idle(300)
                 elif any(file in paths for file in own_inputs):
                     shown = ", ".join(Path(path).name for path in sorted(paths & own_inputs))
                     self.hub.broadcast({"type": "status", "working": f"{shown} changed: rerunning…"})
+                    self.capture_run_inputs(force=True)
                     kernel.run_until_settled([cell["id"] for cell in self.cells])
                 else:
                     uses = [cell["id"] for cell in self.cells if "use(" in cell["code"]]
                     if not uses:
                         continue
+                    self.capture_run_inputs(force=True)
                     kernel.run_until_settled(uses)
                 self._begin_run()
                 self.schedule_settle()
@@ -1288,8 +1294,16 @@ class WorkspaceState:
         problems = tuple(problem.to_wire() for problem in manifest.problems)
         return files, problems
 
-    def capture_run_inputs(self) -> None:
-        """Record the source manifest and saved parameter file at the start of a kernel cell run."""
+    def capture_run_inputs(self, *, force: bool = False) -> None:
+        """Record the source manifest and saved parameter file at the start of a cell-run batch.
+
+        Only the first cell of a run batch captures (or a server-triggered run start with *force*); downstream
+        read-only cells then cannot replace the evidence of the cells that actually built the model.
+        """
+        with self._run_inputs_lock:
+            if not force and self._run_capture_active:
+                return
+            self._run_capture_active = True
         notebook = self.notebook
         if notebook is None:
             with self._run_inputs_lock:
@@ -1313,6 +1327,11 @@ class WorkspaceState:
                 "manifest_problems": problems,
                 "saved_params": saved,
             }
+
+    def run_ended(self) -> None:
+        """A batch of kernel cell runs ended; the next first cell starts a new input snapshot."""
+        with self._run_inputs_lock:
+            self._run_capture_active = False
 
     @staticmethod
     def _effective_matches_saved(
@@ -2400,7 +2419,7 @@ class WorkspaceState:
                 cells.append(spec.cell)
         write_saved_params(config, saved)
         self.emit_params()
-        self.capture_run_inputs()
+        self.capture_run_inputs(force=True)
         kernel.run_until_settled(cells)
         self.schedule_settle()
 
@@ -2432,7 +2451,7 @@ class WorkspaceState:
             saved.pop(name, None)
         write_saved_params(config, saved)
         if revert:
-            self.capture_run_inputs()
+            self.capture_run_inputs(force=True)
             kernel.run_until_settled([self.specs[name].cell for name in names if name in self.specs])
         self._begin_run()
         self.schedule_settle()
