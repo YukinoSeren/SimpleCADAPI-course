@@ -9,6 +9,8 @@ import { SelectionBar } from "@/components/SelectionBar";
 import { ExplodeStepsPanel } from "@/components/ExplodeStepsPanel";
 import { AnnotationsPanel } from "@/components/AnnotationsPanel";
 import { AnnotationsOverlay } from "@/components/AnnotationsOverlay";
+import { SectionHandle } from "@/components/SectionHandle";
+import { SectionPanel, useSectionTool } from "@/components/SectionPanel";
 import { MeasurePanel } from "@/components/MeasurePanel";
 import { selectionAnchorMm } from "@/lib/selection-anchor";
 import { SketchScene } from "@/components/SketchScene";
@@ -1754,6 +1756,17 @@ export function App() {
   const explode = useExplodeSteps(viewRef, previewState, sceneVersion, otherToolActive || placingHole || mode !== "code");
   // annotations share M-04's InspectionSwitch: measurement and annotating switch through the same activation slot
   const annotation = useAnnotations(viewRef, previewState, currentPath ?? "", sceneVersion, tools);
+  const section = useSectionTool(viewRef, {
+    enabled: mode === "code",
+    sceneVersion,
+    notebookPath: currentPath,
+    preferredNodeId: selection[0]?.nodeId ?? null,
+    otherClickToolActive: measurement.active || annotation.active,
+  });
+  useEffect(() => {
+    if (!section.active) return;
+    return tools.registerSection(section.registration);
+  }, [tools, section.active, section.registration]);
   const toggleMeasurement = () => {
     if (measurement.active) {
       measurement.stop?.();
@@ -1855,16 +1868,27 @@ export function App() {
                   sketching={sketching}
                 />
                 {mode === "code" && <AnnotationsOverlay viewRef={viewRef} sceneVersion={sceneVersion} />}
-                <div className="pointer-events-none absolute left-2 top-2 z-10 flex h-[calc(100%-1rem)] max-w-[calc(100%-1rem)] flex-col items-start gap-2">
-                  {/* The tool buttons sit in their own row so an opened panel below cannot push them into the top-centre
-                      selection chips (the chips and buttons are separate rows now). */}
-                  <div className="pointer-events-auto flex shrink-0 items-center gap-2">
+                <div className="pointer-events-none absolute inset-2 z-10 flex flex-col items-start gap-2 @container/inspection">
+                  {/* Leave the top row to the selection controls when the resizable viewport is narrow. */}
+                  <div className="pointer-events-auto mt-10 flex shrink-0 items-center gap-2 @min-[49rem]/inspection:mt-0">
                     <Button data-measure-toggle size="sm" className="shrink-0" variant={measurement.active ? "default" : "outline"}
                       aria-pressed={measurement.active}
                       disabled={!measurement.active && (otherToolActive || loading !== null)}
                       onClick={toggleMeasurement}>
                       {measurement.active ? t("Exit measurement") : t("Measure")}
                     </Button>
+                    {mode === "code" && (
+                      <Button
+                        size="sm"
+                        variant={section.active ? "default" : "outline"}
+                        aria-pressed={section.active}
+                        data-testid="section-toggle-btn"
+                        disabled={!section.active && (otherToolActive || loading !== null || section.targets.length === 0)}
+                        onClick={section.toggle}
+                      >
+                        {section.active ? t("Exit section") : t("Section")}
+                      </Button>
+                    )}
                     {mode === "code" && (
                       <Button size="sm" className="shrink-0" variant={annotation.active ? "default" : "outline"}
                         aria-pressed={annotation.active}
@@ -1874,14 +1898,19 @@ export function App() {
                       </Button>
                     )}
                   </div>
-                  <div className="pointer-events-none flex min-h-0 w-full flex-1 items-start gap-2">
+                  <div className="pointer-events-none flex min-h-0 w-full flex-1 flex-wrap content-start items-start gap-2 overflow-y-auto">
                     {measurement.active && (
-                      <div className="pointer-events-auto flex max-h-full min-h-0 min-w-0 flex-col items-start">
+                      <div className="pointer-events-auto flex max-h-full max-w-full flex-none flex-col items-start empty:hidden">
                         <MeasurePanel measurement={measurement} />
                       </div>
                     )}
+                    {mode === "code" && section.active && (
+                      <div className="pointer-events-auto flex max-h-full max-w-full flex-none flex-col items-start empty:hidden">
+                        <SectionPanel controller={section} />
+                      </div>
+                    )}
                     {mode === "code" && (
-                      <div className="pointer-events-auto flex max-h-full min-h-0 min-w-0 flex-col items-start">
+                      <div className="pointer-events-auto flex max-h-full max-w-full flex-none flex-col items-start empty:hidden">
                         <AnnotationsPanel
                           annotations={annotation.annotations}
                           active={annotation.active}
@@ -1904,6 +1933,25 @@ export function App() {
                     )}
                   </div>
                 </div>
+                {mode === "code" && section.active && viewRef.current && section.targetNodeId && section.bounds && section.range && section.plane && (
+                  <SectionHandle
+                    view={viewRef.current}
+                    nodeId={section.targetNodeId}
+                    axis={section.axis}
+                    flipped={section.flipped}
+                    offsetMm={section.offsetMm}
+                    plane={section.plane}
+                    bounds={section.bounds}
+                    range={section.range}
+                    hidden={section.hideFrame}
+                    cancelHandleRef={section.cancelHandleRef}
+                    onDragStateChange={section.onHandleDragStateChange}
+                    onDragMove={section.previewOffset}
+                    onDragCommit={section.commitOffset}
+                    onDragCancel={section.onHandleDragCancel}
+                    onWheelStep={section.stepOffset}
+                  />
+                )}
                 {mode === "code" && (
                   <div className="absolute bottom-3 left-1/2 z-10 max-w-[calc(100%-1rem)] -translate-x-1/2">
                     <ExplodeStepsPanel state={explode.state} notice={explode.notice} onRequest={explode.request} />
