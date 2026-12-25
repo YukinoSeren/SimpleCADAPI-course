@@ -7,6 +7,8 @@ import { Dock } from "@/components/Dock";
 import { FeatureDialog, type DialogRequest } from "@/components/FeatureDialog";
 import { SelectionBar } from "@/components/SelectionBar";
 import { ExplodeStepsPanel } from "@/components/ExplodeStepsPanel";
+import { AnnotationsPanel } from "@/components/AnnotationsPanel";
+import { AnnotationsOverlay } from "@/components/AnnotationsOverlay";
 import { SectionHandle } from "@/components/SectionHandle";
 import { SectionPanel, useSectionTool } from "@/components/SectionPanel";
 import { MeasurePanel } from "@/components/MeasurePanel";
@@ -44,6 +46,7 @@ import { addConnectorFrame, connectorFrameFromFace, setConnectorsCommand, setRef
 import { useAssemblyEditor, useConnectorDraft } from "@/lib/useAssembly";
 import { useInspectionTools } from "@/lib/useInspectionTools";
 import { useExplodeSteps } from "@/lib/useExplodeSteps";
+import { useAnnotations } from "@/lib/useAnnotations";
 import { useMeasurementSelection } from "@/lib/useMeasurementSelection";
 import { useInspectionSwitch } from "@/lib/inspection-switch";
 import { activateMeasurement } from "@/lib/measure-selection";
@@ -1751,12 +1754,14 @@ export function App() {
   // explode steps move parts on screen only; the placing, drawing and sketching tools read positions from the screen,
   // so the parts go back while one of them is in use (measurement picks entities, not positions: it keeps its routing)
   const explode = useExplodeSteps(viewRef, previewState, sceneVersion, otherToolActive || placingHole || mode !== "code");
+  // annotations share M-04's InspectionSwitch: measurement and annotating switch through the same activation slot
+  const annotation = useAnnotations(viewRef, previewState, currentPath ?? "", sceneVersion, tools);
   const section = useSectionTool(viewRef, {
     enabled: mode === "code",
     sceneVersion,
     notebookPath: currentPath,
     preferredNodeId: selection[0]?.nodeId ?? null,
-    otherClickToolActive: measurement.active,
+    otherClickToolActive: measurement.active || annotation.active,
   });
   useEffect(() => {
     if (!section.active) return;
@@ -1769,6 +1774,14 @@ export function App() {
     }
     // Unmount HolePlacer (including its canvas handlers and ghosts) before giving the click to measurement.
     activateMeasurement({ blocked: otherToolActive || loading !== null, placingHole }, () => flushSync(closeDialog), measurement.start);
+  };
+  const toggleAnnotation = () => {
+    if (annotation.active) {
+      annotation.stop?.();
+      return;
+    }
+    if (otherToolActive || loading !== null || mode !== "code") return;
+    annotation.start();
   };
 
   const viewportHighlights = useMemo(() => {
@@ -1854,18 +1867,17 @@ export function App() {
                   onSketchPick={pickSketch}
                   sketching={sketching}
                 />
-                <div className="pointer-events-none absolute left-2 top-2 z-10 flex h-[calc(100%-1rem)] max-w-[calc(100%-1rem)] items-start gap-2">
-                  <div className="pointer-events-auto flex max-h-full min-w-0 flex-col items-start">
+                {mode === "code" && <AnnotationsOverlay viewRef={viewRef} sceneVersion={sceneVersion} />}
+                <div className="pointer-events-none absolute inset-2 z-10 flex flex-col items-start gap-2 @container/inspection">
+                  {/* Leave the top row to the selection controls when the resizable viewport is narrow. */}
+                  <div className="pointer-events-auto mt-10 flex shrink-0 items-center gap-2 @min-[49rem]/inspection:mt-0">
                     <Button data-measure-toggle size="sm" className="shrink-0" variant={measurement.active ? "default" : "outline"}
                       aria-pressed={measurement.active}
                       disabled={!measurement.active && (otherToolActive || loading !== null)}
                       onClick={toggleMeasurement}>
                       {measurement.active ? t("Exit measurement") : t("Measure")}
                     </Button>
-                    {measurement.active && <MeasurePanel measurement={measurement} />}
-                  </div>
-                  {mode === "code" && (
-                    <div className="pointer-events-auto flex flex-col items-start">
+                    {mode === "code" && (
                       <Button
                         size="sm"
                         variant={section.active ? "default" : "outline"}
@@ -1876,9 +1888,50 @@ export function App() {
                       >
                         {section.active ? t("Exit section") : t("Section")}
                       </Button>
-                      {section.active && <SectionPanel controller={section} />}
-                    </div>
-                  )}
+                    )}
+                    {mode === "code" && (
+                      <Button size="sm" className="shrink-0" variant={annotation.active ? "default" : "outline"}
+                        aria-pressed={annotation.active}
+                        disabled={!annotation.active && (otherToolActive || loading !== null)}
+                        onClick={toggleAnnotation}>
+                        {annotation.active ? t("Exit annotating") : t("Annotate")}
+                      </Button>
+                    )}
+                  </div>
+                  <div className="pointer-events-none flex min-h-0 w-full flex-1 flex-wrap content-start items-start gap-2 overflow-y-auto">
+                    {measurement.active && (
+                      <div className="pointer-events-auto flex max-h-full max-w-full flex-none flex-col items-start empty:hidden">
+                        <MeasurePanel measurement={measurement} />
+                      </div>
+                    )}
+                    {mode === "code" && section.active && (
+                      <div className="pointer-events-auto flex max-h-full max-w-full flex-none flex-col items-start empty:hidden">
+                        <SectionPanel controller={section} />
+                      </div>
+                    )}
+                    {mode === "code" && (
+                      <div className="pointer-events-auto flex max-h-full max-w-full flex-none flex-col items-start empty:hidden">
+                        <AnnotationsPanel
+                          annotations={annotation.annotations}
+                          active={annotation.active}
+                          draft={annotation.draft}
+                          editing={annotation.editing}
+                          hint={annotation.hint}
+                          inputRef={annotation.inputRef}
+                          onChangeDraft={annotation.setDraftText}
+                          onSubmitDraft={annotation.submitDraft}
+                          onCancelDraft={annotation.cancelDraft}
+                          onChangeEdit={annotation.setEditText}
+                          onSubmitEdit={annotation.submitEdit}
+                          onCancelEdit={annotation.cancelEdit}
+                          onEdit={annotation.edit}
+                          onDelete={annotation.remove}
+                          onStop={() => annotation.stop?.()}
+                          statuses={annotation.statuses}
+                        />
+                      </div>
+                    )}
+                  </div>
                 </div>
                 {mode === "code" && section.active && viewRef.current && section.targetNodeId && section.bounds && section.range && section.plane && (
                   <SectionHandle

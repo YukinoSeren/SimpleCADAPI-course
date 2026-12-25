@@ -30,6 +30,10 @@ import {
 } from './section-pick';
 import type { PreviewStateStore } from '../lib/preview-state';
 import { SectionQueries } from '../lib/section-queries';
+import { AnnotationLayer, type AnnotationItem, type AnnotationSnapshot, type SurfaceHit } from './annotation-layer';
+import { isPointWithinOwnCurvedEdgeBand, snapAnchorToEntityMesh } from './annotation-snap';
+import { LOD_LEVELS } from './lod';
+import type { Vec3Mm } from './explode-pose';
 
 export type { LiveGeometryPayload, SectionClipInput, SectionClipState };
 import type { PackageFiles } from './product-package';
@@ -80,6 +84,9 @@ function vertexWorldPoint(points: THREE.Points, index: number): THREE.Vector3 {
 export class SceneView implements InspectionSectionVisibility {
   readonly engine: BRepRenderer;
   readonly sectionContours: SectionQueries | null;
+  /** Editable annotations and their same-frame visibility snapshot (IA-04). */
+  readonly annotations: AnnotationLayer;
+  private readonly previewState: PreviewStateStore | undefined;
   /** Direct camera control (sketch mode parks the trackball and drives the camera through it). */
   readonly rig: CameraRig;
   private inspectionTool: ((event: PointerEvent) => void) | null = null;
@@ -108,10 +115,36 @@ export class SceneView implements InspectionSectionVisibility {
     this.onSketchPick = options.onSketchPick ?? null;
     this.selectionMode = options.selectionMode ?? 'face';
     this.engine = new BRepRenderer(host, { background: options.background, theme: options.theme, ssao: options.ssao, seams: options.seams });
+    this.previewState = options.previewState;
     this.rig = new CameraRig(this.engine);
     this.sectionContours = options.previewState ? new SectionQueries(this, options.previewState) : null;
-    // a finer level of detail: the marks are built again on the new triangles
-    this.unbindGeometry = this.engine.onGeometryChanged(() => this.rebuildMarks());
+    this.annotations = new AnnotationLayer({
+      presentedFrame: () => this.engine.presentedFrame,
+      keepsPoint: (nodeId, worldPoint) => this.keepsPoint(nodeId, worldPoint),
+      nearestVisibleSurface: (ray) => this.nearestVisibleSurface(ray),
+      nearestVisibleSurfaceHit: (ray) => this.nearestVisibleSurfaceHit(ray),
+      prepareSurfaceQueries: () => this.prepareSurfaceQueries(),
+      snapAnchorToMesh: (nodeId, anchorLocalCadMm, entityId, kind) =>
+        this.snapAnnotationAnchor(nodeId, anchorLocalCadMm, entityId, kind),
+      isOwnEdgeMeshPoint: (nodeId, entityId, faceEntityId, anchorLocalCadMm, pointLocalCadMm, facePlaneDistanceMm) =>
+        this.isOwnEdgeMeshPoint(nodeId, entityId, faceEntityId, anchorLocalCadMm, pointLocalCadMm, facePlaneDistanceMm),
+      restoreGate: (frameBindingId) => {
+        const gate = this.previewState?.gate();
+        return gate?.allowed === true && frameBindingId !== null
+          && gate.state.bindingId === frameBindingId && this.engine.currentBindingId === frameBindingId;
+      },
+      getSectionClip: () => this.getSectionClip(),
+      nodeOccurrence: (nodeId) => this.engine.nodeOccurrence(nodeId),
+      nodeIdForOccurrence: (occurrenceKey) => this.nodeIdForOccurrence(occurrenceKey),
+      onFramePresented: (listener) => this.engine.onFramePresented(listener),
+      requestFrame: () => this.engine.requestFrame(),
+    });
+    // a finer level of detail: the marks and the annotations' mesh-snap cache are built again on the new triangles
+    this.unbindGeometry = this.engine.onGeometryChanged(() => {
+      this.annotationSnapCache.clear();
+      this.rebuildMarks();
+      this.annotations.rebuild();
+    });
     if (options.interactive !== false) {
       this.unbindClick = bindClickSelection({
         element: this.engine.domElement,
@@ -266,6 +299,129 @@ export class SceneView implements InspectionSectionVisibility {
     return sectionClipKeepsPoint(this.activeSectionClip(), nodeId, worldPoint);
   }
 
+  /** Visible model meshes collected once per annotation evaluation (world matrices refreshed once here). */
+  private surfaceQueryMeshes: THREE.Mesh[] | null = null;
+
+  /** Snapped local anchors, keyed by node/entity/kind/saved anchor.  Cleared on geometry changes and list changes; it is
+   * never recomputed per frame. */
+  private readonly annotationSnapCache = new Map<string, Vec3Mm>();
+  private annotationSnapSceneGeneration = -1;
+
+  private prepareSurfaceQueries(): void {
+    const modelRoot = this.engine.modelRoot;
+    modelRoot.updateMatrixWorld(true);
+    this.surfaceQueryMeshes = modelRoot.visible
+      ? collectVisibleModelMeshes(modelRoot, (object) => this.isEffectivelyVisible(object))
+      : [];
+    if (this.annotationSnapSceneGeneration !== this.engine.sceneGeneration) {
+      this.annotationSnapCache.clear();
+      this.annotationSnapSceneGeneration = this.engine.sceneGeneration;
+    }
+  }
+
+  /** Before the per-frame occlusion comparison a face/edge anchor is put back onto its own entity's current mesh;
+   * the saved local anchor itself never changes.  See scene/annotation-snap.ts. */
+  private snapAnnotationAnchor(
+    nodeId: string,
+    anchorLocalCadMm: Vec3Mm,
+    entityId: string | undefined,
+    kind: 'face' | 'edge',
+  ): Vec3Mm {
+    if (entityId === undefined) return anchorLocalCadMm;
+    if (this.annotationSnapSceneGeneration !== this.engine.sceneGeneration) {
+      this.annotationSnapCache.clear();
+      this.annotationSnapSceneGeneration = this.engine.sceneGeneration;
+    }
+    const key = `${nodeId}\u0000${kind}\u0000${entityId}\u0000${anchorLocalCadMm[0]},${anchorLocalCadMm[1]},${anchorLocalCadMm[2]}`;
+    const cached = this.annotationSnapCache.get(key);
+    if (cached) return cached;
+    const node = this.engine.nodes.find((item) => item.node_id === nodeId);
+    const snapped = snapAnchorToEntityMesh({
+      nodeObject: this.engine.nodeObject(nodeId),
+      nodeId,
+      sidecar: this.sidecarFor(node),
+      kind,
+      entityId,
+      anchorLocalCadMm,
+    });
+    this.annotationSnapCache.set(key, snapped);
+    return snapped;
+  }
+
+  /** Current linear chord tolerance (mm) of the node's displayed mesh level; coarsest level when unknown/static. */
+  private nodeMeshChordToleranceMm(nodeId: string): number {
+    const partKey = this.engine.nodeObject(nodeId)?.userData.partKey;
+    const level = typeof partKey === 'string' ? this.engine.detailLevels.get(partKey) ?? 0 : 0;
+    return (LOD_LEVELS[level] ?? LOD_LEVELS[0]).linear;
+  }
+
+  /** Edge/adjacent-face mesh mismatch allowance: only a same-instance surface point inside a curved edge's chord band
+   * qualifies; straight edges stay exact and thin/back faces remain occluders. */
+  private isOwnEdgeMeshPoint(
+    nodeId: string,
+    entityId: string,
+    faceEntityId: string | null,
+    anchorLocalCadMm: Vec3Mm,
+    pointLocalCadMm: Vec3Mm,
+    facePlaneDistanceMm: number | null,
+  ): boolean {
+    const node = this.engine.nodes.find((item) => item.node_id === nodeId);
+    return isPointWithinOwnCurvedEdgeBand({
+      nodeObject: this.engine.nodeObject(nodeId),
+      nodeId,
+      sidecar: this.sidecarFor(node),
+      entityId,
+      faceEntityId,
+      anchorLocalCadMm,
+      pointLocalCadMm,
+      facePlaneDistanceMm,
+      chordToleranceMm: this.nodeMeshChordToleranceMm(nodeId),
+    });
+  }
+
+  /** World-space normal of the hit triangle (null when the hit carries no usable triangle). */
+  private hitTriangleNormal(hit: THREE.Intersection): THREE.Vector3 | null {
+    const face = hit.face;
+    if (!face) return null;
+    const object = hit.object as THREE.Mesh;
+    const position = object.geometry?.getAttribute?.('position') as THREE.BufferAttribute | undefined;
+    if (!position) return null;
+    const a = new THREE.Vector3().fromBufferAttribute(position, face.a).applyMatrix4(object.matrixWorld);
+    const b = new THREE.Vector3().fromBufferAttribute(position, face.b).applyMatrix4(object.matrixWorld);
+    const c = new THREE.Vector3().fromBufferAttribute(position, face.c).applyMatrix4(object.matrixWorld);
+    const normal = b.sub(a).cross(c.sub(a));
+    return normal.lengthSq() > 1e-24 ? normal.normalize() : null;
+  }
+
+  /** Annotation occlusion query: S-04's filters on the precollected visible meshes, plus the hit node/entity id. */
+  private nearestVisibleSurfaceHit(ray: THREE.Ray): SurfaceHit | null {
+    if (!Number.isFinite(ray.origin.x) || !Number.isFinite(ray.origin.y) || !Number.isFinite(ray.origin.z)) return null;
+    if (!Number.isFinite(ray.direction.x) || !Number.isFinite(ray.direction.y) || !Number.isFinite(ray.direction.z)) return null;
+    const dirLenSq = ray.direction.lengthSq();
+    if (!Number.isFinite(dirLenSq) || dirLenSq <= 1e-24) return null;
+    if (!this.surfaceQueryMeshes) this.prepareSurfaceQueries();
+    const meshes = this.surfaceQueryMeshes ?? [];
+    if (!meshes.length) return null;
+    const clip = this.activeSectionClip();
+    const raycaster = new THREE.Raycaster(ray.origin.clone(), ray.direction.clone().divideScalar(Math.sqrt(dirLenSq)), 0, Infinity);
+    const hits = raycaster.intersectObjects(meshes, false);
+    for (const hit of hits) {
+      if (!Number.isFinite(hit.distance) || hit.distance < 0) continue;
+      const nodeId = hit.object.userData.nodeId;
+      if (typeof nodeId !== 'string') continue;
+      if (!sectionClipKeepsPoint(clip, nodeId, hit.point)) continue;
+      let entityId: string | null = null;
+      if (typeof hit.faceIndex === 'number') {
+        const node = this.engine.nodes.find((item) => item.node_id === nodeId);
+        const sidecar = this.sidecarFor(node);
+        const index = hit.faceIndex * 3;
+        entityId = sidecar?.face_groups.find((group) => index >= group.first_index && index < group.first_index + group.index_count)?.entity_id ?? null;
+      }
+      return { point: hit.point.clone(), nodeId, entityId, normal: this.hitTriangleNormal(hit) };
+    }
+    return null;
+  }
+
   /** First visible model surface intersection along `ray` in world metres, excluding tool overlays and clipped geometry. */
   nearestVisibleSurface(ray: THREE.Ray): THREE.Vector3 | null {
     return nearestVisibleSurfaceOnRoot(this.engine.modelRoot, ray, {
@@ -285,6 +441,22 @@ export class SceneView implements InspectionSectionVisibility {
     const sidecar = this.sidecarFor(node);
     const nodeObject = this.engine.nodeObject?.(nodeId);
     return sectionKeepsEntityInNode({ clip, nodeId, kind, entityId, nodeObject, sidecar });
+  }
+
+  /** Replace the editable annotations; the layer re-evaluates them against the presented frame and the section. */
+  setAnnotations(records: readonly AnnotationItem[]): void {
+    this.annotationSnapCache.clear();
+    this.annotations.setAnnotations(records);
+  }
+
+  /** Re-evaluate the annotations now (e.g. after an edit) and ask for one presented frame. */
+  rebuildAnnotations(): void {
+    this.annotations.rebuild();
+  }
+
+  /** The latest same-frame visible/hidden annotation snapshot (IA-06 freezes this with the presented frame). */
+  annotationSnapshot(): AnnotationSnapshot {
+    return this.annotations.snapshot();
   }
 
   pick(event: PointerEvent): PickResult | null {
@@ -775,6 +947,7 @@ export class SceneView implements InspectionSectionVisibility {
     this.rig.cancelAnimation();
     this.unbindClick?.();
     this.unbindGeometry?.();
+    this.annotations.dispose();
     this.sectionContours?.dispose();
     this.clearSectionClip();
     this.engine.dispose();
