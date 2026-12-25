@@ -61,6 +61,8 @@ type FrameOptions = {
   frameId?: number;
   cameraPosition?: THREE.Vector3;
   cameraTarget?: THREE.Vector3;
+  near?: number;
+  far?: number;
   viewport?: PresentedFrame['viewport'];
 };
 
@@ -69,7 +71,7 @@ function makeFrame(options: FrameOptions = {}): PresentedFrame {
   const clip = options.clip ?? 'webgl';
   const position = options.cameraPosition ?? new THREE.Vector3(0, 0, 1);
   const target = options.cameraTarget ?? new THREE.Vector3(0, 0, 0);
-  const camera = new THREE.PerspectiveCamera(45, 800 / 600, 0.01, 100);
+  const camera = new THREE.PerspectiveCamera(45, 800 / 600, options.near ?? 0.01, options.far ?? 100);
   if (clip === 'webgpu') camera.coordinateSystem = THREE.WebGPUCoordinateSystem;
   camera.position.copy(position);
   camera.up.set(0, 1, 0);
@@ -372,6 +374,38 @@ describe('annotation creation and text', () => {
       edited.localCadPointMm[2] + edited.label_offset_local_mm[2],
     ).applyMatrix4(h);
     expect(new THREE.Vector3(...visible.labelWorldM).distanceTo(rawLabelWorld)).toBeGreaterThan(1e-6);
+  });
+
+  it('recomputes a display placement when the anchor is visible but the saved label point lands behind a close camera', () => {
+    const creation = makeFrame();
+    const created = item([0, 0, 0], '顶面', creation);
+    const offset = new THREE.Vector3(...created.label_offset_local_mm);
+    const unit = offset.clone().normalize();
+    // Put the camera 0.457 mm from the anchor looking away from the saved label direction, so the label point using
+    // the saved offset is behind the camera while the anchor is in front and on canvas.
+    const nearFrame = makeFrame({
+      cameraPosition: unit.clone().multiplyScalar(0.000457),
+      cameraTarget: new THREE.Vector3(0, 0, 0),
+      near: 0.0001,
+    });
+    const h = frameLocalCadToWorld(nearFrame, NODE)!;
+    const anchorWorld = new THREE.Vector3(0, 0, 0).applyMatrix4(h);
+    const anchorClient = frameWorldToClientCss(nearFrame, anchorWorld)!;
+    expect(anchorClient).not.toBeNull();
+    const rawLabelWorld = new THREE.Vector3(...created.label_offset_local_mm).applyMatrix4(h);
+    expect(frameWorldToClientCss(nearFrame, rawLabelWorld)).toBeNull();
+    const surface = (ray: THREE.Ray) => anchorWorld.clone().addScaledVector(ray.direction, -2e-6);
+    expect(evaluateAnnotations([created], nearFrame, host({ frame: nearFrame, surface })).hidden[0].reason).toBe('occluded');
+    const snapshot = evaluateAnnotations([created], nearFrame, host({ frame: nearFrame, surface: () => anchorWorld.clone() }));
+    expect(snapshot.hidden).toEqual([]);
+    expect(snapshot.visible).toHaveLength(1);
+    const visible = snapshot.visible[0];
+    expect(visible.label_offset_local_mm).toEqual(created.label_offset_local_mm);
+    expect(visible.labelClientCss[0]).toBeGreaterThanOrEqual(nearFrame.viewport.originCss[0]);
+    expect(visible.labelClientCss[1]).toBeGreaterThanOrEqual(nearFrame.viewport.originCss[1]);
+    // Anchor behind the camera still hides the annotation.
+    const behindFrame = makeFrame({ cameraPosition: new THREE.Vector3(0, 0, 0.0001), cameraTarget: new THREE.Vector3(0, 0, 1), near: 0.00001 });
+    expect(evaluateAnnotations([created], behindFrame, host({ frame: behindFrame })).hidden[0].reason).toBe('behind-camera');
   });
 
   it('falls back without a frame and lays out wrapped label lines deterministically', () => {

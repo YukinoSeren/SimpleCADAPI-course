@@ -778,30 +778,35 @@ export function evaluateAnnotations(
       continue;
     }
     const anchorWorld = new THREE.Vector3(item.localCadPointMm[0], item.localCadPointMm[1], item.localCadPointMm[2]).applyMatrix4(h);
+    if (!finite(anchorWorld)) {
+      hidden.push(hiddenOf(item, 'missing-node'));
+      continue;
+    }
+    const anchorClient = frameWorldToClientCss(frame, anchorWorld);
+    if (!anchorClient) {
+      hidden.push(hiddenOf(item, 'behind-camera'));
+      continue;
+    }
+    if (!host.keepsPoint(evalNodeId, anchorWorld)) {
+      hidden.push(hiddenOf(item, 'clipped'));
+      continue;
+    }
     let labelWorld = new THREE.Vector3(
       item.localCadPointMm[0] + item.label_offset_local_mm[0],
       item.localCadPointMm[1] + item.label_offset_local_mm[1],
       item.localCadPointMm[2] + item.label_offset_local_mm[2],
     ).applyMatrix4(h);
-    if (!finite(anchorWorld) || !finite(labelWorld)) {
-      hidden.push(hiddenOf(item, 'missing-node'));
-      continue;
-    }
-    const anchorClient = frameWorldToClientCss(frame, anchorWorld);
-    let labelClient = frameWorldToClientCss(frame, labelWorld);
-    if (!anchorClient || !labelClient) {
-      hidden.push(hiddenOf(item, 'behind-camera'));
-      continue;
-    }
+    let labelClient = finite(labelWorld) ? frameWorldToClientCss(frame, labelWorld) : null;
     const displayBox = labelLayoutFor(item);
-    const savedDx = labelClient[0] - anchorClient[0];
-    const savedDy = labelClient[1] - anchorClient[1];
-    // An edit made while the anchor was off-screen or occluded keeps the saved local offset; when the anchor is
-    // visible again the label must still avoid the arrow/leader (and canvas edge).  Compute a display-only offset for
-    // this frame; the saved local offset is never rewritten and overlay + IA-06 both consume this snapshot position.
-    if (isPointInViewport(anchorClient, frame.viewport)
-      && (!labelBoxClearsAnchor(savedDx, savedDy, displayBox, ANNOTATION_STYLE)
-        || !labelBoxInsideViewport(labelClient[0], labelClient[1], displayBox, frame.viewport))) {
+    // Anchor and original label-point projection failures are separate: with a very close camera the saved local label
+    // offset can put the label point behind the camera while the anchor is still visible.  If the anchor is on canvas,
+    // recompute a display-only placement at the anchor depth; the saved local offset is never rewritten and overlay +
+    // IA-06 consume this same snapshot position.
+    const anchorOnCanvas = isPointInViewport(anchorClient, frame.viewport);
+    const needsDisplayPlacement = labelClient === null
+      || !labelBoxClearsAnchor(labelClient[0] - anchorClient[0], labelClient[1] - anchorClient[1], displayBox, ANNOTATION_STYLE)
+      || !labelBoxInsideViewport(labelClient[0], labelClient[1], displayBox, frame.viewport);
+    if (anchorOnCanvas && needsDisplayPlacement) {
       const displayedOffset = defaultLabelOffsetLocalMm(frame, evalNodeId, item.localCadPointMm, item.text);
       if (displayedOffset !== FALLBACK_LABEL_OFFSET) {
         const candidateWorld = new THREE.Vector3(
@@ -816,8 +821,8 @@ export function evaluateAnnotations(
         }
       }
     }
-    if (!host.keepsPoint(evalNodeId, anchorWorld)) {
-      hidden.push(hiddenOf(item, 'clipped'));
+    if (!labelClient) {
+      hidden.push(hiddenOf(item, 'behind-camera'));
       continue;
     }
     const anchorRay = frameRayThroughPoint(frame, anchorWorld);
