@@ -164,8 +164,18 @@ export function useMeasurementSelection(
     if (row && session.current) layer.current?.show(row, label);
     else layer.current?.clear();
   }, []);
+
+  /** P1 rollback: the live measurement tool state a failed import commit would clear. */
+  const snapshot = () => ({ active: release !== null, state: current.current, result, notice });
+  const restore = (saved: ReturnType<typeof snapshot>) => {
+    if (!saved.active) return;
+    if (tools.active !== "measurement") start();
+    update(saved.state);
+    setResult(saved.result);
+    setNotice(saved.notice);
+  };
   return {
     active: !!release, state, hover, start, stop: release, clear, choose, cancelChoices, filter, setHover,
-    result, draw, ready, notice, retry: () => session.current?.retry(), readCleanup: cleanup.read,
+    result, draw, ready, notice, retry: () => session.current?.retry(), readCleanup: cleanup.read, snapshot, restore,
   };
 }

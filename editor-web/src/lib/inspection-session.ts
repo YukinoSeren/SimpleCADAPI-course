@@ -11,6 +11,7 @@
  */
 
 import { resolveAnnotationBinding, type AnnotationItem, type AnnotationVec3Mm } from '../scene/annotation-layer';
+import { cameraProjectionUsable } from './annotation-anchor';
 import type { CameraState } from '../scene/renderer';
 import type { InspectionGate, PreviewState } from './preview-state';
 import type { RevisionLoadResult, ModelRevisionAnswer } from './model-revision-transport';
@@ -134,7 +135,8 @@ export function incompleteInstanceMappings(
   const missing: string[] = [];
   for (const node of nodes) {
     const occurrence = source.nodeOccurrence(node.node_id);
-    if (!occurrence || occurrence.occurrenceKey.length === 0) {
+    if (!occurrence || occurrence.occurrenceKey.length === 0
+      || typeof occurrence.definitionBindingKey !== 'string' || occurrence.definitionBindingKey.length === 0) {
       missing.push(node.node_id);
       continue;
     }
@@ -479,6 +481,18 @@ export async function performInspectionImport<Snapshot>(
   const recheck = hooks.recheck(plan, preGate.state, revision, owner);
   if (recheck !== null) return { kind: 'stale-before-commit', owner, reason: recheck };
 
+  // The candidate projection must stay usable right up to the commit (finite, invertible view/projection matrices).
+  if (!cameraProjectionUsable(parsed.value.camera)) {
+    return {
+      kind: 'invalid-record',
+      owner,
+      errors: [{
+        code: 'invalid-value',
+        path: 'camera.fov_deg',
+        message: 'camera projection matrix and its inverse must be finite and invertible',
+      }],
+    };
+  }
   // One last owner check immediately before the synchronous commit.
   if (!tokenStillValid()) return { kind: 'stale-before-commit', owner, reason: 'invalidated' };
   if (!coordinator.isCurrent(owner, bindingKeyOfGate(hooks.gate()))) {
@@ -545,6 +559,8 @@ export type SaveHooks = {
   ): readonly AnchorProblem[];
   /** Current displayed world anchor (CAD mm) for an annotation, so a re-save after reset does not keep a stale point. */
   anchorWorldMm?(item: AnnotationItem, state: PreviewState): readonly [number, number, number] | null;
+  /** Current display pose revision, so a re-save after a reset does not keep an old poseRevision. */
+  poseRevision?(item: AnnotationItem, state: PreviewState): number | null;
 };
 
 /**
@@ -597,14 +613,20 @@ export async function performInspectionSave(hooks: SaveHooks): Promise<SaveOutco
   const mapping = hooks.resolveMapping(annotations, afterGate.state, revision);
   if (mapping.length > 0) return { kind: 'mapping-incomplete', problems: mapping };
   // The saved world point is the displayed pose at this save, not the pose from when an imported note was created.
-  const savedAnnotations = hooks.anchorWorldMm
-    ? annotations.map((item) => {
-        const world = hooks.anchorWorldMm!(item, afterGate.state);
-        return world === null || !world.every(Number.isFinite)
-          ? item
-          : Object.freeze({ ...item, anchor_world_mm_at_save: Object.freeze([world[0], world[1], world[2]] as const) });
-      })
-    : annotations;
+  const savedAnnotations = annotations.map((item) => {
+    const world = hooks.anchorWorldMm?.(item, afterGate.state) ?? null;
+    const pose = hooks.poseRevision?.(item, afterGate.state) ?? null;
+    const nextWorld = world !== null && world.every(Number.isFinite)
+      ? Object.freeze([world[0], world[1], world[2]] as const)
+      : null;
+    const nextPose = pose !== null && Number.isSafeInteger(pose) && pose >= 0 ? pose : null;
+    if (nextWorld === null && nextPose === null) return item;
+    return Object.freeze({
+      ...item,
+      ...(nextWorld === null ? {} : { anchor_world_mm_at_save: nextWorld }),
+      ...(nextPose === null ? {} : { poseRevision: nextPose }),
+    });
+  });
   const camera = hooks.camera();
   const built = buildInspectionRecord({
     notebook: hooks.notebook,

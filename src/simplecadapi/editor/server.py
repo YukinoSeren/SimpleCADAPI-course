@@ -313,6 +313,10 @@ class WorkspaceState:
         # Frozen input evidence of each binding (manifest file digests, effective saved params and live model digest)
         # for IA-05's stable-revision gate; the same lock guards both recent-binding tables.
         self._binding_inputs: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        # Source/input identity captured at the start of the actual kernel cell run (before any disk edits made
+        # while a cell is still running).  Used with the binding to prove the revision belongs to the same run.
+        self._run_inputs: dict[str, Any] | None = None
+        self._run_inputs_lock = threading.Lock()
         self._stopped = False
         self._selection_code: str | None = None
         self._selection_busy = False
@@ -399,6 +403,8 @@ class WorkspaceState:
                 else:
                     composite = self.publish.kernel_lost("the kernel is restarting")
             self.emit_state(composite)
+            with self._run_inputs_lock:
+                self._run_inputs = None
             self._drop_kernel()
         return True
 
@@ -452,6 +458,10 @@ class WorkspaceState:
             if self._superseded(generation):
                 return
             self._booting = kernel
+        # The notebook file and saved params as they are when the kernel begins running its cells.
+        with self._run_inputs_lock:
+            self._run_inputs = None
+        self.capture_run_inputs()
         try:
             kernel.start()
             with self.lock:
@@ -1013,6 +1023,7 @@ class WorkspaceState:
 
     def _rerun_changed(self, kernel: MarimoKernel, changed: list[str]) -> None:
         self._begin_run()
+        self.capture_run_inputs()
         kernel.run_until_settled(changed)
         self.schedule_settle()
 
@@ -1066,6 +1077,7 @@ class WorkspaceState:
                     continue
                 own_names = self._own_module_names()
                 _mtimes, _own, own_inputs = self._watched_files()
+                self.capture_run_inputs()
                 if any(file in paths for file in own_names.values()):
                     shown = ", ".join(Path(path).name for path in sorted(paths))
                     self.hub.broadcast({"type": "status", "working": f"reloading {shown}…"})
@@ -1176,6 +1188,9 @@ class WorkspaceState:
 
     def cell_status(self, cell_id: str, status: str) -> None:
         """A cell's state changed in the kernel: tell the webuis (its run button shows it)."""
+        if status == "running":
+            # Actual run start: freeze the disk inputs before the cell body (which may pause while files change).
+            self.capture_run_inputs()
         title = None
         for cell in self.cells:
             if cell["id"] == cell_id:
@@ -1273,40 +1288,101 @@ class WorkspaceState:
         problems = tuple(problem.to_wire() for problem in manifest.problems)
         return files, problems
 
+    def capture_run_inputs(self) -> None:
+        """Record the source manifest and saved parameter file at the start of a kernel cell run."""
+        notebook = self.notebook
+        if notebook is None:
+            with self._run_inputs_lock:
+                self._run_inputs = None
+            return
+        captured = self._manifest_files(notebook, self.workspace)
+        if captured is None:
+            with self._run_inputs_lock:
+                self._run_inputs = None
+            return
+        files, problems = captured
+        saved: dict[str, float | int | bool] | None = None
+        try:
+            config = read_notebook_config(notebook)
+            saved = read_saved_params(config) if config is not None else None
+        except Exception:  # noqa: BLE001 - an unreadable saved-params file cannot prove the inputs
+            saved = None
+        with self._run_inputs_lock:
+            self._run_inputs = {
+                "files": files,
+                "manifest_problems": problems,
+                "saved_params": saved,
+            }
+
+    @staticmethod
+    def _effective_matches_saved(
+        effective: Any,
+        saved: Mapping[str, Any],
+        defaults: Mapping[str, Any],
+    ) -> bool:
+        if not isinstance(effective, dict):
+            return False
+        if any(name not in effective for name in saved):
+            return False
+        for name, value in effective.items():
+            if isinstance(value, bool):
+                pass
+            elif isinstance(value, (int, float)) and not (isinstance(value, float) and not math.isfinite(value)):
+                pass
+            else:
+                return False
+            expected = saved[name] if name in saved else defaults.get(name)
+            if expected is None or value != expected:
+                return False
+        return True
+
     def capture_binding_inputs(self, binding_id: str, report: Mapping[str, Any] | None, notebook: Path | None) -> None:
         """Freeze the source-file manifest and the effective saved parameters that belong to *binding_id*."""
         if notebook is None:
             return
-        captured = self._manifest_files(notebook, self.workspace)
-        if captured is None:
-            return
-        files, problems = captured
         effective = report.get("effective_params") if isinstance(report, Mapping) else None
-        saved: dict[str, float | int | bool] | None = None
-        if isinstance(effective, dict):
-            defaults: dict[str, float | int | bool] = {}
-            try:
-                defaults = {spec.name: spec.default for spec in list_parameters(notebook)}
-            except Exception:  # noqa: BLE001
-                defaults = {}
-            for name, spec in self.specs.items():
-                defaults.setdefault(name, spec.default)
-            saved = {}
-            ok = True
-            for name, value in effective.items():
-                if isinstance(value, bool):
-                    pass
-                elif isinstance(value, (int, float)) and not (isinstance(value, float) and not math.isfinite(value)):
-                    pass
-                else:
-                    ok = False
-                    break
-                default = defaults.get(str(name))
-                if default is not None and value == default:
-                    continue
-                saved[str(name)] = value
-            if not ok:
+        defaults: dict[str, float | int | bool] = {}
+        try:
+            defaults = {spec.name: spec.default for spec in list_parameters(notebook)}
+        except Exception:  # noqa: BLE001
+            defaults = {}
+        for name, spec in self.specs.items():
+            defaults.setdefault(name, spec.default)
+        with self._run_inputs_lock:
+            run_inputs = dict(self._run_inputs) if self._run_inputs is not None else None
+        if run_inputs is not None:
+            # The actual run start is authoritative: disk edits made while a cell was running (or after the model
+            # cells ran but before publish) must not replace its source manifest or saved parameters.
+            files = run_inputs["files"]
+            problems = run_inputs["manifest_problems"]
+            run_saved = run_inputs.get("saved_params")
+            if isinstance(run_saved, dict) and self._effective_matches_saved(effective, run_saved, defaults):
+                saved: dict[str, float | int | bool] | None = dict(run_saved)
+            else:
                 saved = None
+        else:
+            captured = self._manifest_files(notebook, self.workspace)
+            if captured is None:
+                return
+            files, problems = captured
+            saved = None
+            if isinstance(effective, dict):
+                reconstructed: dict[str, float | int | bool] = {}
+                ok = True
+                for name, value in effective.items():
+                    if isinstance(value, bool):
+                        pass
+                    elif isinstance(value, (int, float)) and not (isinstance(value, float) and not math.isfinite(value)):
+                        pass
+                    else:
+                        ok = False
+                        break
+                    default = defaults.get(str(name))
+                    if default is not None and value == default:
+                        continue
+                    reconstructed[str(name)] = value
+                if ok:
+                    saved = reconstructed
         model_digest = report.get("model_digest") if isinstance(report, Mapping) else None
         with self._signing_lock:
             self._binding_inputs[binding_id] = {
@@ -2324,6 +2400,7 @@ class WorkspaceState:
                 cells.append(spec.cell)
         write_saved_params(config, saved)
         self.emit_params()
+        self.capture_run_inputs()
         kernel.run_until_settled(cells)
         self.schedule_settle()
 
@@ -2355,6 +2432,7 @@ class WorkspaceState:
             saved.pop(name, None)
         write_saved_params(config, saved)
         if revert:
+            self.capture_run_inputs()
             kernel.run_until_settled([self.specs[name].cell for name in names if name in self.specs])
         self._begin_run()
         self.schedule_settle()

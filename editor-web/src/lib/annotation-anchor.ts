@@ -111,6 +111,42 @@ export function cameraFromState(
   return camera;
 }
 
+export type UsableCameraInput = {
+  readonly position: readonly [number, number, number];
+  readonly target: readonly [number, number, number];
+  readonly up: readonly [number, number, number];
+  readonly fov_deg: number;
+  readonly projection?: 'perspective' | 'orthographic';
+  readonly width: number;
+  readonly height: number;
+};
+
+/** Whether the saved camera produces finite, invertible projection/view matrices in the viewport renderer. */
+export function cameraProjectionUsable(state: UsableCameraInput): boolean {
+  try {
+    const camera = cameraFromState({
+      position: [state.position[0], state.position[1], state.position[2]],
+      target: [state.target[0], state.target[1], state.target[2]],
+      up: [state.up[0], state.up[1], state.up[2]],
+      fov_deg: state.fov_deg,
+      projection: state.projection ?? 'perspective',
+      width: state.width,
+      height: state.height,
+    });
+    camera.updateMatrixWorld(true);
+    camera.updateProjectionMatrix();
+    const matrices = [camera.matrixWorld, camera.matrixWorldInverse, camera.projectionMatrix, camera.projectionMatrixInverse];
+    if (!matrices.every((matrix) => matrix.elements.every(Number.isFinite))) return false;
+    const inverse = new THREE.Matrix4().copy(camera.projectionMatrix).invert();
+    if (!inverse.elements.every(Number.isFinite)) return false;
+    const product = new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix, inverse);
+    const identity = new THREE.Matrix4();
+    return product.elements.every((value, index) => Number.isFinite(value) && Math.abs(value - identity.elements[index]) <= 1e-6);
+  } catch {
+    return false;
+  }
+}
+
 /** Project a Three world point (metres) to CSS pixels.  The camera's matrices must be current. */
 export function projectWorldToScreen(
   camera: THREE.Camera,

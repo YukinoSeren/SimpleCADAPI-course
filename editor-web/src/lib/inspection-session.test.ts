@@ -189,6 +189,23 @@ describe('record serialisation', () => {
     if (!built.ok) expect(built.errors).toEqual(expect.arrayContaining([expect.objectContaining({ path: 'camera.up', code: 'invalid-value' })]));
   });
 
+  it('rejects a subnormal FOV whose projection/inverse matrices are not finite', () => {
+    for (const projection of ['perspective', 'orthographic'] as const) {
+      const built = buildInspectionRecord({
+        notebook: 'pair.py',
+        modelRevision: SHA_A,
+        camera: { ...cameraRecordOf(CAMERA), fov_deg: 1e-320, projection },
+        annotations: [],
+      });
+      expect(built.ok).toBe(false);
+      if (!built.ok) {
+        expect(built.errors).toEqual(expect.arrayContaining([
+          expect.objectContaining({ path: 'camera.fov_deg', code: 'invalid-value' }),
+        ]));
+      }
+    }
+  });
+
   it('rejects a numerically collinear camera after normalization (the 0.02/0.05/0.03 vs 2/5/3 case)', () => {
     const built = buildInspectionRecord({
       notebook: 'pair.py',
@@ -296,6 +313,16 @@ describe('instance mapping and note binding checks', () => {
       },
     };
     expect(incompleteInstanceMappings([{ node_id: 'node/a' }], source)).toEqual([]);
+    const emptyDefinition: AnchorSource = {
+      nodeIdForOccurrence: (key) => (key === 'occ/a' ? 'node/a' : null),
+      nodeOccurrence: () => ({ occurrenceKey: 'occ/a', definitionBindingKey: '' }),
+    };
+    expect(incompleteInstanceMappings([{ node_id: 'node/a' }], emptyDefinition)).toEqual(['node/a']);
+    const noDefinition: AnchorSource = {
+      nodeIdForOccurrence: () => 'node/a',
+      nodeOccurrence: () => ({ occurrenceKey: 'occ/a' }),
+    };
+    expect(incompleteInstanceMappings([{ node_id: 'node/a' }], noDefinition)).toEqual(['node/a']);
     expect(incompleteInstanceMappings([
       { node_id: 'node/a' }, { node_id: 'node/b' }, { node_id: 'node/c' }, { node_id: 'node/d' },
     ], source)).toEqual(['node/b', 'node/c', 'node/d']);
@@ -362,6 +389,12 @@ describe('import transaction', () => {
       }))],
       ['normalized collinear camera', JSON.stringify(recordValue({
         camera: { ...(recordValue().camera as object), position: [0.02, 0.05, 0.03], target: [0, 0, 0], up: [2, 5, 3] },
+      }))],
+      ['subnormal fov projection', JSON.stringify(recordValue({
+        camera: { ...(recordValue().camera as object), fov_deg: 1e-320 },
+      }))],
+      ['subnormal fov orthographic', JSON.stringify(recordValue({
+        camera: { ...(recordValue().camera as object), fov_deg: 1e-320, projection: 'orthographic' },
       }))],
       ['legacy only', JSON.stringify(recordValue({
         model: { notebook: 'pair.py', previewSignature: SHA_B },
@@ -656,15 +689,18 @@ describe('save transaction', () => {
     expect(loadRevision).not.toHaveBeenCalled();
   });
 
-  it('uses the current displayed world anchor when re-saving after a reset', async () => {
+  it('uses the current displayed world anchor and pose revision when re-saving after a reset', async () => {
     const { hooks } = saveHooks({
       anchorWorldMm: (entry) => (entry.id === 'a1' ? [10.0147, 0.5, -1.8287] : null),
+      poseRevision: () => 12,
     });
     const outcome = await performInspectionSave(hooks);
     expect(outcome.kind).toBe('saved');
     if (outcome.kind !== 'saved') return;
     expect(outcome.record.annotations[0].anchor_world_mm_at_save).toEqual([10.0147, 0.5, -1.8287]);
+    expect(outcome.record.annotations[0].poseRevision).toBe(12);
     expect(outcome.record.annotations[1].anchor_world_mm_at_save).toEqual([11, 22, 33]);
+    expect(outcome.record.annotations[1].poseRevision).toBe(12);
   });
 
   it('rejects an invalid camera at the commit point without producing a record', async () => {

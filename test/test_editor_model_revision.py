@@ -195,6 +195,58 @@ class ModelRevisionRouteTest(ServerCase):
         self.assertEqual(mismatch.status_code, 409, mismatch.text)
         self.assertEqual(mismatch.json()["error_code"], "stale_model")
 
+    def test_source_identity_is_taken_at_run_start_and_later_disk_changes_are_rejected(self) -> None:
+        path = self.workspace / "pair.py"
+        path.write_text(PAIR_NOTEBOOK + "\n# label A\n", encoding="utf-8")
+        self.kernel = FakeKernel(self.client)
+        self.kernel.binds = True
+        self.kernel.scene = pair_scene()
+        self.open("pair.py")
+        self.state.capture_run_inputs()  # the cell run started with source A
+        path.write_text(PAIR_NOTEBOOK + "\n# label B\n", encoding="utf-8")  # changed while the run was finishing
+        self.settle()
+        state = self.state.publish.current.to_wire()
+        self.assertEqual(state["binding_status"], "ready", state)
+        signing = self.state.take_published_signing(state["binding_id"])
+        self.assertIsNotNone(signing)
+        self.assertTrue(signing.done.wait(5))
+        reply = self.client.post("/api/model/revision", json=self.request_body(state))
+        self.assertEqual(reply.status_code, 409, reply.text)
+        self.assertEqual(reply.json()["error_code"], "stale_model")
+        self.assertIn("inputs changed", reply.json()["message"])
+        # No summary is ever issued for the later disk source B.
+        self.assertFalse(reply.json().get("ok"))
+
+    def test_an_explicitly_saved_default_parameter_is_preserved_in_the_frozen_snapshot(self) -> None:
+        from simplecadapi.runtime.config import read_notebook_config
+        from simplecadapi.runtime.params import write_saved_params
+        from simplecadapi.runtime.provenance import model_revision
+
+        (self.workspace / "gap.py").write_text(GAP_NOTEBOOK, encoding="utf-8")
+        config = read_notebook_config(self.workspace / "gap.py")
+        assert config is not None
+        write_saved_params(config, {"height": 2.0})  # explicitly saved value equal to the source default
+        self.kernel = ParameterFakeKernel(self.client)
+        self.kernel.binds = True
+        self.kernel.scene = height_scene(2.0)
+        self.kernel.effective_params = {"height": 2.0}
+        self.open("gap.py")
+        self.state.capture_run_inputs()
+        self.settle()
+        state = self.state.publish.current.to_wire()
+        self.assertEqual(state["binding_status"], "ready", state)
+        signing = self.state.take_published_signing(state["binding_id"])
+        self.assertIsNotNone(signing)
+        self.assertTrue(signing.done.wait(5))
+        reply = self.client.post("/api/model/revision", json=self.request_body(state))
+        self.assertEqual(reply.status_code, 200, reply.text)
+        revision = reply.json()["model_revision"]
+        self.assertEqual(revision["status"], "verified", revision)
+        recorded = revision["model_revision"]
+        self.assertEqual(recorded, model_revision(self.workspace / "gap.py", root=self.workspace).revision)
+        write_saved_params(config, {})
+        self.assertNotEqual(recorded, model_revision(self.workspace / "gap.py", root=self.workspace).revision)
+
     def test_an_unfinished_signature_returns_not_ready_without_waiting_or_running(self) -> None:
         from simplecadapi.editor.server import _Signing
 

@@ -10,6 +10,7 @@
  * file can be reported without guessing which field was wrong. */
 
 import type { PreviewNode } from './preview';
+import { cameraProjectionUsable } from './annotation-anchor';
 
 export const INSPECTION_RECORD_SCHEMA = 'sca-inspection-record-1';
 
@@ -306,6 +307,15 @@ function validateCamera(value: unknown, issues: Issues): InspectionRecordCamera 
   const width = readPositiveInteger(v.width, 'camera.width', issues);
   const height = readPositiveInteger(v.height, 'camera.height', issues);
   const projection = readProjection(v.projection, 'camera.projection', issues);
+
+  if (position !== undefined && target !== undefined && up !== undefined && fov !== undefined
+    && width !== undefined && height !== undefined && fov > 0 && fov < 180
+    && (v.projection === undefined || projection !== undefined)) {
+    // Subnormal FOVs such as 1e-320 pass > 0 but make tan(fov/2) underflow and the projection matrices non-finite.
+    if (!cameraProjectionUsable({ position, target, up, fov_deg: fov, projection: projection ?? 'perspective', width, height })) {
+      add(issues, 'invalid-value', 'camera.fov_deg', 'camera projection matrix and its inverse must be finite and invertible');
+    }
+  }
 
   if (position === undefined || target === undefined || up === undefined || fov === undefined
     || width === undefined || height === undefined

@@ -2006,6 +2006,7 @@ export function App() {
           const world = localCadPointToWorld(posed.pose, item.localCadPointMm);
           return [world.x * 1000, world.y * 1000, world.z * 1000] as readonly [number, number, number];
         },
+        poseRevision: () => viewRef.current?.engine.presentedFrame?.poseRevision ?? null,
       });
     } catch (error) {
       if (requestId !== saveRequestId.current) return;
@@ -2070,6 +2071,7 @@ export function App() {
             const explodeNow = explodeRef.current.state;
             return {
               camera: view?.getCameraState() ?? null,
+              cameraAnimation: view?.rig.snapshotAnimation() ?? null,
               annotations: annotationRef.current.snapshot(),
               tools: {
                 sectionActive: sectionNow.active,
@@ -2079,23 +2081,36 @@ export function App() {
                 sectionOffset: sectionNow.offsetMm,
                 sectionHideFrame: sectionNow.hideFrame,
                 measurementActive: measurementRef.current.active,
+                measurementState: measurementRef.current.snapshot(),
                 annotationInput: annotationRef.current.inputSnapshot(),
                 explodeTarget: explodeNow.status === "ready" ? explodeNow.target : 0,
+                // Mutable commit progress: React state/refs can lag behind synchronous cleanup calls, so rollback keys
+                // off which cleanup steps actually ran.
+                sectionClosed: false,
+                measurementStopped: false,
+                explodeReset: false,
               },
             };
           },
-          apply: (plan) => {
+          apply: (plan, snapshot) => {
             const view = viewRef.current;
             if (!view) throw new Error(t("The viewport is not ready."));
             commitInspectionRestore(plan, {
               stopCameraAnimation: () => view.rig.cancelAnimation(),
-              resetExplode: () => explodeRef.current.resetInstant(),
-              closeSection: () => sectionRef.current.close(),
+              resetExplode: () => {
+                snapshot.tools.explodeReset = true;
+                explodeRef.current.resetInstant();
+              },
+              closeSection: () => {
+                snapshot.tools.sectionClosed = true;
+                sectionRef.current.close();
+              },
               stopAnnotations: () => {
                 annotationRef.current.stop?.();
                 annotationRef.current.exitAnnotation();
               },
               stopMeasurement: () => {
+                snapshot.tools.measurementStopped = true;
                 measurementRef.current.stop?.();
                 measurementRef.current.clear();
               },
@@ -2114,24 +2129,42 @@ export function App() {
           },
           rollback: (snapshot) => {
             const view = viewRef.current;
-            annotationRef.current.replaceAll(snapshot.annotations);
-            if (view && snapshot.camera) view.setCameraState(snapshot.camera);
-            // P1: restore the tool state a failed commit interrupted (only called while this operation still owns
-            // the latest transaction and binding).
             const tools = snapshot.tools;
-            if (tools.explodeTarget > 0) explodeRef.current.restoreInstant(tools.explodeTarget);
-            const sectionNow = sectionRef.current;
-            if (tools.sectionActive && tools.sectionTarget && !sectionNow.active) {
-              sectionNow.toggle();
-              if (tools.sectionTarget) sectionNow.selectTarget(tools.sectionTarget);
-              if (tools.sectionAxis !== "z") sectionNow.selectAxis(tools.sectionAxis);
-              if (tools.sectionFlipped) sectionNow.toggleFlip();
-              sectionNow.commitOffset(tools.sectionOffset);
-              if (tools.sectionHideFrame) sectionNow.setHideFrame(true);
-            }
-            annotationRef.current.restoreInput(tools.annotationInput);
-            if (tools.measurementActive && !measurementRef.current.active) measurementRef.current.start();
-            view?.engine.requestFrame();
+            let firstError: unknown = null;
+            const attempt = (run: () => void) => {
+              try {
+                run();
+              } catch (error) {
+                firstError ??= error;
+              }
+            };
+            // Restore every independent piece even if an injected fault makes one restoration step throw.
+            attempt(() => annotationRef.current.replaceAll(snapshot.annotations));
+            attempt(() => { if (view && snapshot.camera) view.setCameraState(snapshot.camera); });
+            // P1: restore the tool state a failed commit interrupted (only called while this operation still owns
+            // the latest transaction and binding).  setCameraState cancels any running camera move, so restart the
+            // snapshotted move after restoring the pose.
+            attempt(() => { if (view && snapshot.cameraAnimation) view.rig.resumeAnimation(snapshot.cameraAnimation); });
+            attempt(() => { if (tools.explodeReset && tools.explodeTarget > 0) explodeRef.current.restoreInstant(tools.explodeTarget); });
+            attempt(() => {
+              const sectionNow = sectionRef.current;
+              if (tools.sectionActive && tools.sectionTarget && tools.sectionClosed) {
+                sectionNow.toggle();
+                sectionNow.selectTarget(tools.sectionTarget);
+                if (tools.sectionAxis !== "z") sectionNow.selectAxis(tools.sectionAxis);
+                if (tools.sectionFlipped) sectionNow.toggleFlip();
+                sectionNow.commitOffset(tools.sectionOffset);
+                if (tools.sectionHideFrame) sectionNow.setHideFrame(true);
+              }
+            });
+            attempt(() => annotationRef.current.restoreInput(tools.annotationInput));
+            attempt(() => {
+              if (tools.measurementActive && tools.measurementStopped) {
+                measurementRef.current.restore(tools.measurementState);
+              }
+            });
+            attempt(() => { view?.engine.requestFrame(); });
+            if (firstError !== null) throw firstError;
           },
         },
       );
@@ -2252,7 +2285,10 @@ export function App() {
                   sketching={sketching}
                 />
                 {mode === "code" && <AnnotationsOverlay viewRef={viewRef} sceneVersion={sceneVersion} />}
-                <div className="pointer-events-none absolute inset-2 z-10 flex flex-col items-start gap-2 @container/inspection">
+                <div className={cn(
+                  "pointer-events-none absolute inset-2 z-10 flex flex-col items-start gap-2 @container/inspection",
+                  mode === "code" && (explode.state.status !== "none" || explode.notice !== null) && "pb-28",
+                )}>
                   {/* Leave the top row to the selection controls when the resizable viewport is narrow. */}
                   <div className="pointer-events-auto mt-10 flex shrink-0 items-center gap-2 @min-[49rem]/inspection:mt-0">
                     <Button data-measure-toggle size="sm" className="shrink-0" variant={measurement.active ? "default" : "outline"}
