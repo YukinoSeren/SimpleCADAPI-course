@@ -143,4 +143,101 @@ describe('formal sections on the applied viewport', () => {
     preview.viewportCleared();
     expect(engine.nodeOccurrence).not.toHaveBeenCalled();
   });
+
+  it('coalesces rapid scheduleCommit nudges (~120 ms) and reports not_ready when target identity is missing', async () => {
+    vi.useFakeTimers();
+    try {
+      const { queries, clip, lookup } = setup();
+      clip(at(10));
+      const s1 = queries.scheduleCommit({ debounceMs: 120 });
+      expect(s1.phase).toBe('debouncing');
+
+      vi.advanceTimersByTime(60);
+      clip(at(11));
+      queries.scheduleCommit({ debounceMs: 120 });
+
+      vi.advanceTimersByTime(60);
+      clip(at(12));
+      queries.scheduleCommit({ debounceMs: 120 });
+      expect(transport).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(120);
+      expect(transport).toHaveBeenCalledTimes(1);
+      expect(transport.mock.calls[0][0].origin_mm).toEqual([0, 0, 12]);
+      expect(queries.state.phase).toBe('empty');
+
+      // Missing/ambiguous occurrence mapping reports `not_ready` consistently with `commit()`.
+      lookup.mockReturnValue(null);
+      clip(at(15));
+      const blocked = queries.scheduleCommit({ debounceMs: 120 });
+      expect(blocked).toMatchObject({ phase: 'query_error', error_code: 'not_ready', target: null });
+      await vi.advanceTimersByTimeAsync(200);
+      expect(transport).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('reuses the validated snapshot on cancelDrag (after restoring clip), rejects stale 35 mm / old 30 mm replies, and requeries when unsettled', async () => {
+    vi.useFakeTimers();
+    try {
+      const { queries, clip } = setup();
+      const readyContour = [
+        { index: 0, closed: true as const, role: 'material' as const, area: 1256.6, samples_3d: [[20, 0, 30], [0, 20, 30], [-20, 0, 30]] as const },
+      ];
+      let resolveOld30!: (reply: unknown) => void;
+      transport.mockImplementationOnce(() => new Promise((resolve) => { resolveOld30 = resolve; }));
+
+      // Round 1 at 30 mm (never resolves until much later)
+      clip(at(30));
+      const old30Promise = queries.commit();
+      const [old30Req] = transport.mock.calls[0];
+
+      // Round 2 at 30 mm settles cleanly as validated ready snapshot
+      transport.mockImplementationOnce(async ({ origin_mm: _o, normal: _n, ...identity }) => ({
+        ...identity, ok: true, section_status: 'ready', contours: readyContour,
+        area_valid: true, material_area: 804.24, raw_edge_count: 2, raw_vertex_count: 2,
+      }));
+      const settled30 = await queries.commit();
+      expect(settled30.phase).toBe('ready');
+      expect(settled30.material_area).toBe(804.24);
+
+      // Drag from 30 -> 35 mm, then cancel in the fixed order: restore clip(30) first, then cancelDrag()
+      clip(at(35));
+      expect(queries.state.phase).toBe('dragging');
+      expect(queries.state.contours).toHaveLength(0);
+
+      clip(at(30));
+      const restored = queries.cancelDrag();
+      expect(transport).toHaveBeenCalledTimes(2); // snapshot reused, no extra query
+      expect(restored.phase).toBe('ready');
+      expect(restored.plane?.origin_mm).toEqual([0, 0, 30]);
+      expect(restored.reused_from_plane_revision).toBe(settled30.plane_revision);
+      expect(restored.plane_revision).toBeGreaterThan(settled30.plane_revision);
+
+      // Late old-round 30 mm reply cannot overwrite the restored snapshot
+      resolveOld30({
+        ...old30Req, ok: true, section_status: 'empty', contours: [],
+        area_valid: false, material_area: null, raw_edge_count: 0, raw_vertex_count: 0,
+      });
+      await old30Promise;
+      expect(queries.state).toBe(restored);
+      expect(queries.state.material_area).toBe(804.24);
+
+      // Unsettled debounced nudge (31 mm < 120 ms) followed by drag to 35 mm -> restore 31 mm + cancelDrag() requeries 31 mm
+      clip(at(31));
+      queries.scheduleCommit({ debounceMs: 120 });
+      vi.advanceTimersByTime(40);
+      clip(at(35));
+      expect(queries.state.phase).toBe('dragging');
+      clip(at(31));
+      queries.cancelDrag();
+      await Promise.resolve();
+      expect(transport).toHaveBeenCalledTimes(3);
+      expect(transport.mock.calls[2][0].origin_mm).toEqual([0, 0, 31]);
+      expect(queries.state.plane?.origin_mm).toEqual([0, 0, 31]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
