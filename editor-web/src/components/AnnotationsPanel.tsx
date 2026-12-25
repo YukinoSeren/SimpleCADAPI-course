@@ -1,10 +1,12 @@
-import type { KeyboardEvent, Ref } from "react";
+import { useRef, type KeyboardEvent, type Ref } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/input";
 import { t } from "@/i18n";
 import type { AnnotationItem } from "@/scene/annotation-layer";
 import type { AnnotationDraft, AnnotationEditing, AnnotationModelStatus } from "@/lib/useAnnotations";
+
+export type RecordMessage = { readonly kind: "info" | "error" | "success"; readonly text: string };
 
 type Props = {
   annotations: readonly AnnotationItem[];
@@ -23,6 +25,11 @@ type Props = {
   onDelete: (id: string) => void;
   onStop: () => void;
   statuses?: ReadonlyMap<string, AnnotationModelStatus>;
+  /** IA-05 inspection record controls (present in the default source-mode editor). */
+  onSaveRecord?: () => void;
+  onImportRecord?: (file: File) => void;
+  recordBusy?: boolean;
+  recordMessage?: RecordMessage | null;
 };
 
 /** Editing keys stay with the text field; Esc cancels the edit instead of reaching a tool or section shortcut. */
@@ -38,12 +45,55 @@ function inputKeys(event: KeyboardEvent<HTMLTextAreaElement>, cancel: () => void
 export function AnnotationsPanel({
   annotations, active, draft, editing, hint, inputRef,
   onChangeDraft, onSubmitDraft, onCancelDraft, onChangeEdit, onSubmitEdit, onCancelEdit,
-  onEdit, onDelete, onStop, statuses,
+  onEdit, onDelete, onStop, statuses, onSaveRecord, onImportRecord, recordBusy = false, recordMessage = null,
 }: Props) {
-  if (!active && annotations.length === 0 && draft === null && editing === null && hint === null) return null;
+  const fileInput = useRef<HTMLInputElement | null>(null);
+  const hasRecordControls = onSaveRecord !== undefined && onImportRecord !== undefined;
+  if (!hasRecordControls && !active && annotations.length === 0 && draft === null && editing === null && hint === null && recordMessage === null) return null;
   const prompt = t("Click a model surface to add an annotation.");
   return (
     <section aria-label={t("Annotations")} className="mt-1 grid w-64 gap-2 rounded-md border bg-background p-2 text-sm shadow-sm">
+      {hasRecordControls && (
+        <div className="grid gap-1" data-inspection-record-controls>
+          <div className="flex flex-wrap gap-1">
+            <Button size="sm" type="button" variant="outline" onClick={onSaveRecord} disabled={recordBusy}>
+              {t("Save inspection record")}
+            </Button>
+            <Button size="sm" type="button" variant="outline" onClick={() => fileInput.current?.click()}>
+              {t("Import inspection record")}
+            </Button>
+            <input
+              ref={fileInput}
+              type="file"
+              accept=".json,application/json"
+              className="hidden"
+              aria-label={t("Inspection record file")}
+              data-testid="inspection-record-file"
+              onChange={(event) => {
+                const file = event.currentTarget.files?.[0] ?? null;
+                // Reset so choosing the same file again still fires `change` (repeated import must be possible).
+                event.currentTarget.value = "";
+                if (file) onImportRecord?.(file);
+              }}
+            />
+          </div>
+          {recordBusy && !recordMessage && (
+            <p role="status" className="text-xs text-muted-foreground">{t("Verifying the model revision…")}</p>
+          )}
+          {recordMessage && (
+            <p
+              role={recordMessage.kind === "error" ? "alert" : "status"}
+              className={
+                recordMessage.kind === "error"
+                  ? "whitespace-pre-wrap break-words text-xs text-destructive"
+                  : "whitespace-pre-wrap break-words text-xs text-muted-foreground"
+              }
+            >
+              {recordMessage.text}
+            </p>
+          )}
+        </div>
+      )}
       {active && draft === null && editing === null && hint !== prompt && (
         <p className="text-xs text-muted-foreground">{prompt}</p>
       )}

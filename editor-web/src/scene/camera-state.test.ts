@@ -1,8 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import * as THREE from 'three';
 import { TrackballControls } from 'three/addons/controls/TrackballControls.js';
 
-import { installProjectionSwitch, isOrthographic } from './camera-projection';
+import { PROJECTION_CHANGED_EVENT, installProjectionSwitch, isOrthographic } from './camera-projection';
 import { CameraRig } from './camera-rig';
 import { BRepRenderer, type CameraState } from './renderer';
 import { SceneView } from './scene-view';
@@ -130,6 +130,21 @@ describe('camera state save and restore', () => {
       expect(cssPoint(camera).distanceTo(beforePixels)).toBeLessThanOrEqual(2);
     },
   );
+
+  it('announces a restored projection so the viewport indicator follows an imported record', () => {
+    const target = new EventTarget();
+    vi.stubGlobal('window', target);
+    try {
+      const { camera, view } = harness(false);
+      const changed = vi.fn();
+      target.addEventListener(PROJECTION_CHANGED_EVENT, changed);
+      view.setCameraState(saved(true));
+      expect(changed).toHaveBeenCalledOnce();
+      expect(isOrthographic(camera)).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 
   it('restores a record without projection as perspective, even from an orthographic viewport', () => {
     const { camera, view } = harness(true);

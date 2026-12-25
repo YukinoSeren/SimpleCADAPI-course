@@ -276,6 +276,15 @@ function validateCamera(value: unknown, issues: Issues): InspectionRecordCamera 
     const distanceSquared = dx * dx + dy * dy + dz * dz;
     if (!(Number.isFinite(distanceSquared) && distanceSquared > 0)) {
       add(issues, 'invalid-value', 'camera.position', 'camera.position and camera.target must be a finite, non-zero distance apart');
+    } else if (up) {
+      // CameraRig.set normalizes up and calls lookAt; a zero cross product makes that view matrix singular/NaN.
+      const cx = up[1] * dz - up[2] * dy;
+      const cy = up[2] * dx - up[0] * dz;
+      const cz = up[0] * dy - up[1] * dx;
+      const cross = cx * cx + cy * cy + cz * cz;
+      if (!(Number.isFinite(cross) && cross > 0)) {
+        add(issues, 'invalid-value', 'camera.up', 'camera.up must not be collinear with the view direction');
+      }
     }
   }
   const fov = readNumber(v.fov_deg, 'camera.fov_deg', issues);

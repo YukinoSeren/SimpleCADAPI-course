@@ -103,5 +103,7 @@ export function useExplodeSteps(
   const planError = useSyncExternalStore(subscribeState, () => explodePlanError(previewState));
   const notice = useMemo<ExplodeNotice | null>(() => (planError ? { kind: "invalid", error: planError } : null), [planError]);
   const request = useCallback((action: ExplodeAction) => player.request(action), [player]);
-  return { state, notice, request };
+  /** IA-05 import commit: put every part back to the assembly at once (no transition frames). */
+  const resetInstant = useCallback(() => player.request("reset", { instant: true }), [player]);
+  return { state, notice, request, resetInstant };
 }

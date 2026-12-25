@@ -219,6 +219,27 @@ export function useAnnotations(
     if (editingRef.current?.id === id) setEditing(null);
   }, []);
 
+  /** The latest committed list (for the save transaction and transactional restore). */
+  const snapshot = useCallback((): readonly AnnotationItem[] => annotationsRef.current, []);
+
+  /** IA-05: replace the whole list with a validated record's annotations in one commit (never appends duplicates). */
+  const replaceAll = useCallback((items: readonly AnnotationItem[]) => {
+    const next = Object.freeze(items.map((item) => Object.freeze({ ...item })));
+    annotationsRef.current = next;
+    scopes.current.set(scopeRef.current, next);
+    setAnnotations(next);
+    viewRef.current?.setAnnotations(next);
+    for (const item of next) {
+      const match = /^note-(\d+)$/.exec(item.id);
+      if (match) idCounter.current = Math.max(idCounter.current, Number(match[1]));
+    }
+    draftRef.current = null;
+    editingRef.current = null;
+    setDraft(null);
+    setEditing(null);
+    setHint(null);
+  }, [viewRef]);
+
   // Model identity for the panel: the same shared binding rule as the overlay decides whether an old note is restored
   // after a rebinding (gate open, unique occurrence, equal definitionBindingKeys) or marked on its card.  The binding
   // id and gate change only with publish attempts, not with frames or camera moves.
@@ -286,5 +307,7 @@ export function useAnnotations(
     cancelEdit,
     remove,
     exitAnnotation,
+    snapshot,
+    replaceAll,
   };
 }

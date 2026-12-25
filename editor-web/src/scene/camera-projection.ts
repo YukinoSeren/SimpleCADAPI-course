@@ -8,6 +8,9 @@ import * as THREE from 'three';
 /** Whether the camera currently projects orthographically. */
 export const isOrthographic = (camera: THREE.Camera): boolean => camera.userData.orthographic === true;
 
+/** Window event fired when a saved camera changes the viewport projection (IA-05 import); UI controls follow it. */
+export const PROJECTION_CHANGED_EVENT = 'sca:projection-changed';
+
 /** Respect the active projection whenever Three.js or the viewport updates the camera. */
 export function installProjectionSwitch(camera: THREE.PerspectiveCamera, distance: () => number): void {
   const updatePerspective = camera.updateProjectionMatrix.bind(camera);

@@ -77,6 +77,71 @@ CLIENT_SESSION_HEADER = "X-Sca-Client-Session"
 and binding it scopes which pending section query a newer one replaces (see :meth:`WorkspaceState.serve_query`)."""
 
 
+def _revision_model_matches_preview(result: Any, nodes: list[dict] | None) -> bool:
+    """Whether a verified E-02b revision describes the model its preview nodes draw: same occurrences and placements."""
+    if result.status != "verified" or result.payload is None or not nodes:
+        return False
+    # Surfaces shown beside the product (loose-surface) are not product occurrences and are not part of E-02b's model.
+    product_nodes = [
+        node for node in nodes
+        if not (isinstance(node, Mapping) and node.get("kind") == "loose-surface")
+    ]
+    if not product_nodes:
+        return False
+    model = result.payload.get("model")
+    if not isinstance(model, Mapping):
+        return False
+    occurrences = model.get("occurrences")
+    if not isinstance(occurrences, list) or len(occurrences) != len(product_nodes):
+        return False
+    def path_of(node: Mapping[str, Any]) -> tuple[str, ...] | None:
+        occurrence_key = node.get("occurrence_key")
+        if not isinstance(occurrence_key, str):
+            return None
+        kind = node.get("kind")
+        if kind == "assembly-occurrence":
+            parts = occurrence_key.split("/")
+            return tuple(parts[2:]) if len(parts) >= 2 and parts[0] == "occ" else None
+        if kind == "part-root":
+            return () if occurrence_key.startswith("part/") else None
+        return None
+    expected: list[tuple[tuple[str, ...], str, Mapping[str, Any]]] = []
+    for node in product_nodes:
+        if not isinstance(node, Mapping):
+            return False
+        path = path_of(node)
+        transform = node.get("transform")
+        definition = node.get("definition_id")
+        if path is None or not isinstance(transform, Mapping) or not isinstance(definition, str):
+            return False
+        expected.append((path, definition, transform))
+    actual: list[tuple[tuple[str, ...], str, Mapping[str, Any]]] = []
+    for occurrence in occurrences:
+        if not isinstance(occurrence, Mapping):
+            return False
+        path = occurrence.get("path")
+        placement = occurrence.get("placement")
+        definition = occurrence.get("definition")
+        if not isinstance(path, list) or not all(isinstance(part, str) for part in path) or not isinstance(placement, Mapping) or not isinstance(definition, str):
+            return False
+        actual.append((tuple(path), definition, placement))
+    if sorted((path, definition) for path, definition, _ in expected) != sorted((path, definition) for path, definition, _ in actual):
+        return False
+    by_key = {(path, definition): transform for path, definition, transform in expected}
+    for path, definition, placement in actual:
+        transform = by_key[(path, definition)]
+        for key in ("origin", "x_axis", "y_axis", "z_axis"):
+            left, right = transform.get(key), placement.get(key)
+            if not isinstance(left, list) or not isinstance(right, list) or len(left) != 3 or len(right) != 3:
+                return False
+            for a, b in zip(left, right):
+                if not isinstance(a, (int, float)) or isinstance(a, bool) or not isinstance(b, (int, float)) or isinstance(b, bool):
+                    return False
+                if abs(float(a) - float(b)) > 1e-6:
+                    return False
+    return True
+
+
 class QueryOutcome(NamedTuple):
     """How a query a route put to the kernel ended (:meth:`WorkspaceState.serve_query`).
 
@@ -231,6 +296,10 @@ class WorkspaceState:
         self._publish_signature: str | None = None
         self._signing: _Signing | None = None
         self._signing_lock = threading.Lock()
+        # The signature taken for each published binding (IA-05's stable-revision transport): a binding's model and
+        # signature belong to the same settle, so a revision requested for that binding is checked against the inputs
+        # of the build it names.  Keep only the recent ones (older bindings are no longer current).
+        self._binding_signings: OrderedDict[str, _Signing] = OrderedDict()
         self._stopped = False
         self._selection_code: str | None = None
         self._selection_busy = False
@@ -1165,6 +1234,20 @@ class WorkspaceState:
             signing, self._signing = self._signing, None
         return signing
 
+    def register_publish_signing(self, binding_id: str, signing: "_Signing | None") -> None:
+        """Remember *signing* as the signature of *binding_id*'s accepted model (IA-05 stable revision)."""
+        if signing is None or not binding_id:
+            return
+        with self._signing_lock:
+            self._binding_signings[binding_id] = signing
+            self._binding_signings.move_to_end(binding_id)
+            while len(self._binding_signings) > 16:
+                self._binding_signings.popitem(last=False)
+
+    def take_published_signing(self, binding_id: str) -> "_Signing | None":
+        with self._signing_lock:
+            return self._binding_signings.get(binding_id)
+
     def set_preview(self, data: bytes) -> bool:
         """Take *data* (a full preview, or one with parts the store already holds) as the latest model.
 
@@ -1625,6 +1708,86 @@ class WorkspaceState:
             status = 400 if code in ("invalid_request", "invalid_selection") else 500 if code == "internal_error" else 409 if code == "stale_model" else 422
             return status, {"ok": False, "error_code": code, "message": str(answer.get("message") or code), **echo}
         return 200, {**answer, **echo}
+
+    def model_revision_reply(self, body: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Answer ``/api/model/revision`` for *body*: ``(HTTP status, JSON reply)``.
+
+        Runs off the event loop: the signature of the binding's publish may still be finishing, and E-02b verifies the
+        notebook with its own fresh run.  The binding decision is made before and after that work; a changed binding,
+        preview model or source/parameter signature never stamps the old revision on the new model.
+        """
+        from ..runtime.provenance import model_revision
+
+        def counter(value: Any) -> bool:
+            return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 9007199254740991
+
+        def identifier(value: Any) -> bool:
+            return isinstance(value, str) and bool(value)
+
+        fields = ("server_instance_id", "activation_epoch", "kernel_epoch", "binding_id")
+        echo = {name: body.get(name) for name in fields if isinstance(body, dict) and name in body}
+        if isinstance(body, dict) and counter(body.get("request_id")):
+            echo["request_id"] = body["request_id"]
+
+        def refusal_reply(refusal: tuple[str, str]) -> tuple[int, dict[str, Any]]:
+            code, message = refusal
+            status = 400 if code == "invalid_request" else 409
+            return status, {"ok": False, "error_code": code, "message": message, **echo}
+
+        refusal = self.query_refusal(body)
+        if isinstance(body, dict) and not counter(body.get("request_id")):
+            refusal = ("invalid_request", "request_id must be a counter (an integer from 0 to 2^53 - 1)")
+        if refusal is not None:
+            return refusal_reply(refusal)
+
+        with self.publish.lock:
+            current = self.publish.current
+        binding_id = current.binding_id
+        notebook = self.notebook
+        with self._rebuild_cond:
+            if self._pending_params or self._rebuild_inflight:
+                return refusal_reply(("not_ready", "parameters are still being applied to the model"))
+        if notebook is None or binding_id is None:
+            return refusal_reply(("not_ready", "no readable notebook and binding"))
+        signing = self.take_published_signing(binding_id)
+        if signing is None:
+            return refusal_reply(("not_ready", "the published model has no recorded input signature yet"))
+        if not signing.done.wait(30):
+            return refusal_reply(("not_ready", "the published model's input signature is still being computed"))
+        signature = signing.value
+        if signature is None:
+            return refusal_reply(("not_ready", "the published model has no readable input signature"))
+        try:
+            if self._signature(notebook) != signature:
+                return refusal_reply(("stale_model", "the notebook or its parameters changed since this model was published"))
+        except (OSError, ValueError):
+            return refusal_reply(("not_ready", "the notebook's source or parameters cannot be read"))
+        model_before = self.model_identity()
+        nodes = self.scene_nodes
+        try:
+            result = model_revision(notebook, root=self.workspace)
+        except Exception as error:  # noqa: BLE001 - E-02b normally returns unverifiable; an unexpected failure is a transport error
+            return 500, {"ok": False, "error_code": "internal_error", "message": f"the revision run failed ({type(error).__name__})", **echo}
+
+        # The binding or the model may have changed while the revision was verified: never answer for the old run.
+        after = self.query_refusal(body)
+        if after is not None:
+            return refusal_reply(after)
+        if self.model_identity() != model_before:
+            return refusal_reply(("stale_model", "the model or binding changed while its revision was computed"))
+        try:
+            if self._signature(notebook) != signature:
+                return refusal_reply(("stale_model", "the notebook or its parameters changed while its revision was computed"))
+        except (OSError, ValueError):
+            return refusal_reply(("stale_model", "the notebook's source or parameters changed while its revision was computed"))
+        if result.status == "verified" and not _revision_model_matches_preview(result, nodes):
+            return refusal_reply(("stale_model", "the verified revision is not of the model currently displayed"))
+        return 200, {
+            "ok": True,
+            **echo,
+            "notebook": self._notebook_key(notebook),
+            "model_revision": result.to_wire(),
+        }
 
     def model_identity(self) -> tuple:
         """The model on the pages now: its session and preview bytes (compared by value: a republish of the same bytes
@@ -2507,14 +2670,22 @@ def create_app(state: WorkspaceState) -> Starlette:
         # The pages have the model.  Filing it on disk (and the snapshot an agent reads) wait for nothing: the kernel
         # that posted it is released now and goes on.
         hub.broadcast({"type": "status", "error": ""})  # the model is fine again: clear a stale "no product yet"
+        signed = state.take_signing()
+        bound = envelope.get("state") or {}
+        if (
+            signed is not None
+            and partial is None
+            and bound.get("publish_status") == "complete"
+            and isinstance(bound.get("binding_id"), str)
+        ):
+            state.register_publish_signing(bound["binding_id"], signed)
         threading.Thread(
             target=state.after_publish,
             # the model before a failing step is not filed: a restart restores only a whole model
-            args=(arrived, len(body), state.take_signing(), None if partial else state.latest_preview_bytes),
+            args=(arrived, len(body), signed, None if partial else state.latest_preview_bytes),
             name="after-publish",
             daemon=True,
         ).start()
-        bound = envelope.get("state") or {}
         binding = (
             # the binding the server gave this model: the kernel binds the scene it posted under it (E-02c)
             {name: bound.get(name) for name in ("binding_id", "server_instance_id", "activation_epoch", "kernel_epoch")}
@@ -2541,6 +2712,22 @@ def create_app(state: WorkspaceState) -> Starlette:
     async def preview_state(request: Request) -> JSONResponse:
         """The current publish state, plan included (what a page reconnecting is sent first)."""
         return JSONResponse(state.publish.current.to_wire())
+
+    async def model_revision(request: Request) -> JSONResponse:
+        """The stable revision (E-02b) of the model the current binding names (IA-05's minimal transport).
+
+        The request carries the current inspection identity and a page-monotonic ``request_id``.  The revision is
+        computed for the open notebook with the saved parameters, after the binding's publish signature is known;
+        it is returned only if the signature, preview model and binding identity are unchanged across the computation.
+        """
+        try:
+            body = await request.json()
+        except ValueError:
+            return JSONResponse({"ok": False, "error_code": "invalid_request", "message": "the body is not JSON"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"ok": False, "error_code": "invalid_request", "message": "the body is not an object"}, status_code=400)
+        status, reply = await asyncio.to_thread(state.model_revision_reply, body)
+        return JSONResponse(reply, status_code=status)
 
     async def resolve_binding(request: Request) -> JSONResponse:
         """What the current binding resolves a query's instances and entities to (E-02c): the query identity of
@@ -2930,6 +3117,7 @@ def create_app(state: WorkspaceState) -> Starlette:
         Route("/api/runtime/preview", push_preview, methods=["POST"]),
         Route("/api/preview/latest", latest_preview, methods=["GET"]),
         Route("/api/preview/state", preview_state, methods=["GET"]),
+        Route("/api/model/revision", model_revision, methods=["POST"]),
         Route("/api/preview/refine", refine_preview, methods=["POST"]),
         Route("/api/binding/resolve", resolve_binding, methods=["POST"]),
         Route("/api/measure", measure, methods=["POST"]),

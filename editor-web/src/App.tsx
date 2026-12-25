@@ -7,7 +7,7 @@ import { Dock } from "@/components/Dock";
 import { FeatureDialog, type DialogRequest } from "@/components/FeatureDialog";
 import { SelectionBar } from "@/components/SelectionBar";
 import { ExplodeStepsPanel } from "@/components/ExplodeStepsPanel";
-import { AnnotationsPanel } from "@/components/AnnotationsPanel";
+import { AnnotationsPanel, type RecordMessage } from "@/components/AnnotationsPanel";
 import { AnnotationsOverlay } from "@/components/AnnotationsOverlay";
 import { SectionHandle } from "@/components/SectionHandle";
 import { SectionPanel, useSectionTool } from "@/components/SectionPanel";
@@ -60,7 +60,15 @@ import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/componen
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { deleteNotebook, getWorkspace, newNotebook, openNotebook, postViewport, type ModuleRow, type NotebookRow } from "@/lib/api";
 import { SURFACE_NODE_PREFIX, isSurfaceNode, parsePreview, previewSummary, type PreviewPart } from "@/lib/preview";
-import { PreviewStateStore } from "@/lib/preview-state";
+import { PreviewStateStore, type PreviewState } from "@/lib/preview-state";
+import { modelRevisionRequest, requestModelRevision, type RevisionLoadResult } from "@/lib/model-revision-transport";
+import { checkRecordRevision } from "@/lib/inspection-record";
+import {
+  InspectionImportCoordinator, anchorsStillResolve, annotationRecordOf, commitInspectionRestore,
+  isSameImportBinding, performInspectionImport, performInspectionSave,
+  resolveAnnotationRecords, type AnchorProblem, type AnchorSource, type ImportOutcome,
+  type SaveOutcome,
+} from "@/lib/inspection-session";
 import { closedLoop, gordonFamilies, loopNormal } from "@/lib/curve-net";
 import { EnvelopeSocket, type Envelope } from "@/lib/envelope";
 import { emptyDoc, normalizeDoc } from "@/lib/sketch";
@@ -94,6 +102,136 @@ const ALL_MODES: { mode: SelectionMode; label: string; key: string }[] = [
 ];
 /** What a click can pick; sketches and curves are manual mode's. */
 const MODES = ALL_MODES.filter((item) => MANUAL_MODE || item.mode !== "sketch");
+
+/** The live occurrence map records are resolved against (IA-05). */
+function anchorSourceOf(view: SceneView | null): AnchorSource {
+  return {
+    nodeIdForOccurrence: (occurrenceKey) => view?.nodeIdForOccurrence(occurrenceKey) ?? null,
+    nodeOccurrence: (nodeId) => view?.engine.nodeOccurrence(nodeId) ?? null,
+  };
+}
+
+function anchorProblemLine(problem: AnchorProblem): string {
+  return problem.problem === "occurrence"
+    ? t("Annotation {{id}}: occurrence {{value}} cannot be located in the current model.", { id: problem.id, value: problem.value })
+    : t("Annotation {{id}}: node {{value}} cannot be located in the current model.", { id: problem.id, value: problem.value });
+}
+
+function formatAnchorProblems(problems: readonly AnchorProblem[]): string {
+  return problems.map(anchorProblemLine).join("\n");
+}
+
+function revisionProblemText(problem: unknown): string {
+  if (typeof problem === "string") return problem;
+  if (typeof problem === "object" && problem !== null) {
+    const record = problem as Record<string, unknown>;
+    const message = typeof record.message === "string" ? record.message : typeof record.code === "string" ? record.code : "";
+    const file = typeof record.file === "string" && record.file.length > 0 ? record.file : "";
+    if (message) return file ? `${file}: ${message}` : message;
+  }
+  return String(problem);
+}
+
+function formatRevisionProblems(problems: readonly unknown[]): string {
+  return problems.map(revisionProblemText).filter((text) => text.length > 0).join("; ");
+}
+
+function downloadInspectionJson(json: string, notebookPath: string): void {
+  const stem = (notebookPath.split("/").pop() ?? "inspection").replace(/\.[^.]+$/, "") || "inspection";
+  const blob = new Blob([json], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = `${stem}.inspection.json`;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 0);
+}
+
+function notReadyMessage(reason: string, detail?: string): string {
+  switch (reason) {
+    case "disconnected":
+      return t("Not connected to the editor service. Reconnect and retry.");
+    case "no-state":
+      return t("No model state is available yet. Wait for the model to publish, then retry.");
+    case "publish":
+      return t("The model publish has not completed. Wait for a complete publish, then retry.");
+    case "binding":
+      return t("The model binding is not ready. Wait until the model is bound, then retry.");
+    case "viewport":
+      return t("The viewport has not applied the current model yet. Wait for it to load, then retry.");
+    case "stale_model":
+      return t("Model parameters or binding changed while verifying. Wait for the model to settle, then retry.");
+    case "not_ready":
+      return detail
+        ? t("The stable model revision is not ready yet: {{detail}}", { detail })
+        : t("The stable model revision is not ready yet. Wait for the model to settle, then retry.");
+    default:
+      return detail ?? reason;
+  }
+}
+
+function importOutcomeMessage(outcome: Exclude<ImportOutcome, { kind: "imported" } | { kind: "superseded" }>): RecordMessage {
+  switch (outcome.kind) {
+    case "not-ready":
+      return { kind: "error", text: notReadyMessage(outcome.reason, outcome.message) };
+    case "read-failed":
+      return { kind: "error", text: t("Could not read the selected file: {{message}}", { message: outcome.message }) };
+    case "invalid-record": {
+      const lines = outcome.errors.map((error) => (error.path ? `${error.path}: ${error.message}` : error.message));
+      return { kind: "error", text: `${t("The inspection record is invalid:")}\n${lines.join("\n")}` };
+    }
+    case "revision-failed":
+      return { kind: "error", text: t("Could not verify the model revision: {{message}}", { message: outcome.message }) };
+    case "unverifiable": {
+      const reasons = formatRevisionProblems(outcome.problems) || outcome.message;
+      return { kind: "error", text: t("The current model's stable revision cannot be verified: {{reasons}}", { reasons }) };
+    }
+    case "version-mismatch":
+      return { kind: "error", text: t("Model version mismatch. Open the corresponding model and import again.") };
+    case "rejected-version":
+      if (outcome.verdict.verdict === "legacy-signature") {
+        return { kind: "error", text: t("This record only has the old preview signature and no stable modelRevision, so it cannot be imported formally.") };
+      }
+      return { kind: "error", text: t("This record has no valid stable modelRevision and cannot be imported formally.") };
+    case "anchors-unresolved":
+      return {
+        kind: "error",
+        text: `${t("Some annotation anchors cannot be located in the current model; nothing was imported:")}\n${formatAnchorProblems(outcome.problems)}`,
+      };
+    case "stale-before-commit":
+      return { kind: "error", text: t("The model or binding changed during import. Nothing was imported; retry when the model is ready.") };
+    case "commit-failed":
+      return outcome.rolledBack
+        ? { kind: "error", text: t("Import failed: {{message}}. The previous view was restored.", { message: outcome.message }) }
+        : { kind: "error", text: t("Import failed: {{message}}. Another operation or model change owns the view, so no rollback was applied.", { message: outcome.message }) };
+  }
+}
+
+function saveOutcomeMessage(outcome: Exclude<SaveOutcome, { kind: "saved" }>): RecordMessage {
+  switch (outcome.kind) {
+    case "not-ready":
+      return { kind: "error", text: notReadyMessage(outcome.reason, outcome.message) };
+    case "revision-failed":
+      return { kind: "error", text: t("Could not verify the model revision: {{message}}", { message: outcome.message }) };
+    case "unverifiable": {
+      const reasons = formatRevisionProblems(outcome.problems) || outcome.message;
+      return { kind: "error", text: t("The current model's stable revision cannot be verified: {{reasons}}", { reasons }) };
+    }
+    case "mapping-incomplete":
+      return {
+        kind: "error",
+        text: `${t("Instance mapping is not ready; check these annotations and retry:")}\n${formatAnchorProblems(outcome.problems)}`,
+      };
+    case "invalid-record": {
+      const lines = outcome.errors.map((error) => (error.path ? `${error.path}: ${error.message}` : error.message));
+      return { kind: "error", text: `${t("The inspection record could not be built:")}\n${lines.join("\n")}` };
+    }
+    case "stale":
+      return { kind: "error", text: t("The model or binding changed while saving. Nothing was saved; retry when the model is ready.") };
+  }
+}
 
 /** Editor application: left = notebook (cells, workspace), middle = the live
  * model, right = the selection. The model is the in-memory scadpkg the kernel
@@ -151,6 +289,12 @@ export function App() {
   const [currentPath, setCurrentPath] = useState<string | null>(null);
   const [kernelAlive, setKernelAlive] = useState(false);
   const [status, setStatus] = useState(() => t("Connecting…"));
+  const [recordBusy, setRecordBusy] = useState(false);
+  const [recordMessage, setRecordMessage] = useState<RecordMessage | null>(null);
+  const recordBusyRef = useRef(false);
+  const saveRequestId = useRef(0);
+  const revisionRequestId = useRef(0);
+  const [importCoordinator] = useState(() => new InspectionImportCoordinator());
 
   const [params, setParams] = useState<ParamMeta[]>([]);
   const [cells, setCells] = useState<NotebookCell[]>([]);
@@ -1784,6 +1928,188 @@ export function App() {
     annotation.start();
   };
 
+  // Keep the latest hook handles for asynchronous record transactions (their callbacks may run after a render).
+  const annotationRef = useRef(annotation);
+  annotationRef.current = annotation;
+  const measurementRef = useRef(measurement);
+  measurementRef.current = measurement;
+  const explodeRef = useRef(explode);
+  explodeRef.current = explode;
+  const sectionRef = useRef(section);
+  sectionRef.current = section;
+
+  const loadStableRevision = async (state: PreviewState): Promise<RevisionLoadResult> => {
+    const request = modelRevisionRequest(state, ++revisionRequestId.current);
+    if (!request) return { ok: false, status: 409, code: "not_ready", message: "the model binding is not ready" };
+    return requestModelRevision(request);
+  };
+  const finishRecordOperation = (message: RecordMessage | null) => {
+    recordBusyRef.current = false;
+    setRecordBusy(false);
+    setRecordMessage(message);
+  };
+
+  const handleSaveRecord = async () => {
+    if (recordBusyRef.current) return;
+    const notebookPath = currentPath;
+    if (!notebookPath) {
+      setRecordMessage({ kind: "error", text: t("Open a SimpleCAD notebook before saving an inspection record.") });
+      return;
+    }
+    const requestId = ++saveRequestId.current;
+    recordBusyRef.current = true;
+    setRecordBusy(true);
+    setRecordMessage(null);
+    let outcome: SaveOutcome;
+    try {
+      outcome = await performInspectionSave({
+        notebook: notebookPath,
+        gate: () => previewState.gate(),
+        loadRevision: loadStableRevision,
+        annotations: () => annotationRef.current.snapshot(),
+        camera: () => {
+          const view = viewRef.current;
+          if (!view) throw new Error(t("The viewport is not ready."));
+          return view.getCameraState();
+        },
+        resolveMapping: (annotations, state) => {
+          const result = resolveAnnotationRecords(annotations.map(annotationRecordOf), anchorSourceOf(viewRef.current), {
+            bindingId: state.bindingId,
+            modelRevision: "",
+          });
+          return result.ok ? [] : result.problems;
+        },
+      });
+    } catch (error) {
+      if (requestId !== saveRequestId.current) return;
+      finishRecordOperation({
+        kind: "error",
+        text: t("Could not save the inspection record: {{message}}", { message: error instanceof Error ? error.message : String(error) }),
+      });
+      return;
+    }
+    if (requestId !== saveRequestId.current) return;
+    if (outcome.kind === "saved") {
+      downloadInspectionJson(outcome.json, notebookPath);
+      finishRecordOperation({
+        kind: "success",
+        text: t("Saved {{count}} annotations to the inspection record JSON.", { count: outcome.record.annotations.length }),
+      });
+    } else {
+      finishRecordOperation(saveOutcomeMessage(outcome));
+    }
+  };
+
+  const handleImportRecord = async (file: File) => {
+    saveRequestId.current += 1; // a save still in flight no longer owns the record UI
+    recordBusyRef.current = true;
+    setRecordBusy(true);
+    setRecordMessage(null);
+    let outcome: ImportOutcome;
+    let pending: Promise<ImportOutcome>;
+    try {
+      pending = performInspectionImport(
+        () => file.text(),
+        importCoordinator,
+        {
+          gate: () => previewState.gate(),
+          loadRevision: async (state: PreviewState) => loadStableRevision(state),
+          resolve: (record, state, revision) => {
+            const view = viewRef.current;
+            return resolveAnnotationRecords(record.annotations, anchorSourceOf(view), {
+              bindingId: state.bindingId,
+              modelRevision: revision.modelRevision ?? "",
+              ...(view?.engine.presentedFrame ? { poseRevision: view.engine.presentedFrame.poseRevision } : {}),
+            });
+          },
+          recheck: (plan, state) => {
+            if (!isSameImportBinding(plan, state)) return "binding";
+            const view = viewRef.current;
+            if (!view) return "viewport";
+            if (view.engine.currentBindingId !== state.bindingId) return "mapping";
+            if (!anchorsStillResolve(plan, anchorSourceOf(view))) return "mapping";
+            const verdict = checkRecordRevision(plan.record, {
+              status: "verified",
+              model_revision: plan.modelRevision,
+            });
+            return verdict.accepted ? null : "version";
+          },
+          snapshot: () => {
+            const view = viewRef.current;
+            return {
+              camera: view?.getCameraState() ?? null,
+              annotations: annotationRef.current.snapshot(),
+            };
+          },
+          apply: (plan) => {
+            const view = viewRef.current;
+            if (!view) throw new Error(t("The viewport is not ready."));
+            commitInspectionRestore(plan, {
+              stopCameraAnimation: () => view.rig.cancelAnimation(),
+              resetExplode: () => explodeRef.current.resetInstant(),
+              closeSection: () => sectionRef.current.close(),
+              stopAnnotations: () => {
+                annotationRef.current.stop?.();
+                annotationRef.current.exitAnnotation();
+              },
+              stopMeasurement: () => {
+                measurementRef.current.stop?.();
+                measurementRef.current.clear();
+              },
+              setCamera: (camera) => view.setCameraState({
+                position: [camera.position[0], camera.position[1], camera.position[2]],
+                target: [camera.target[0], camera.target[1], camera.target[2]],
+                up: [camera.up[0], camera.up[1], camera.up[2]],
+                fov_deg: camera.fov_deg,
+                width: camera.width,
+                height: camera.height,
+                ...(camera.projection === undefined ? {} : { projection: camera.projection }),
+              }),
+              setAnnotations: (items) => annotationRef.current.replaceAll(items),
+              requestFrame: () => view.engine.requestFrame(),
+            });
+          },
+          rollback: (snapshot) => {
+            const view = viewRef.current;
+            annotationRef.current.replaceAll(snapshot.annotations);
+            if (view && snapshot.camera) view.setCameraState(snapshot.camera);
+            view?.engine.requestFrame();
+          },
+        },
+      );
+    } catch (error) {
+      if (importCoordinator.latestId !== null && recordBusyRef.current) {
+        finishRecordOperation({
+          kind: "error",
+          text: t("Could not import the inspection record: {{message}}", { message: error instanceof Error ? error.message : String(error) }),
+        });
+      }
+      return;
+    }
+    const operationId = importCoordinator.latestId;
+    try {
+      outcome = await pending;
+    } catch (error) {
+      if (operationId === null || importCoordinator.latestId !== operationId) return;
+      finishRecordOperation({
+        kind: "error",
+        text: t("Could not import the inspection record: {{message}}", { message: error instanceof Error ? error.message : String(error) }),
+      });
+      return;
+    }
+    // A newer import invalidates this one: its late outcome must not replace the newer message/state.
+    if (outcome.owner.id !== importCoordinator.latestId) return;
+    if (outcome.kind === "superseded") return;
+    if (outcome.kind === "imported") {
+      finishRecordOperation({
+        kind: "success",
+        text: t("Imported {{count}} annotations and restored the saved camera.", { count: outcome.plan.annotations.length }),
+      });
+    } else {
+      finishRecordOperation(importOutcomeMessage(outcome));
+    }
+  };
+
   const viewportHighlights = useMemo(() => {
     if (!measurement.active) {
       return [...selection, ...livePickedSurfaces.map((name) => ({ nodeId: SURFACE_NODE_PREFIX + name, entityId: null }))];
@@ -1928,6 +2254,10 @@ export function App() {
                           onDelete={annotation.remove}
                           onStop={() => annotation.stop?.()}
                           statuses={annotation.statuses}
+                          onSaveRecord={handleSaveRecord}
+                          onImportRecord={handleImportRecord}
+                          recordBusy={recordBusy}
+                          recordMessage={recordMessage}
                         />
                       </div>
                     )}

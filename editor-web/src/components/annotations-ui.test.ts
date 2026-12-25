@@ -116,6 +116,34 @@ describe('annotations panel', () => {
     const pending = new Map<string, 'model-changed' | 'unverified'>([['note-1', 'unverified']]);
     expect(panel({ annotations: [ITEM], statuses: pending })).toContain('Pending model check');
   });
+
+  it('shows the inspection record controls even with no notes and accepts JSON files', () => {
+    const html = panel({ onSaveRecord: () => {}, onImportRecord: () => {} });
+    expect(html).toContain('data-inspection-record-controls');
+    expect(html).toContain('Save inspection record');
+    expect(html).toContain('Import inspection record');
+    expect(html).toContain('type="file"');
+    expect(html).toContain('accept=".json,application/json"');
+    expect(html).toContain('data-testid="inspection-record-file"');
+  });
+
+  it('disables Save while a transaction is busy, keeps Import available to supersede it, and shows messages', () => {
+    const busy = panel({
+      onSaveRecord: () => {}, onImportRecord: () => {}, recordBusy: true,
+      recordMessage: { kind: 'error', text: '模型版本不符' },
+    });
+    expect(busy.match(/disabled=""/g)?.length).toBe(1);
+    expect(busy.match(/<button[^>]*>Save inspection record/)?.[0]).toContain('disabled=""');
+    expect(busy.match(/<button[^>]*>Import inspection record/)?.[0]).not.toContain('disabled=""');
+    expect(busy).toContain('role="alert"');
+    expect(busy).toContain('模型版本不符');
+    const status = panel({
+      onSaveRecord: () => {}, onImportRecord: () => {},
+      recordMessage: { kind: 'success', text: '已导入 2 条批注' },
+    });
+    expect(status).toContain('role="status"');
+    expect(status).toContain('已导入 2 条批注');
+  });
 });
 
 describe('annotations overlay', () => {
