@@ -152,6 +152,24 @@ def _model_digests_match(expected: Any, actual: Any) -> bool:
     return True
 
 
+class _NotebookDependencies(NamedTuple):
+    files: set[Path]
+    modules: dict[str, Path]
+    inputs: set[Path]
+    child_inputs: dict[Path, frozenset[Path]]
+
+    def modules_to_reload(self, changed: set[Path]) -> set[str] | None:
+        """None means only rerun use cells. Even an empty set reruns the entry notebook's setup."""
+        direct = not changed.isdisjoint(self.modules.values()) or not changed.isdisjoint(self.inputs)
+        names = set(self.modules) if direct else set()
+        # A child may read a declared input at import time. Its Python module stays cached across use()
+        # calls when only the data changed, even though the child's cell digest has changed.
+        for child, inputs in self.child_inputs.items():
+            if not changed.isdisjoint(inputs):
+                names.update(notebook_modules(child))
+        return names if direct or names else None
+
+
 class QueryOutcome(NamedTuple):
     """How a query a route put to the kernel ended (:meth:`WorkspaceState.serve_query`).
 
@@ -519,7 +537,7 @@ class WorkspaceState:
 
         from ..build.keys import generator_profile
 
-        files, _own, _inputs = self._dependency_files(notebook)
+        files = self._dependency_files(notebook).files
         files.add(notebook)
         config = read_notebook_config(notebook)
         payload = {
@@ -662,18 +680,16 @@ class WorkspaceState:
         local modules the notebook itself imports: the kernel has them loaded,
         so a change needs a reload and a rerun of every cell.  *own_inputs* are
         the project files its header lists (``inputs``, data the cells read):
-        nothing to reload, but any cell may read them, so every cell reruns.
-        The rest are the notebooks it runs with ``use`` (and the modules and data
-        those use) and the module open in the module view: ``use`` runs a child
-        headless, outside the kernel's dataflow, so marimo never sees an edit to
-        it; the editor does and reruns the cells that call ``use`` (the children's
-        own cell cache, keyed by their files, decides what is rebuilt).
+        setup and local modules may read them during initialization.
+        Child inputs are watched too, but stay associated with the child whose
+        imports must be refreshed, even for a nested ``use`` call.
         """
         files: set[Path] = set()
         own: set[Path] = set()
         inputs: set[Path] = set()
         if self.notebook is not None:
-            files, own, inputs = self._dependency_files(self.notebook)
+            deps = self._dependency_files(self.notebook)
+            files, own, inputs = deps.files, set(deps.modules.values()), deps.inputs
         if self.module_path is not None:
             files.add(self.module_path)
         mtimes: dict[Path, int] = {}
@@ -684,14 +700,15 @@ class WorkspaceState:
                 mtimes[path] = 0
         return mtimes, own, inputs
 
-    def _dependency_files(self, notebook: Path) -> tuple[set[Path], set[Path], set[Path]]:
-        """What *notebook* depends on: ``(files, own_modules, own_inputs)``."""
+    def _dependency_files(self, notebook: Path) -> _NotebookDependencies:
+        """Collect the watched graph without losing which notebook declared each input."""
         entries = {entry.path: entry for entry in scan_workspace(self.workspace)}
         start = notebook.relative_to(self.workspace).as_posix()
-        own = set(notebook_modules(notebook).values())
+        modules = notebook_modules(notebook)
+        child_inputs: dict[Path, frozenset[Path]] = {}
         config = read_notebook_config(notebook)
         inputs = set(input_files(config)) if config is not None else set()
-        files = own | inputs
+        files = set(modules.values()) | inputs
         seen: set[str] = set()
         pending = list(entries[start].uses) if start in entries else []
         while pending:
@@ -704,9 +721,10 @@ class WorkspaceState:
                 files.update(self.workspace / module for module in entries[path].modules)
                 child = read_notebook_config(self.workspace / path)
                 if child is not None:
-                    files |= set(input_files(child))
+                    child_inputs[child.path] = input_files(child)
+                    files.update(child_inputs[child.path])
         files |= {self.workspace / path for path in seen}
-        return files, own, inputs
+        return _NotebookDependencies(files, modules, inputs, child_inputs)
 
     def _watch_files(self, kernel: MarimoKernel) -> None:
         while not kernel._stop.is_set():
@@ -1073,6 +1091,7 @@ class WorkspaceState:
 
     def _propagate(self) -> None:
         """Serialized, coalescing: one reload covers every change that arrived meanwhile."""
+        kernel = None
         try:
             while True:
                 with self._module_lock:
@@ -1081,25 +1100,23 @@ class WorkspaceState:
                         self._module_busy = False
                         return
                 kernel = self.kernel
-                if kernel is None:
+                if kernel is None or self.notebook is None:
                     continue
-                own_names = self._own_module_names()
-                _mtimes, _own, own_inputs = self._watched_files()
-                if any(file in paths for file in own_names.values()):
-                    shown = ", ".join(Path(path).name for path in sorted(paths))
+                reload_names = self._dependency_files(self.notebook).modules_to_reload(paths)
+                if reload_names is not None:
+                    shown = ", ".join(path.name for path in sorted(paths))
                     self.hub.broadcast({"type": "status", "working": f"reloading {shown}…"})
-                    self.capture_dependency_inputs()
-                    kernel.reload_modules(list(own_names))
-                    kernel.wait_idle(300)
-                elif any(file in paths for file in own_inputs):
-                    shown = ", ".join(Path(path).name for path in sorted(paths & own_inputs))
-                    self.hub.broadcast({"type": "status", "working": f"{shown} changed: rerunning…"})
-                    self.capture_dependency_inputs()
-                    # A declared input may be read at import time by a local module (in the setup cell) or directly by
-                    # the setup cell; re-running the visible cells alone leaves those cached with the old value.  Reload
-                    # the modules and run every cell, the setup cell included, so the build reflects the new input.
-                    kernel.reload_modules(list(own_names))
-                    kernel.wait_idle(300)
+                    # Sample before the run, but never expose a new digest to an early settle, a failed
+                    # reload or a different kernel. The old digest fails the disk check while the reload runs.
+                    captured = self._read_manifest()
+                    result = kernel.reload_modules(sorted(reload_names))
+                    if result.get("success") is not True:
+                        raise RuntimeError("could not reload notebook modules")
+                    if not kernel.wait_idle(300):
+                        raise TimeoutError("notebook reload did not finish")
+                    if kernel is not self.kernel:
+                        continue
+                    self._apply_dependency_inputs(kernel, captured)
                 else:
                     uses = [cell["id"] for cell in self.cells if "use(" in cell["code"]]
                     if not uses:
@@ -1110,11 +1127,11 @@ class WorkspaceState:
                 self.schedule_settle()
         except Exception as exc:
             with self._module_lock:
+                # Retry this batch on the next edit, without spinning on a persistent reload failure.
+                if kernel is not None and kernel is self.kernel:
+                    self._module_dirty.update(paths)
                 self._module_busy = False
             self.hub.broadcast({"type": "status", "error": f"reload failed: {str(exc)[-300:]}"})
-
-    def _own_module_names(self) -> dict[str, Path]:
-        return notebook_modules(self.notebook) if self.notebook else {}
 
     # -- the module view -----------------------------------------------------------
 
@@ -1355,14 +1372,20 @@ class WorkspaceState:
 
     def capture_dependency_inputs(self) -> None:
         """Refresh only the dependency files (modules, declared inputs, use children); the notebook source stays frozen."""
-        captured = self._read_manifest()
+        self._apply_dependency_inputs(self.kernel, self._read_manifest())
+
+    def _apply_dependency_inputs(
+        self,
+        kernel: MarimoKernel | None,
+        captured: tuple[tuple[tuple[str, str, str | None], ...], tuple[dict[str, Any], ...]] | None,
+    ) -> None:
         if captured is None:
             return
         files, problems = captured
         source = self._main_notebook_path()
         with self._run_inputs_lock:
             current = self._run_inputs
-            if current is None:
+            if current is None or kernel is not self.kernel:
                 return
             keep = tuple(entry for entry in current["files"] if entry[0] == source)
             refresh = tuple(entry for entry in files if entry[0] != source)
