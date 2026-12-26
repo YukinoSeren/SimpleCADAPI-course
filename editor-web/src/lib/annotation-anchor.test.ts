@@ -267,4 +267,11 @@ describe('camera projection validation against the controller-constrained first 
     // An anchor that is merely off-screen (finite coordinates) stays allowed.
     expect(cameraProjectsWorldPoints({ ...perspective, fov_deg: 90 }, undefined, [[100, 0, 0]])).toBe(true);
   });
+
+  it('skips anchors at or behind the camera plane (hidden) instead of refusing the record', () => {
+    const camera: CameraState = { position: [0, 0, 5], target: [0, 0, 0], up: [0, 1, 0], fov_deg: 36, projection: 'perspective', width: 800, height: 600 };
+    // A point behind the eye (w <= 0) is not drawn; it must not make an otherwise valid camera look unusable.
+    expect(cameraProjectsWorldPoints(camera, undefined, [[0, 0, 10]])).toBe(true);
+    expect(cameraProjectsWorldPoints(camera, undefined, [[0, 0, 10], [0, 0, 0]])).toBe(true);
+  });
 });

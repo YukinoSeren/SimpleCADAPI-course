@@ -171,9 +171,10 @@ export function cameraProjectionUsable(
 }
 
 /** Whether every *worldPoints* (Three world metres) projects to a finite, Float32-representable screen position at the
- * controller-constrained camera.  An annotation that merely falls outside the viewport stays finite and is allowed; one
- * whose projected coordinate overflows the renderer's Float32 precision (a blank viewport or an empty SVG path) is
- * refused. */
+ * controller-constrained camera.  A point at or behind the camera plane is not drawn (the presentation layer hides it,
+ * see `frameWorldToClientCss`), so it is not a reason to refuse; an annotation that merely falls outside the viewport
+ * stays finite and is allowed.  Only a point that IS drawn and whose screen coordinate overflows the renderer's Float32
+ * precision (a blank viewport or an empty SVG path) is refused. */
 export function cameraProjectsWorldPoints(
   state: UsableCameraInput,
   distanceClamp: DistanceClamp | undefined,
@@ -194,11 +195,18 @@ export function cameraProjectsWorldPoints(
     camera.updateMatrixWorld(true);
     camera.updateProjectionMatrix();
     for (const point of worldPoints) {
-      const world = new THREE.Vector3(point[0], point[1], point[2]);
-      const ndc = world.clone().project(camera);
-      if (!Number.isFinite(ndc.x) || !Number.isFinite(ndc.y) || !Number.isFinite(ndc.z)) return false;
-      const screen = projectWorldToScreen(camera, world, { width, height });
-      if (!Number.isFinite(Math.fround(screen.x)) || !Number.isFinite(Math.fround(screen.y))) return false;
+      // Clip-space transform without the perspective divide, exactly as the frame presenter does: a point at or behind
+      // the near plane (w <= 0) was never drawn, so skip it instead of dividing by zero and refusing a valid record.
+      const clip = new THREE.Vector4(point[0], point[1], point[2], 1)
+        .applyMatrix4(camera.matrixWorldInverse)
+        .applyMatrix4(camera.projectionMatrix);
+      if (!(clip.w > 0)) continue;
+      const x = clip.x / clip.w;
+      const y = clip.y / clip.w;
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
+      const screenX = ((x + 1) / 2) * width;
+      const screenY = ((1 - y) / 2) * height;
+      if (!Number.isFinite(Math.fround(screenX)) || !Number.isFinite(Math.fround(screenY))) return false;
     }
     return true;
   } catch {

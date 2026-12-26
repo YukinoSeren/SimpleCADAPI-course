@@ -1095,7 +1095,11 @@ class WorkspaceState:
                     shown = ", ".join(Path(path).name for path in sorted(paths & own_inputs))
                     self.hub.broadcast({"type": "status", "working": f"{shown} changed: rerunning…"})
                     self.capture_dependency_inputs()
-                    kernel.run_until_settled([cell["id"] for cell in self.cells])
+                    # A declared input may be read at import time by a local module (in the setup cell) or directly by
+                    # the setup cell; re-running the visible cells alone leaves those cached with the old value.  Reload
+                    # the modules and run every cell, the setup cell included, so the build reflects the new input.
+                    kernel.reload_modules(list(own_names))
+                    kernel.wait_idle(300)
                 else:
                     uses = [cell["id"] for cell in self.cells if "use(" in cell["code"]]
                     if not uses:
@@ -2269,10 +2273,14 @@ class WorkspaceState:
 
             def save() -> None:
                 kernel.save_cell(cell, code)
+                # Autosave persists the edit to the file and the kernel's cells; the model is rebuilt by the next run.
+                # Refresh the source digest now so that run publishes the source it was actually built from.
+                self.capture_source_inputs()
                 self.push_cells()
 
             self._in_thread(save)
             return {"type": "ack", "command": kind}
+        source_changed = False
         if kind == "rerun.request":
             # Header rerun (no cell) refreshes the whole notebook; a per-cell
             # rerun runs that cell and leaves its dependents stale.
@@ -2286,10 +2294,12 @@ class WorkspaceState:
             action = lambda: kernel.run_cells(ids)  # noqa: E731
         elif kind == "insert.request":
             after = message.get("after")
+            source_changed = True
             action = lambda: kernel.insert_cell(str(after) if after else None)  # noqa: E731
         elif kind == "rollback.request":
             # Delete the cell (persisted to the file); marimo marks what read
             # its variables stale.
+            source_changed = True
             action = lambda: kernel.delete_cell(cell)  # noqa: E731
         elif kind == "code.edit":
             code = _module_code(str(message.get("code", "")))
@@ -2307,6 +2317,7 @@ class WorkspaceState:
                 # Nothing to change: run the cell, never rewrite the notebook file.
                 action = lambda: kernel.run_cells([cell])  # noqa: E731
             else:
+                source_changed = True
                 action = lambda: kernel.edit_cell(cell, code)  # noqa: E731
         else:
             return {"type": "error", "message": f"unknown command: {kind}"}
@@ -2319,6 +2330,10 @@ class WorkspaceState:
                     {"type": "status", "error": (result.get("log") or "kernel command failed")[-400:]}
                 )
             kernel.wait_idle()
+            # Only a genuine cell edit changed the notebook source (a code.edit, insert or rollback).  A plain rerun does
+            # not rewrite the source, so it must not re-capture the disk and stamp an old kernel's model with a new file.
+            if source_changed:
+                self.capture_source_inputs()
             # The kernel reports a completed run for these too, but settle
             # even when it reported failure: the edit may have applied and
             # the error state is what the notebook UI must show.
