@@ -385,6 +385,76 @@ class ModelRevisionRouteTest(ServerCase):
         self.assertTrue(reply.json()["ok"])
         self.assertEqual(reply.json()["model_revision"]["model_revision"], model_revision(self.workspace / "pair.py", root=self.workspace).revision)
 
+    def _publish_selection(
+        self, *, acknowledged: bool = True, external_edit: bool = False, idle: bool = True, failed: bool = False
+    ):
+        """Model the kernel's persisted selection, then publish it through the real revision route."""
+        from unittest.mock import patch
+
+        from simplecadapi.editor.server import _setup_code_of, _static_cells
+        from simplecadapi.editor.selection import MARKER
+
+        before = self.ready()
+        path = self.workspace / "pair.py"
+        code = f"{MARKER}\nselected_item = []"
+        selection = f"@app.cell\ndef _():\n    {MARKER}\n    selected_item = []\n    return\n\n\n"
+        source = PAIR_NOTEBOOK.replace("if __name__", selection + "if __name__")
+        self.state._setup_code = _setup_code_of(path)
+        live = _static_cells(path)
+        errors = ["cell failed"] if failed else []
+        live.append({"id": "pick", "name": "_", "code": code, "status": "idle", "errors": errors})
+
+        def put_cell(code, *, cell_id):
+            path.write_text(source, encoding="utf-8")
+            return "pick" if acknowledged else None
+
+        def wait_idle(timeout):
+            if external_edit:
+                path.write_text(source.replace("_cube =", "# external edit\n    _cube ="), encoding="utf-8")
+            return idle
+
+        with (
+            patch.object(self.kernel, "put_cell", put_cell, create=True),
+            patch.object(self.kernel, "wait_idle", wait_idle, create=True),
+            patch.object(self.kernel, "list_cells", return_value=live),
+        ):
+            self.state._selection_code = code
+            self.state._write_selection(self.kernel)
+            self.settle()
+        state = self.state.publish.current.to_wire()
+        self.assertNotEqual(state["binding_id"], before["binding_id"])
+        self.assertTrue(self.state.take_published_signing(state["binding_id"]).done.wait(5))
+        return self.client.post("/api/model/revision", json=self.request_body(state))
+
+    def test_completed_selection_write_is_signed_as_the_published_source(self) -> None:
+        from simplecadapi.runtime.provenance import model_revision
+
+        reply = self._publish_selection()
+        self.assertEqual(reply.status_code, 200, reply.text)
+        actual = reply.json()["model_revision"]
+        self.assertEqual(actual["status"], "verified")
+        self.assertEqual(actual["model_revision"], model_revision(self.workspace / "pair.py", root=self.workspace).revision)
+
+    def test_unacknowledged_selection_write_does_not_refresh_source(self) -> None:
+        reply = self._publish_selection(acknowledged=False)
+        self.assertEqual(reply.status_code, 409, reply.text)
+        self.assertEqual(reply.json()["error_code"], "stale_model")
+
+    def test_external_edit_during_selection_write_is_not_signed(self) -> None:
+        reply = self._publish_selection(external_edit=True)
+        self.assertEqual(reply.status_code, 409, reply.text)
+        self.assertEqual(reply.json()["error_code"], "stale_model")
+
+
+    def test_selection_timeout_does_not_refresh_source(self) -> None:
+        reply = self._publish_selection(idle=False)
+        self.assertEqual(reply.status_code, 409, reply.text)
+        self.assertEqual(reply.json()["error_code"], "stale_model")
+
+    def test_selection_cell_error_does_not_refresh_source(self) -> None:
+        reply = self._publish_selection(failed=True)
+        self.assertEqual(reply.status_code, 409, reply.text)
+        self.assertEqual(reply.json()["error_code"], "stale_model")
     def test_an_explicitly_saved_default_parameter_is_preserved_in_the_frozen_snapshot(self) -> None:
         from simplecadapi.runtime.config import read_notebook_config
         from simplecadapi.runtime.params import write_saved_params
