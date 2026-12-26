@@ -966,6 +966,7 @@ class WorkspaceState:
         self._begin_run()
         self.push_cells()
         touched: list[str] = []
+        source_changed = False
         try:
             if op == "edit":
                 cell = self._find_cell(body.get("cell"))
@@ -977,6 +978,7 @@ class WorkspaceState:
                 if code.strip() != _module_code(cell["code"]).strip():
                     run = bool(body.get("run", True))
                     (kernel.edit_cell if run else kernel.save_cell)(cell["id"], code)
+                    source_changed = True
                     if run:
                         # The edit runs the cell itself; the sweep adds the
                         # dependents it made stale — their state is the
@@ -999,12 +1001,14 @@ class WorkspaceState:
                 created = _created_id(kernel.create_cell_after(anchor, code, name, run=False))
                 if created is None:
                     return {"error": "the kernel did not create the cell"}
+                source_changed = True
                 if body.get("run", True):
                     kernel.run_until_settled([created])
                 touched = [created]
             elif op == "delete":
                 cell = self._find_cell(body.get("cell"))
                 kernel.delete_cell(cell["id"])
+                source_changed = True
             elif op == "run":
                 refs = body.get("cells") or []
                 ids = [self._find_cell(ref)["id"] for ref in refs] or [c["id"] for c in self.cells]
@@ -1015,6 +1019,10 @@ class WorkspaceState:
         except KeyError as exc:
             return {"error": str(exc.args[0])}
         kernel.wait_idle()
+        if source_changed:
+            # A cell edit genuinely changed the notebook source (kernel and file); refresh its digest while keeping the
+            # dependencies and saved params frozen, so the next publish binds the source it was actually built from.
+            self.capture_source_inputs()
         self.push_cells()
         self.schedule_settle()
         report = self.cells_report(refresh=False)
@@ -1080,19 +1088,19 @@ class WorkspaceState:
                 if any(file in paths for file in own_names.values()):
                     shown = ", ".join(Path(path).name for path in sorted(paths))
                     self.hub.broadcast({"type": "status", "working": f"reloading {shown}…"})
-                    self.capture_run_inputs()
+                    self.capture_dependency_inputs()
                     kernel.reload_modules(list(own_names))
                     kernel.wait_idle(300)
                 elif any(file in paths for file in own_inputs):
                     shown = ", ".join(Path(path).name for path in sorted(paths & own_inputs))
                     self.hub.broadcast({"type": "status", "working": f"{shown} changed: rerunning…"})
-                    self.capture_run_inputs()
+                    self.capture_dependency_inputs()
                     kernel.run_until_settled([cell["id"] for cell in self.cells])
                 else:
                     uses = [cell["id"] for cell in self.cells if "use(" in cell["code"]]
                     if not uses:
                         continue
-                    self.capture_run_inputs()
+                    self.capture_dependency_inputs()
                     kernel.run_until_settled(uses)
                 self._begin_run()
                 self.schedule_settle()
@@ -1287,36 +1295,83 @@ class WorkspaceState:
         problems = tuple(problem.to_wire() for problem in manifest.problems)
         return files, problems
 
-    def capture_run_inputs(self) -> None:
-        """Record the source manifest and saved parameter file when the model is actually (re)built from disk.
-
-        Called at the genuine build points only (a fresh kernel boot, a parameter write, a module reload).  Re-running
-        cells of an already-loaded kernel does not reload the notebook source, so it must not re-capture the disk
-        inputs and stamp a record with a later source than the model actually shows.
-        """
+    def _read_manifest(self) -> tuple[tuple[tuple[str, str, str | None], ...], tuple[dict[str, Any], ...]] | None:
         notebook = self.notebook
         if notebook is None:
-            with self._run_inputs_lock:
-                self._run_inputs = None
-            return
-        captured = self._manifest_files(notebook, self.workspace)
-        if captured is None:
-            with self._run_inputs_lock:
-                self._run_inputs = None
-            return
-        files, problems = captured
-        saved: dict[str, float | int | bool] | None = None
+            return None
+        return self._manifest_files(notebook, self.workspace)
+
+    def _read_saved_params(self) -> dict[str, float | int | bool] | None:
+        notebook = self.notebook
+        if notebook is None:
+            return None
         try:
             config = read_notebook_config(notebook)
-            saved = read_saved_params(config) if config is not None else None
+            return read_saved_params(config) if config is not None else None
         except Exception:  # noqa: BLE001 - an unreadable saved-params file cannot prove the inputs
-            saved = None
+            return None
+
+    def _main_notebook_path(self) -> str | None:
+        return self._notebook_key(self.notebook)
+
+    def capture_run_inputs(self) -> None:
+        """Freeze the whole manifest and saved params when the kernel actually (re)loads the notebook source.
+
+        Called at a genuine full reload only (a fresh kernel boot, or the notebook file synced into the kernel).  A
+        parameter write, a module/declared-input reload, or re-running cells does not reload the notebook source, so
+        none of those may re-capture the notebook's own digest.
+        """
+        captured = self._read_manifest()
         with self._run_inputs_lock:
+            if captured is None:
+                self._run_inputs = None
+                return
+            files, problems = captured
             self._run_inputs = {
                 "files": files,
                 "manifest_problems": problems,
-                "saved_params": saved,
+                "saved_params": self._read_saved_params(),
             }
+
+    def capture_source_inputs(self) -> None:
+        """Refresh only the notebook's own source file after a cell edit; dependencies and params stay frozen."""
+        captured = self._read_manifest()
+        if captured is None:
+            return
+        files, problems = captured
+        source = self._main_notebook_path()
+        with self._run_inputs_lock:
+            current = self._run_inputs
+            if current is None:
+                return
+            keep = tuple(entry for entry in current["files"] if entry[0] != source)
+            refresh = tuple(entry for entry in files if entry[0] == source)
+            current["files"] = tuple(sorted(keep + refresh))
+            current["manifest_problems"] = problems
+
+    def capture_dependency_inputs(self) -> None:
+        """Refresh only the dependency files (modules, declared inputs, use children); the notebook source stays frozen."""
+        captured = self._read_manifest()
+        if captured is None:
+            return
+        files, problems = captured
+        source = self._main_notebook_path()
+        with self._run_inputs_lock:
+            current = self._run_inputs
+            if current is None:
+                return
+            keep = tuple(entry for entry in current["files"] if entry[0] == source)
+            refresh = tuple(entry for entry in files if entry[0] != source)
+            current["files"] = tuple(sorted(keep + refresh))
+            current["manifest_problems"] = problems
+
+    def capture_param_inputs(self) -> None:
+        """Refresh only the saved params after a parameter write; the manifest stays frozen."""
+        with self._run_inputs_lock:
+            current = self._run_inputs
+            if current is None:
+                return
+            current["saved_params"] = self._read_saved_params()
 
     @staticmethod
     def _effective_matches_saved(
@@ -2389,7 +2444,7 @@ class WorkspaceState:
                 cells.append(spec.cell)
         write_saved_params(config, saved)
         self.emit_params()
-        self.capture_run_inputs()
+        self.capture_param_inputs()
         kernel.run_until_settled(cells)
         self.schedule_settle()
 
@@ -2421,8 +2476,12 @@ class WorkspaceState:
             saved.pop(name, None)
         write_saved_params(config, saved)
         if revert:
-            self.capture_run_inputs()
+            # Reverting only removes saved overrides; the notebook source is unchanged.
+            self.capture_param_inputs()
             kernel.run_until_settled([self.specs[name].cell for name in names if name in self.specs])
+        else:
+            # The values were baked into the notebook source via edit_cell: source and saved params both changed.
+            self.capture_run_inputs()
         self._begin_run()
         self.schedule_settle()
 

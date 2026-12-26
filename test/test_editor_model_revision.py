@@ -313,6 +313,78 @@ class ModelRevisionRouteTest(ServerCase):
         self.assertTrue(reply.json()["ok"])
         self.assertEqual(reply.json()["model_revision"]["model_revision"], model_revision(self.workspace / "pair.py", root=self.workspace).revision)
 
+    def test_a_parameter_write_keeps_the_frozen_source_and_rejects_the_changed_disk(self) -> None:
+        path = self.workspace / "pair.py"
+        path.write_text(PAIR_NOTEBOOK + "\n# label A\n", encoding="utf-8")
+        self.kernel = FakeKernel(self.client)
+        self.kernel.binds = True
+        self.kernel.scene = pair_scene()
+        self.open("pair.py")  # the build loaded source A
+        self.settle()
+        first = self.state.publish.current.to_wire()
+        self.assertEqual(first["binding_status"], "ready", first)
+        path.write_text(PAIR_NOTEBOOK + "\n# label B\n", encoding="utf-8")  # an external source edit
+        # A parameter write re-runs cells but does not reload the notebook source; it must not re-capture the disk.
+        self.state.capture_param_inputs()
+        self.settle()
+        state = self.state.publish.current.to_wire()
+        self.assertEqual(state["binding_status"], "ready", state)
+        signing = self.state.take_published_signing(state["binding_id"])
+        self.assertIsNotNone(signing)
+        self.assertTrue(signing.done.wait(5))
+        reply = self.client.post("/api/model/revision", json=self.request_body(state))
+        self.assertEqual(reply.status_code, 409, reply.text)
+        self.assertEqual(reply.json()["error_code"], "stale_model")
+
+    def test_a_dependency_reload_keeps_the_frozen_notebook_source(self) -> None:
+        path = self.workspace / "pair.py"
+        path.write_text(PAIR_NOTEBOOK + "\n# label A\n", encoding="utf-8")
+        self.kernel = FakeKernel(self.client)
+        self.kernel.binds = True
+        self.kernel.scene = pair_scene()
+        self.open("pair.py")
+        self.settle()
+        first = self.state.publish.current.to_wire()
+        self.assertEqual(first["binding_status"], "ready", first)
+        path.write_text(PAIR_NOTEBOOK + "\n# label B\n", encoding="utf-8")
+        # A module/declared-input reload re-reads only the dependencies; the notebook source stays frozen at A.
+        self.state.capture_dependency_inputs()
+        self.settle()
+        state = self.state.publish.current.to_wire()
+        self.assertEqual(state["binding_status"], "ready", state)
+        signing = self.state.take_published_signing(state["binding_id"])
+        self.assertIsNotNone(signing)
+        self.assertTrue(signing.done.wait(5))
+        reply = self.client.post("/api/model/revision", json=self.request_body(state))
+        self.assertEqual(reply.status_code, 409, reply.text)
+        self.assertEqual(reply.json()["error_code"], "stale_model")
+
+    def test_a_cell_edit_refreshes_the_notebook_source_and_is_issued(self) -> None:
+        from simplecadapi.runtime.provenance import model_revision
+
+        path = self.workspace / "pair.py"
+        path.write_text(PAIR_NOTEBOOK + "\n# label A\n", encoding="utf-8")
+        self.kernel = FakeKernel(self.client)
+        self.kernel.binds = True
+        self.kernel.scene = pair_scene()
+        self.open("pair.py")
+        self.settle()
+        first = self.state.publish.current.to_wire()
+        self.assertEqual(first["binding_status"], "ready", first)
+        path.write_text(PAIR_NOTEBOOK + "\n# label B\n", encoding="utf-8")
+        # A cell edit genuinely changes the notebook source (kernel and file): refresh it and issue the new revision.
+        self.state.capture_source_inputs()
+        self.settle()
+        state = self.state.publish.current.to_wire()
+        self.assertEqual(state["binding_status"], "ready", state)
+        signing = self.state.take_published_signing(state["binding_id"])
+        self.assertIsNotNone(signing)
+        self.assertTrue(signing.done.wait(5))
+        reply = self.client.post("/api/model/revision", json=self.request_body(state))
+        self.assertEqual(reply.status_code, 200, reply.text)
+        self.assertTrue(reply.json()["ok"])
+        self.assertEqual(reply.json()["model_revision"]["model_revision"], model_revision(self.workspace / "pair.py", root=self.workspace).revision)
+
     def test_an_explicitly_saved_default_parameter_is_preserved_in_the_frozen_snapshot(self) -> None:
         from simplecadapi.runtime.config import read_notebook_config
         from simplecadapi.runtime.params import write_saved_params

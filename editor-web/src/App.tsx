@@ -86,7 +86,7 @@ import { cn } from "@/lib/utils";
 import { Boxes, Cable, Play, Square } from "lucide-react";
 import { Viewport, type PickResult, type SelectionMode } from "@/scene/Viewport";
 import type { SceneView } from "@/scene/scene-view";
-import { localCadPointToWorld } from "@/scene/explode-pose";
+import { localCadPointToAssembledWorld, localCadPointToWorld } from "@/scene/explode-pose";
 import type { AnnotationItem } from "@/scene/annotation-layer";
 import { t, useI18n } from "@/i18n";
 
@@ -1985,7 +1985,9 @@ export function App() {
     for (const item of items) {
       const posed = view.inspectionPose(item.nodeId);
       if (!posed) continue;
-      const world = localCadPointToWorld(posed.pose, item.localCadPointMm);
+      // The import resets the explode to the assembled state, so pre-check the projection of each anchor at its
+      // assembled (post-reset) world position, not the currently displayed (possibly exploded) one.
+      const world = localCadPointToAssembledWorld(posed.pose, item.localCadPointMm);
       if (!Number.isFinite(world.x) || !Number.isFinite(world.y) || !Number.isFinite(world.z)) continue;
       points.push([world.x, world.y, world.z]);
     }
