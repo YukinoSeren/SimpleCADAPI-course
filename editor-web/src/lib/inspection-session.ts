@@ -370,18 +370,32 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function cameraUsableForViewport(
+function cameraViewportError(
   camera: InspectionRecord['camera'],
   viewport: { readonly width: number; readonly height: number } | null,
   distanceClamp: DistanceClamp | null,
   worldPoints: readonly (readonly [number, number, number])[] | null,
-): boolean {
+): InspectionDiagnostic | null {
   const width = viewport === null ? camera.width : Math.max(1, Math.round(viewport.width));
   const height = viewport === null ? camera.height : Math.max(1, Math.round(viewport.height));
   const input = { ...camera, width, height };
   const clamp = distanceClamp ?? undefined;
-  if (!cameraProjectionUsable(input, clamp)) return false;
-  return cameraProjectsWorldPoints(input, clamp, worldPoints ?? [camera.target]);
+  if (cameraProjectionUsable(input, clamp)) {
+    if (cameraProjectsWorldPoints(input, clamp, worldPoints ?? [])) return null;
+    // A bad sightline also fails without anchors. Keep the existing projection diagnostic for anchor overflow.
+    if (!worldPoints?.length || !cameraProjectsWorldPoints(input, clamp, [])) {
+      return {
+        code: 'invalid-value',
+        path: 'camera.target',
+        message: 'the camera must still face its target with a valid up direction after distance clamping',
+      };
+    }
+  }
+  return {
+    code: 'invalid-value',
+    path: 'camera.fov_deg',
+    message: 'camera projection matrix and its inverse must be usable in the actual viewport',
+  };
 }
 
 /** Run one import through validation, pre-commit rechecks and one synchronous commit. */
@@ -425,17 +439,10 @@ export async function performInspectionImport<Snapshot>(
 
   const parsed = (hooks.parse ?? parseInspectionRecordJson)(text);
   if (!parsed.ok) return { kind: 'invalid-record', owner, errors: parsed.errors };
-  if (!cameraUsableForViewport(parsed.value.camera, hooks.viewportSize?.() ?? null, hooks.distanceClamp?.() ?? null, null)) {
-    return {
-      kind: 'invalid-record',
-      owner,
-      errors: [{
-        code: 'invalid-value',
-        path: 'camera.fov_deg',
-        message: 'camera projection matrix and its inverse must be usable in the actual viewport',
-      }],
-    };
-  }
+  const cameraError = cameraViewportError(
+    parsed.value.camera, hooks.viewportSize?.() ?? null, hooks.distanceClamp?.() ?? null, null,
+  );
+  if (cameraError) return { kind: 'invalid-record', owner, errors: [cameraError] };
 
   let loaded: RevisionLoadResult;
   try {
@@ -515,22 +522,13 @@ export async function performInspectionImport<Snapshot>(
   // The candidate projection must stay usable in the actual receiving viewport right up to the commit (finite,
   // invertible matrices at renderer precision), and the target and every anchor must project to finite screen
   // coordinates; re-read the viewport in case it was resized while preparing.
-  if (!cameraUsableForViewport(
+  const projectionError = cameraViewportError(
     parsed.value.camera,
     hooks.viewportSize?.() ?? null,
     hooks.distanceClamp?.() ?? null,
     hooks.projectionWorldPoints?.(resolved.items) ?? null,
-  )) {
-    return {
-      kind: 'invalid-record',
-      owner,
-      errors: [{
-        code: 'invalid-value',
-        path: 'camera.fov_deg',
-        message: 'camera projection matrix and its inverse must be usable in the actual viewport',
-      }],
-    };
-  }
+  );
+  if (projectionError) return { kind: 'invalid-record', owner, errors: [projectionError] };
   // One last owner check immediately before the synchronous commit.
   if (!tokenStillValid()) return { kind: 'stale-before-commit', owner, reason: 'invalidated' };
   if (!coordinator.isCurrent(owner, bindingKeyOfGate(hooks.gate()))) {
