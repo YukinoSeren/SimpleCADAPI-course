@@ -268,9 +268,15 @@ describe('camera projection validation against the controller-constrained first 
     expect(cameraProjectsWorldPoints({ ...perspective, fov_deg: 90 }, undefined, [[100, 0, 0]])).toBe(true);
   });
 
+  it('rejects a non-finite clip point even when its visibility cannot be determined', () => {
+    const camera: CameraState = { ...orthoTiny, fov_deg: 36, projection: 'perspective' };
+    expect(cameraProjectsWorldPoints(camera, undefined, [[Number.NaN, 0, 0]])).toBe(false);
+  });
+
   it('skips anchors at or behind the camera plane (hidden) instead of refusing the record', () => {
     const camera: CameraState = { position: [0, 0, 5], target: [0, 0, 0], up: [0, 1, 0], fov_deg: 36, projection: 'perspective', width: 800, height: 600 };
     // A point behind the eye (w <= 0) is not drawn; it must not make an otherwise valid camera look unusable.
+    expect(cameraProjectsWorldPoints(camera, undefined, [[1, 0, 5]])).toBe(true);
     expect(cameraProjectsWorldPoints(camera, undefined, [[0, 0, 10]])).toBe(true);
     expect(cameraProjectsWorldPoints(camera, undefined, [[0, 0, 10], [0, 0, 0]])).toBe(true);
   });

@@ -490,6 +490,48 @@ describe('import transaction', () => {
     expect(rollback).not.toHaveBeenCalled();
   });
 
+  // The saved eye is distinct, but adding the trackball's 39 mm maximum distance to 6e14 m rounds it away.
+  const distantCamera: CameraState = {
+    position: [0.003, 0, 0.0023], target: [6e14, 0, 0.0023], up: [0, 0, 1],
+    fov_deg: 36, projection: 'perspective', width: 1113, height: 857,
+  };
+  const pairClamp = { min: 0.0006557438835763618, max: 0.03934463301458171 };
+
+  it.each(['perspective', 'orthographic'])('rejects %s projection when the clamped eye collapses onto its target', async (projection) => {
+    const text = JSON.stringify(recordValue({ camera: { ...distantCamera, projection } }));
+    expect(parseInspectionRecordJson(text).ok).toBe(true);
+    const { hooks, loadRevision, snapshot, apply } = importHooks({ distanceClamp: () => pairClamp });
+    const outcome = await performInspectionImport(text, new InspectionImportCoordinator(), hooks);
+    expect(outcome).toMatchObject({ kind: 'invalid-record', errors: [{ path: 'camera.target' }] });
+    expect(loadRevision).not.toHaveBeenCalled();
+    expect(snapshot).not.toHaveBeenCalled();
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it('rechecks the target when the distance bounds change during revision verification', async () => {
+    const text = JSON.stringify(recordValue({ camera: distantCamera }));
+    let clamp: typeof pairClamp | null = null;
+    const { hooks, snapshot, apply } = importHooks({
+      distanceClamp: () => clamp,
+      loadRevision: async () => { clamp = pairClamp; return { ok: true, revision: VERIFIED }; },
+      projectionWorldPoints: () => [[0, 0, 0]],
+    });
+    const outcome = await performInspectionImport(text, new InspectionImportCoordinator(), hooks);
+    expect(outcome).toMatchObject({ kind: 'invalid-record', errors: [{ path: 'camera.target' }] });
+    expect(snapshot).not.toHaveBeenCalled();
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it('rejects a clamped sightline that rounds into the up direction', async () => {
+    const camera = { ...distantCamera, position: [0, 0, 6e14], target: [6e14, 0, 0] };
+    const text = JSON.stringify(recordValue({ camera }));
+    expect(parseInspectionRecordJson(text).ok).toBe(true);
+    const { hooks, apply } = importHooks({ distanceClamp: () => pairClamp });
+    const outcome = await performInspectionImport(text, new InspectionImportCoordinator(), hooks);
+    expect(outcome).toMatchObject({ kind: 'invalid-record', errors: [{ path: 'camera.target' }] });
+    expect(apply).not.toHaveBeenCalled();
+  });
+
   it('rejects a camera whose projected anchor coordinates overflow the renderer precision', async () => {
     const coordinator = new InspectionImportCoordinator();
     const base = recordOf();

@@ -170,11 +170,8 @@ export function cameraProjectionUsable(
   }
 }
 
-/** Whether every *worldPoints* (Three world metres) projects to a finite, Float32-representable screen position at the
- * controller-constrained camera.  A point at or behind the camera plane is not drawn (the presentation layer hides it,
- * see `frameWorldToClientCss`), so it is not a reason to refuse; an annotation that merely falls outside the viewport
- * stays finite and is allowed.  Only a point that IS drawn and whose screen coordinate overflows the renderer's Float32
- * precision (a blank viewport or an empty SVG path) is refused. */
+/** Validate the target and the resolved anchors (Three world metres) at the controller-constrained camera.
+ * Only anchors may be temporarily hidden at or behind the eye plane. */
 export function cameraProjectsWorldPoints(
   state: UsableCameraInput,
   distanceClamp: DistanceClamp | undefined,
@@ -192,23 +189,26 @@ export function cameraProjectsWorldPoints(
       width,
       height,
     }, { width, height }, distanceClamp);
-    camera.updateMatrixWorld(true);
-    camera.updateProjectionMatrix();
-    for (const point of worldPoints) {
-      // Clip-space transform without the perspective divide, exactly as the frame presenter does: a point at or behind
-      // the near plane (w <= 0) was never drawn, so skip it instead of dividing by zero and refusing a valid record.
-      const clip = new THREE.Vector4(point[0], point[1], point[2], 1)
+    // At large coordinates the clamped offset can round away, entirely or along one axis.
+    // Recheck the effective sightline against the same limits as the saved camera in inspection-record.
+    const sight = camera.position.clone().sub(new THREE.Vector3(...state.target));
+    const distance = sight.length();
+    if (!Number.isFinite(distance) || distance === 0) return false;
+    const sine = sight.divideScalar(distance).cross(camera.up).length();
+    if (!Number.isFinite(sine) || sine <= 1e-6) return false;
+
+    const projects = (point: readonly [number, number, number], allowHidden: boolean): boolean => {
+      const clip = new THREE.Vector4(...point, 1)
         .applyMatrix4(camera.matrixWorldInverse)
         .applyMatrix4(camera.projectionMatrix);
-      if (!(clip.w > 0)) continue;
-      const x = clip.x / clip.w;
-      const y = clip.y / clip.w;
-      if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
-      const screenX = ((x + 1) / 2) * width;
-      const screenY = ((1 - y) / 2) * height;
-      if (!Number.isFinite(Math.fround(screenX)) || !Number.isFinite(Math.fround(screenY))) return false;
-    }
-    return true;
+      if (![clip.x, clip.y, clip.z, clip.w].every(Number.isFinite)) return false;
+      if (clip.w <= 0) return allowHidden;
+      const screenX = ((clip.x / clip.w + 1) / 2) * width;
+      const screenY = ((1 - clip.y / clip.w) / 2) * height;
+      return Number.isFinite(clip.z / clip.w)
+        && Number.isFinite(Math.fround(screenX)) && Number.isFinite(Math.fround(screenY));
+    };
+    return projects(state.target, false) && worldPoints.every((point) => projects(point, true));
   } catch {
     return false;
   }

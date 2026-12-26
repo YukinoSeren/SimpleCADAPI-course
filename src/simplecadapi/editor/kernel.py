@@ -527,7 +527,7 @@ class MarimoKernel:
         Python checks by size and whole-second mtime only) are dropped and
         every cell, the setup cell included, runs against the new files.
         """
-        self.execute(
+        cleared = self.execute(
             "import importlib, os, sys\n"
             f"__names = {names!r}\n"
             "for __n in [m for m in sys.modules if m in __names or any(m.startswith(x + '.') for x in __names)]:\n"
@@ -539,6 +539,8 @@ class MarimoKernel:
             "            pass\n"
             "importlib.invalidate_caches()\n"
         )
+        if cleared.get("success") is not True:
+            return cleared
         return self.execute(
             _driver("    for __c in ctx.cells:\n        ctx.run_cell(__c.id)\n    ctx.run_cell('setup')"),
         )
