@@ -2592,15 +2592,54 @@ class WorkspaceState:
                     (c for c in self.cells if c["code"].lstrip().startswith(MARKER) and c["id"] != PENDING_SELECTION_ID),
                     None,
                 )
-                kernel.put_cell(code, cell_id=cell["id"] if cell else None)
-                kernel.wait_idle(10)
+                written = kernel.put_cell(code, cell_id=cell["id"] if cell else None)
+                notebook = self.notebook
+                # Take the bytes of this write before waiting. A later external edit is not part of the selection.
+                try:
+                    source = notebook.read_bytes() if written and notebook is not None else None
+                except OSError:
+                    source = None
+                idle = kernel.wait_idle(10)
                 if kernel is not self.kernel:
                     continue
                 self.push_cells()
+                if idle and written and source is not None:
+                    self._capture_selection_source(kernel, written, code, source)
         except Exception:
             with self._selection_lock:
                 self._selection_busy = False
             raise
+
+    def _capture_selection_source(self, kernel: MarimoKernel, cell_id: str, code: str, source: bytes) -> None:
+        """Only the acknowledged, executed selection changes the notebook digest for the next publish."""
+        from ..runtime._marimo import parse_notebook
+
+        cells = self.cells
+        selected = next((c for c in cells if c["id"] == cell_id), None)
+        if selected is None or selected["status"] != "idle" or selected.get("errors"):
+            return
+        if selected["code"].strip() != code.strip():
+            return
+        try:
+            parsed = parse_notebook(source.decode("utf-8"))
+        except (UnicodeError, SyntaxError):
+            return
+        if parsed is None:
+            return
+        setup = next((c.code.strip() for c in parsed.cells if c.name == "setup"), "")
+        if self._setup_code != setup:
+            return
+        if [c.code.strip() for c in parsed.cells if c.name != "setup"] != [c["code"].strip() for c in cells]:
+            return
+        digest = hashlib.sha256(source).hexdigest()
+        with self._run_inputs_lock:
+            current = self._run_inputs
+            if current is None or kernel is not self.kernel:
+                return
+            path = self._main_notebook_path()
+            current["files"] = tuple(
+                (name, role, digest if name == path else old) for name, role, old in current["files"]
+            )
 
     def _selection_summary(self) -> list[dict]:
         names = variable_names(self.selection_items)
