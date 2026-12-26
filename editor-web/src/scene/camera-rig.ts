@@ -7,6 +7,36 @@ import type { GizmoHandle } from './renderer/brep-renderer';
 
 export type Pose = { position: THREE.Vector3; target: THREE.Vector3; up: THREE.Vector3 };
 
+/** A running animated move that can be cancelled and restarted after a failed import commit (P1 rollback). */
+export type CameraAnimationSnapshot =
+  | { readonly kind: 'pose'; readonly to: Pose; readonly remainingMs: number }
+  | {
+      readonly kind: 'turn';
+      readonly target: THREE.Vector3;
+      readonly direction: THREE.Vector3;
+      readonly up: THREE.Vector3;
+      readonly distance: number;
+      readonly remainingMs: number;
+    };
+
+type RunningAnimation =
+  | { readonly kind: 'pose'; readonly to: Pose; readonly started: number; readonly durationMs: number }
+  | {
+      readonly kind: 'turn';
+      readonly target: THREE.Vector3;
+      readonly direction: THREE.Vector3;
+      readonly up: THREE.Vector3;
+      readonly distance: number;
+      readonly started: number;
+      readonly durationMs: number;
+    };
+
+const clonePose = (pose: Pose): Pose => ({
+  position: pose.position.clone(),
+  target: pose.target.clone(),
+  up: pose.up.clone(),
+});
+
 type Trackball = {
   _movePrev: THREE.Vector2; _moveCurr: THREE.Vector2; _lastAngle: number;
   _zoomStart: THREE.Vector2; _zoomEnd: THREE.Vector2;
@@ -16,6 +46,7 @@ type Trackball = {
 export class CameraRig {
   private animation = 0;
   private finishAnimation?: () => void;
+  private runningAnimation: RunningAnimation | null = null;
   private saved: { min: number; max: number } | null = null;
 
   constructor(private readonly engine: BRepRenderer) {}
@@ -91,9 +122,38 @@ export class CameraRig {
   cancelAnimation(): void {
     if (this.animation) cancelAnimationFrame(this.animation);
     this.animation = 0;
+    this.runningAnimation = null;
     const finish = this.finishAnimation;
     this.finishAnimation = undefined;
     finish?.();
+  }
+
+  /** The animation still running now, for restoring it after a failed commit cancels it. */
+  snapshotAnimation(): CameraAnimationSnapshot | null {
+    const info = this.runningAnimation;
+    if (info === null || !this.animation) return null;
+    const remainingMs = info.durationMs - (performance.now() - info.started);
+    if (!(remainingMs > 0)) return null;
+    if (info.kind === 'pose') {
+      return Object.freeze({ kind: 'pose', to: clonePose(info.to), remainingMs });
+    }
+    return Object.freeze({
+      kind: 'turn',
+      target: info.target.clone(),
+      direction: info.direction.clone(),
+      up: info.up.clone(),
+      distance: info.distance,
+      remainingMs,
+    });
+  }
+
+  /** Restart a previously snapshotted animation from the current pose with its remaining duration. */
+  resumeAnimation(snapshot: CameraAnimationSnapshot): void {
+    if (snapshot.kind === 'pose') {
+      void this.animateTo(clonePose(snapshot.to), Math.max(1, snapshot.remainingMs));
+      return;
+    }
+    void this.turnTo(snapshot.direction.clone(), snapshot.up.clone(), Math.max(1, snapshot.remainingMs));
   }
 
   /** Move to a pose over `ms` (eased); resolves when it arrives or is replaced. */
@@ -101,6 +161,7 @@ export class CameraRig {
     this.cancelAnimation();
     const from = this.pose;
     const start = performance.now();
+    this.runningAnimation = { kind: 'pose', to: clonePose(to), started: start, durationMs: Math.max(ms, 1) };
     return new Promise((resolve) => {
       this.finishAnimation = resolve;
       const step = (now: number) => {
@@ -132,6 +193,15 @@ export class CameraRig {
     const from = orientation(this.camera.position.clone().sub(target), this.camera.up);
     const to = orientation(direction, up);
     const start = performance.now();
+    this.runningAnimation = {
+      kind: 'turn',
+      target: target.clone(),
+      direction: direction.clone().normalize(),
+      up: up.clone().normalize(),
+      distance,
+      started: start,
+      durationMs: Math.max(ms, 1),
+    };
     const pose = (q: THREE.Quaternion): Pose => ({
       position: target.clone().add(new THREE.Vector3(0, 0, 1).applyQuaternion(q).multiplyScalar(distance)),
       target: target.clone(),

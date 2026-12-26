@@ -17,11 +17,14 @@ from __future__ import annotations
 import ast
 import asyncio
 import hashlib
+import inspect
 import json
+import math
 import os
 import re
 import socket
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -46,6 +49,7 @@ from ..runtime.params import (
     commit_field_value,
     commit_value,
     list_module_parameters,
+    list_parameters,
     parameters_in_cell,
     read_saved_params,
     write_saved_params,
@@ -75,6 +79,77 @@ from .ws import WsHub, preview_frame
 CLIENT_SESSION_HEADER = "X-Sca-Client-Session"
 """The request header naming the page (one opaque id per page load) a formal query comes from: with the section session
 and binding it scopes which pending section query a newer one replaces (see :meth:`WorkspaceState.serve_query`)."""
+
+
+def _preview_mapping_complete(nodes: Any) -> bool:
+    """Whether every preview node has a unique non-empty occurrence/definition mapping."""
+    if not isinstance(nodes, list) or not nodes:
+        return False
+    seen: set[str] = set()
+    for node in nodes:
+        if not isinstance(node, Mapping):
+            return False
+        occurrence = node.get("occurrence_key")
+        definition = node.get("definition_binding_key")
+        if not isinstance(occurrence, str) or not occurrence or not isinstance(definition, str) or not definition:
+            return False
+        if occurrence in seen:
+            return False
+        seen.add(occurrence)
+    return True
+
+
+def _model_digests_match(expected: Any, actual: Any) -> bool:
+    """Whether two E-02b model digests describe the same model (root, definitions, occurrences and placements)."""
+    if not isinstance(expected, Mapping) or not isinstance(actual, Mapping):
+        return False
+    if expected.get("root") != actual.get("root"):
+        return False
+    if expected.get("definitions") != actual.get("definitions"):
+        return False
+    left = expected.get("occurrences")
+    right = actual.get("occurrences")
+    if not isinstance(left, list) or not isinstance(right, list) or len(left) != len(right):
+        return False
+
+    def identity(entry: Any) -> tuple[tuple[str, ...], str] | None:
+        if not isinstance(entry, Mapping):
+            return None
+        path = entry.get("path")
+        definition = entry.get("definition")
+        if not isinstance(path, list) or not all(isinstance(segment, str) for segment in path) or not isinstance(definition, str):
+            return None
+        return tuple(path), definition
+
+    expected_by_key: dict[tuple[tuple[str, ...], str], Mapping[str, Any]] = {}
+    for entry in left:
+        key = identity(entry)
+        if key is None or not isinstance(entry, Mapping) or key in expected_by_key:
+            return False
+        expected_by_key[key] = entry
+    actual_by_key: dict[tuple[tuple[str, ...], str], Mapping[str, Any]] = {}
+    for entry in right:
+        key = identity(entry)
+        if key is None or not isinstance(entry, Mapping) or key in actual_by_key:
+            return False
+        actual_by_key[key] = entry
+    if set(expected_by_key) != set(actual_by_key):
+        return False
+    for key, entry in actual_by_key.items():
+        placement = entry.get("placement")
+        wanted = expected_by_key[key].get("placement")
+        if not isinstance(placement, Mapping) or not isinstance(wanted, Mapping):
+            return False
+        for axis in ("origin", "x_axis", "y_axis", "z_axis"):
+            a, b = wanted.get(axis), placement.get(axis)
+            if not isinstance(a, list) or not isinstance(b, list) or len(a) != 3 or len(b) != 3:
+                return False
+            for x, y in zip(a, b):
+                if not isinstance(x, (int, float)) or isinstance(x, bool) or not isinstance(y, (int, float)) or isinstance(y, bool):
+                    return False
+                if abs(float(x) - float(y)) > 1e-6:
+                    return False
+    return True
 
 
 class QueryOutcome(NamedTuple):
@@ -231,6 +306,17 @@ class WorkspaceState:
         self._publish_signature: str | None = None
         self._signing: _Signing | None = None
         self._signing_lock = threading.Lock()
+        # The signature taken for each published binding (IA-05's stable-revision transport): a binding's model and
+        # signature belong to the same settle, so a revision requested for that binding is checked against the inputs
+        # of the build it names.  Keep only the recent ones (older bindings are no longer current).
+        self._binding_signings: OrderedDict[str, _Signing] = OrderedDict()
+        # Frozen input evidence of each binding (manifest file digests, effective saved params and live model digest)
+        # for IA-05's stable-revision gate; the same lock guards both recent-binding tables.
+        self._binding_inputs: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        # Source/input identity captured at the start of the actual kernel cell run (before any disk edits made
+        # while a cell is still running).  Used with the binding to prove the revision belongs to the same run.
+        self._run_inputs: dict[str, Any] | None = None
+        self._run_inputs_lock = threading.Lock()
         self._stopped = False
         self._selection_code: str | None = None
         self._selection_busy = False
@@ -317,6 +403,8 @@ class WorkspaceState:
                 else:
                     composite = self.publish.kernel_lost("the kernel is restarting")
             self.emit_state(composite)
+            with self._run_inputs_lock:
+                self._run_inputs = None
             self._drop_kernel()
         return True
 
@@ -370,6 +458,10 @@ class WorkspaceState:
             if self._superseded(generation):
                 return
             self._booting = kernel
+        # The notebook file and saved params as they are when the kernel begins running its cells.
+        with self._run_inputs_lock:
+            self._run_inputs = None
+        self.capture_run_inputs()
         try:
             kernel.start()
             with self.lock:
@@ -874,6 +966,7 @@ class WorkspaceState:
         self._begin_run()
         self.push_cells()
         touched: list[str] = []
+        source_changed = False
         try:
             if op == "edit":
                 cell = self._find_cell(body.get("cell"))
@@ -885,6 +978,7 @@ class WorkspaceState:
                 if code.strip() != _module_code(cell["code"]).strip():
                     run = bool(body.get("run", True))
                     (kernel.edit_cell if run else kernel.save_cell)(cell["id"], code)
+                    source_changed = True
                     if run:
                         # The edit runs the cell itself; the sweep adds the
                         # dependents it made stale — their state is the
@@ -907,12 +1001,14 @@ class WorkspaceState:
                 created = _created_id(kernel.create_cell_after(anchor, code, name, run=False))
                 if created is None:
                     return {"error": "the kernel did not create the cell"}
+                source_changed = True
                 if body.get("run", True):
                     kernel.run_until_settled([created])
                 touched = [created]
             elif op == "delete":
                 cell = self._find_cell(body.get("cell"))
                 kernel.delete_cell(cell["id"])
+                source_changed = True
             elif op == "run":
                 refs = body.get("cells") or []
                 ids = [self._find_cell(ref)["id"] for ref in refs] or [c["id"] for c in self.cells]
@@ -923,6 +1019,10 @@ class WorkspaceState:
         except KeyError as exc:
             return {"error": str(exc.args[0])}
         kernel.wait_idle()
+        if source_changed:
+            # A cell edit genuinely changed the notebook source (kernel and file); refresh its digest while keeping the
+            # dependencies and saved params frozen, so the next publish binds the source it was actually built from.
+            self.capture_source_inputs()
         self.push_cells()
         self.schedule_settle()
         report = self.cells_report(refresh=False)
@@ -931,6 +1031,7 @@ class WorkspaceState:
 
     def _rerun_changed(self, kernel: MarimoKernel, changed: list[str]) -> None:
         self._begin_run()
+        self.capture_run_inputs()
         kernel.run_until_settled(changed)
         self.schedule_settle()
 
@@ -987,16 +1088,23 @@ class WorkspaceState:
                 if any(file in paths for file in own_names.values()):
                     shown = ", ".join(Path(path).name for path in sorted(paths))
                     self.hub.broadcast({"type": "status", "working": f"reloading {shown}…"})
+                    self.capture_dependency_inputs()
                     kernel.reload_modules(list(own_names))
                     kernel.wait_idle(300)
                 elif any(file in paths for file in own_inputs):
                     shown = ", ".join(Path(path).name for path in sorted(paths & own_inputs))
                     self.hub.broadcast({"type": "status", "working": f"{shown} changed: rerunning…"})
-                    kernel.run_until_settled([cell["id"] for cell in self.cells])
+                    self.capture_dependency_inputs()
+                    # A declared input may be read at import time by a local module (in the setup cell) or directly by
+                    # the setup cell; re-running the visible cells alone leaves those cached with the old value.  Reload
+                    # the modules and run every cell, the setup cell included, so the build reflects the new input.
+                    kernel.reload_modules(list(own_names))
+                    kernel.wait_idle(300)
                 else:
                     uses = [cell["id"] for cell in self.cells if "use(" in cell["code"]]
                     if not uses:
                         continue
+                    self.capture_dependency_inputs()
                     kernel.run_until_settled(uses)
                 self._begin_run()
                 self.schedule_settle()
@@ -1164,6 +1272,214 @@ class WorkspaceState:
         with self._signing_lock:
             signing, self._signing = self._signing, None
         return signing
+
+    def register_publish_signing(self, binding_id: str, signing: "_Signing | None") -> None:
+        """Remember *signing* as the signature of *binding_id*'s accepted model (IA-05 stable revision)."""
+        if signing is None or not binding_id:
+            return
+        with self._signing_lock:
+            self._binding_signings[binding_id] = signing
+            self._binding_signings.move_to_end(binding_id)
+            while len(self._binding_signings) > 16:
+                self._binding_signings.popitem(last=False)
+
+    def take_published_signing(self, binding_id: str) -> "_Signing | None":
+        with self._signing_lock:
+            return self._binding_signings.get(binding_id)
+
+    @staticmethod
+    def _manifest_files(notebook: Path, workspace: Path) -> tuple[tuple[tuple[str, str, str | None], ...], tuple[dict[str, Any], ...]] | None:
+        from ..runtime.provenance import declared_manifest
+
+        try:
+            manifest = declared_manifest(notebook, root=workspace)
+        except Exception:  # noqa: BLE001 - without a manifest this binding cannot prove its inputs
+            return None
+        files = tuple((entry.path, entry.role, entry.sha256) for entry in manifest.files)
+        problems = tuple(problem.to_wire() for problem in manifest.problems)
+        return files, problems
+
+    def _read_manifest(self) -> tuple[tuple[tuple[str, str, str | None], ...], tuple[dict[str, Any], ...]] | None:
+        notebook = self.notebook
+        if notebook is None:
+            return None
+        return self._manifest_files(notebook, self.workspace)
+
+    def _read_saved_params(self) -> dict[str, float | int | bool] | None:
+        notebook = self.notebook
+        if notebook is None:
+            return None
+        try:
+            config = read_notebook_config(notebook)
+            return read_saved_params(config) if config is not None else None
+        except Exception:  # noqa: BLE001 - an unreadable saved-params file cannot prove the inputs
+            return None
+
+    def _main_notebook_path(self) -> str | None:
+        return self._notebook_key(self.notebook)
+
+    def capture_run_inputs(self) -> None:
+        """Freeze the whole manifest and saved params when the kernel actually (re)loads the notebook source.
+
+        Called at a genuine full reload only (a fresh kernel boot, or the notebook file synced into the kernel).  A
+        parameter write, a module/declared-input reload, or re-running cells does not reload the notebook source, so
+        none of those may re-capture the notebook's own digest.
+        """
+        captured = self._read_manifest()
+        with self._run_inputs_lock:
+            if captured is None:
+                self._run_inputs = None
+                return
+            files, problems = captured
+            self._run_inputs = {
+                "files": files,
+                "manifest_problems": problems,
+                "saved_params": self._read_saved_params(),
+            }
+
+    def capture_source_inputs(self) -> None:
+        """Refresh only the notebook's own source file after a cell edit; dependencies and params stay frozen."""
+        captured = self._read_manifest()
+        if captured is None:
+            return
+        files, problems = captured
+        source = self._main_notebook_path()
+        with self._run_inputs_lock:
+            current = self._run_inputs
+            if current is None:
+                return
+            keep = tuple(entry for entry in current["files"] if entry[0] != source)
+            refresh = tuple(entry for entry in files if entry[0] == source)
+            current["files"] = tuple(sorted(keep + refresh))
+            current["manifest_problems"] = problems
+
+    def capture_dependency_inputs(self) -> None:
+        """Refresh only the dependency files (modules, declared inputs, use children); the notebook source stays frozen."""
+        captured = self._read_manifest()
+        if captured is None:
+            return
+        files, problems = captured
+        source = self._main_notebook_path()
+        with self._run_inputs_lock:
+            current = self._run_inputs
+            if current is None:
+                return
+            keep = tuple(entry for entry in current["files"] if entry[0] == source)
+            refresh = tuple(entry for entry in files if entry[0] != source)
+            current["files"] = tuple(sorted(keep + refresh))
+            current["manifest_problems"] = problems
+
+    def capture_param_inputs(self) -> None:
+        """Refresh only the saved params after a parameter write; the manifest stays frozen."""
+        with self._run_inputs_lock:
+            current = self._run_inputs
+            if current is None:
+                return
+            current["saved_params"] = self._read_saved_params()
+
+    @staticmethod
+    def _effective_matches_saved(
+        effective: Any,
+        saved: Mapping[str, Any],
+        defaults: Mapping[str, Any],
+    ) -> bool:
+        if not isinstance(effective, dict):
+            return False
+        if any(name not in effective for name in saved):
+            return False
+        for name, value in effective.items():
+            if isinstance(value, bool):
+                pass
+            elif isinstance(value, (int, float)) and not (isinstance(value, float) and not math.isfinite(value)):
+                pass
+            else:
+                return False
+            expected = saved[name] if name in saved else defaults.get(name)
+            if expected is None or value != expected:
+                return False
+        return True
+
+    def capture_binding_inputs(self, binding_id: str, report: Mapping[str, Any] | None, notebook: Path | None) -> None:
+        """Freeze the source-file manifest and the effective saved parameters that belong to *binding_id*."""
+        if notebook is None:
+            return
+        effective = report.get("effective_params") if isinstance(report, Mapping) else None
+        defaults: dict[str, float | int | bool] = {}
+        try:
+            defaults = {spec.name: spec.default for spec in list_parameters(notebook)}
+        except Exception:  # noqa: BLE001
+            defaults = {}
+        for name, spec in self.specs.items():
+            defaults.setdefault(name, spec.default)
+        with self._run_inputs_lock:
+            run_inputs = dict(self._run_inputs) if self._run_inputs is not None else None
+        if run_inputs is not None:
+            # The actual build is authoritative: disk edits made while a cell was running (or after the model cells
+            # ran but before publish) must not replace its source manifest or saved parameters.
+            files = run_inputs["files"]
+            problems = run_inputs["manifest_problems"]
+            run_saved = run_inputs.get("saved_params")
+            if isinstance(run_saved, dict) and self._effective_matches_saved(effective, run_saved, defaults):
+                saved: dict[str, float | int | bool] | None = dict(run_saved)
+            else:
+                saved = None
+        else:
+            # No run-start snapshot (the capture failed, or no build happened): never invent inputs from the current
+            # disk.  The revision route then refuses until a genuine reload rebuilds and freezes them again.
+            files = None
+            problems = ()
+            saved = None
+        model_digest = report.get("model_digest") if isinstance(report, Mapping) else None
+        with self._signing_lock:
+            self._binding_inputs[binding_id] = {
+                "files": files,
+                "manifest_problems": problems,
+                "saved_params": saved,
+                "model_digest": model_digest if isinstance(model_digest, dict) else None,
+                "mapping_complete": _preview_mapping_complete(self.scene_nodes),
+            }
+            self._binding_inputs.move_to_end(binding_id)
+            while len(self._binding_inputs) > 16:
+                self._binding_inputs.popitem(last=False)
+
+    def binding_inputs(self, binding_id: str) -> dict[str, Any] | None:
+        with self._signing_lock:
+            return self._binding_inputs.get(binding_id)
+
+    def _materialize_binding_inputs(self, evidence: Mapping[str, Any], target: Path) -> Path | None:
+        """Copy the frozen manifest into *target* with the frozen saved parameters; None when a byte differs."""
+        workspace = self.workspace.resolve()
+        for path, _role, digest in evidence.get("files", ()):
+            if not isinstance(path, str) or not isinstance(digest, str):
+                return None
+            relative = Path(path)
+            if relative.is_absolute() or ".." in relative.parts:
+                return None
+            source = (workspace / relative).resolve()
+            try:
+                source.relative_to(workspace)
+            except ValueError:
+                return None
+            try:
+                data = source.read_bytes()
+            except OSError:
+                return None
+            if hashlib.sha256(data).hexdigest() != digest:
+                return None
+            destination = target / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(data)
+        notebook_rel = self._notebook_key(self.notebook)
+        if notebook_rel is None:
+            return None
+        snapshot_notebook = target / Path(notebook_rel)
+        if not snapshot_notebook.is_file():
+            return None
+        config = read_notebook_config(snapshot_notebook)
+        if config is None:
+            return None
+        write_saved_params(config, dict(evidence.get("saved_params") or {}))
+        return snapshot_notebook
 
     def set_preview(self, data: bytes) -> bool:
         """Take *data* (a full preview, or one with parts the store already holds) as the latest model.
@@ -1357,8 +1673,25 @@ class WorkspaceState:
             signed = began
             attempt = self.publish.begin()
             url = self.preview_url if attempt is None else f"{self.preview_url}?publish={attempt.token}"
+            config = self.config
+            param_names: set[str] = set(self.specs)
+            if config is not None:
+                param_names |= set(read_saved_params(config))
+            if self.notebook is not None:
+                try:
+                    param_names |= {spec.name for spec in list_parameters(self.notebook)}
+                except Exception:  # noqa: BLE001 - the kernel reports unreadable notebooks itself
+                    pass
             try:
-                result = kernel.publish_preview(url, step=self.notebook.stem if self.notebook else "")
+                publish = kernel.publish_preview
+                try:
+                    accepts_names = "param_names" in inspect.signature(publish).parameters
+                except (TypeError, ValueError):
+                    accepts_names = False
+                if accepts_names:
+                    result = publish(url, step=self.notebook.stem if self.notebook else "", param_names=sorted(param_names))
+                else:
+                    result = publish(url, step=self.notebook.stem if self.notebook else "")
             except Exception as error:
                 # The kernel call itself failed (it timed out, the kernel went away): whether the model was taken is
                 # what the server recorded, and if it recorded nothing it cannot tell.
@@ -1412,6 +1745,11 @@ class WorkspaceState:
             return
         binding_id = report["binding_id"]
         if report.get("ok") is True:
+            with self.publish.lock:
+                current = self.publish.current
+                belongs = current.binding_id == binding_id
+            if belongs:
+                self.capture_binding_inputs(binding_id, report, self.notebook)
             self.confirm_binding(binding_id)
             return
         problems = [str(problem) for problem in report.get("problems") or []] or ["the kernel could not bind the model"]
@@ -1626,6 +1964,109 @@ class WorkspaceState:
             return status, {"ok": False, "error_code": code, "message": str(answer.get("message") or code), **echo}
         return 200, {**answer, **echo}
 
+    def model_revision_reply(self, body: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Answer ``/api/model/revision`` for *body*: ``(HTTP status, JSON reply)``.
+
+        Runs off the event loop.  The revision is verified against a private copy of the binding's frozen inputs
+        (declared files + effective saved parameters captured from the live kernel) and its model digest must equal
+        the live binding's model digest.  A missing signature is reported immediately as not ready (manual retry);
+        nothing waits for it and auto-runs.  Source changes or a model mismatch reject instead of stamping a summary.
+        """
+        from ..runtime.provenance import model_revision
+
+        def counter(value: Any) -> bool:
+            return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 9007199254740991
+
+        fields = ("server_instance_id", "activation_epoch", "kernel_epoch", "binding_id")
+        echo = {name: body.get(name) for name in fields if isinstance(body, dict) and name in body}
+        if isinstance(body, dict) and counter(body.get("request_id")):
+            echo["request_id"] = body["request_id"]
+
+        def refusal_reply(refusal: tuple[str, str]) -> tuple[int, dict[str, Any]]:
+            code, message = refusal
+            status = 400 if code == "invalid_request" else 409
+            return status, {"ok": False, "error_code": code, "message": message, **echo}
+
+        refusal = self.query_refusal(body)
+        if isinstance(body, dict) and not counter(body.get("request_id")):
+            refusal = ("invalid_request", "request_id must be a counter (an integer from 0 to 2^53 - 1)")
+        if refusal is not None:
+            return refusal_reply(refusal)
+
+        with self.publish.lock:
+            current = self.publish.current
+        binding_id = current.binding_id
+        notebook = self.notebook
+        if notebook is None or binding_id is None:
+            return refusal_reply(("not_ready", "no readable notebook and binding"))
+        # Never wait for the background signature and auto-run: an unfinished signature is a manual retry prompt.
+        signing = self.take_published_signing(binding_id)
+        if signing is None or not signing.done.is_set():
+            return refusal_reply(("not_ready", "the published model's input signature is still being computed"))
+        if signing.value is None:
+            return refusal_reply(("not_ready", "the published model has no readable input signature"))
+        evidence = self.binding_inputs(binding_id)
+        if evidence is None:
+            return refusal_reply(("not_ready", "the published model has no frozen input snapshot yet"))
+        if evidence.get("files") is None:
+            return refusal_reply(("not_ready", "the published model's source inputs were not frozen at run start"))
+        if evidence.get("saved_params") is None:
+            return refusal_reply(("not_ready", "the published model's effective parameters could not be frozen"))
+        if not evidence.get("mapping_complete", False):
+            return refusal_reply(("not_ready", "the model's instance mapping is incomplete"))
+        frozen_files = evidence["files"]
+
+        def manifest_matches(files: tuple[tuple[str, str, str | None], ...]) -> bool:
+            return files == frozen_files
+
+        current_manifest = self._manifest_files(notebook, self.workspace)
+        if current_manifest is None:
+            return refusal_reply(("not_ready", "the notebook's declared inputs cannot be read"))
+        if not manifest_matches(current_manifest[0]):
+            return refusal_reply(("stale_model", "the notebook or its declared inputs changed since this model was published"))
+        model_before = self.model_identity()
+        problems = evidence.get("manifest_problems") or ()
+        try:
+            if problems:
+                # A manifest that is already unverifiable cannot be frozen; E-02b will report its reasons, but a
+                # verified answer from such a run is never accepted.
+                result = model_revision(notebook, root=self.workspace)
+            else:
+                with tempfile.TemporaryDirectory(prefix="sca-revision-") as temporary:
+                    snapshot_notebook = self._materialize_binding_inputs(evidence, Path(temporary))
+                    if snapshot_notebook is None:
+                        return refusal_reply(("stale_model", "the model's displayed inputs changed before they could be verified"))
+                    try:
+                        result = model_revision(snapshot_notebook, root=temporary)
+                    except Exception as error:  # noqa: BLE001 - E-02b normally returns unverifiable
+                        return 500, {"ok": False, "error_code": "internal_error", "message": f"the revision run failed ({type(error).__name__})", **echo}
+        except Exception as error:  # noqa: BLE001
+            return 500, {"ok": False, "error_code": "internal_error", "message": f"the revision run failed ({type(error).__name__})", **echo}
+
+        # The binding, model or frozen source files may have changed while the revision was verified: never answer
+        # for the old run.
+        after = self.query_refusal(body)
+        if after is not None:
+            return refusal_reply(after)
+        if self.model_identity() != model_before:
+            return refusal_reply(("stale_model", "the model or binding changed while its revision was computed"))
+        after_manifest = self._manifest_files(notebook, self.workspace)
+        if after_manifest is None or not manifest_matches(after_manifest[0]):
+            return refusal_reply(("stale_model", "the notebook or its declared inputs changed while its revision was computed"))
+        if problems and result.status == "verified":
+            return refusal_reply(("not_ready", "the model's declared inputs cannot be frozen for verification"))
+        if result.status == "verified":
+            live_digest = evidence.get("model_digest")
+            model = result.payload.get("model") if isinstance(result.payload, Mapping) else None
+            if not isinstance(live_digest, dict) or not _model_digests_match(live_digest, model):
+                return refusal_reply(("stale_model", "the verified revision is not of the model currently displayed"))
+        return 200, {
+            "ok": True,
+            **echo,
+            "notebook": self._notebook_key(notebook),
+            "model_revision": result.to_wire(),
+        }
+
     def model_identity(self) -> tuple:
         """The model on the pages now: its session and preview bytes (compared by value: a republish of the same bytes
         is the same model).  An answer about the model asked for when this was another is not sent as current."""
@@ -1832,10 +2273,14 @@ class WorkspaceState:
 
             def save() -> None:
                 kernel.save_cell(cell, code)
+                # Autosave persists the edit to the file and the kernel's cells; the model is rebuilt by the next run.
+                # Refresh the source digest now so that run publishes the source it was actually built from.
+                self.capture_source_inputs()
                 self.push_cells()
 
             self._in_thread(save)
             return {"type": "ack", "command": kind}
+        source_changed = False
         if kind == "rerun.request":
             # Header rerun (no cell) refreshes the whole notebook; a per-cell
             # rerun runs that cell and leaves its dependents stale.
@@ -1849,10 +2294,12 @@ class WorkspaceState:
             action = lambda: kernel.run_cells(ids)  # noqa: E731
         elif kind == "insert.request":
             after = message.get("after")
+            source_changed = True
             action = lambda: kernel.insert_cell(str(after) if after else None)  # noqa: E731
         elif kind == "rollback.request":
             # Delete the cell (persisted to the file); marimo marks what read
             # its variables stale.
+            source_changed = True
             action = lambda: kernel.delete_cell(cell)  # noqa: E731
         elif kind == "code.edit":
             code = _module_code(str(message.get("code", "")))
@@ -1870,6 +2317,7 @@ class WorkspaceState:
                 # Nothing to change: run the cell, never rewrite the notebook file.
                 action = lambda: kernel.run_cells([cell])  # noqa: E731
             else:
+                source_changed = True
                 action = lambda: kernel.edit_cell(cell, code)  # noqa: E731
         else:
             return {"type": "error", "message": f"unknown command: {kind}"}
@@ -1882,6 +2330,10 @@ class WorkspaceState:
                     {"type": "status", "error": (result.get("log") or "kernel command failed")[-400:]}
                 )
             kernel.wait_idle()
+            # Only a genuine cell edit changed the notebook source (a code.edit, insert or rollback).  A plain rerun does
+            # not rewrite the source, so it must not re-capture the disk and stamp an old kernel's model with a new file.
+            if source_changed:
+                self.capture_source_inputs()
             # The kernel reports a completed run for these too, but settle
             # even when it reported failure: the edit may have applied and
             # the error state is what the notebook UI must show.
@@ -2007,6 +2459,7 @@ class WorkspaceState:
                 cells.append(spec.cell)
         write_saved_params(config, saved)
         self.emit_params()
+        self.capture_param_inputs()
         kernel.run_until_settled(cells)
         self.schedule_settle()
 
@@ -2038,7 +2491,12 @@ class WorkspaceState:
             saved.pop(name, None)
         write_saved_params(config, saved)
         if revert:
+            # Reverting only removes saved overrides; the notebook source is unchanged.
+            self.capture_param_inputs()
             kernel.run_until_settled([self.specs[name].cell for name in names if name in self.specs])
+        else:
+            # The values were baked into the notebook source via edit_cell: source and saved params both changed.
+            self.capture_run_inputs()
         self._begin_run()
         self.schedule_settle()
 
@@ -2507,14 +2965,22 @@ def create_app(state: WorkspaceState) -> Starlette:
         # The pages have the model.  Filing it on disk (and the snapshot an agent reads) wait for nothing: the kernel
         # that posted it is released now and goes on.
         hub.broadcast({"type": "status", "error": ""})  # the model is fine again: clear a stale "no product yet"
+        signed = state.take_signing()
+        bound = envelope.get("state") or {}
+        if (
+            signed is not None
+            and partial is None
+            and bound.get("publish_status") == "complete"
+            and isinstance(bound.get("binding_id"), str)
+        ):
+            state.register_publish_signing(bound["binding_id"], signed)
         threading.Thread(
             target=state.after_publish,
             # the model before a failing step is not filed: a restart restores only a whole model
-            args=(arrived, len(body), state.take_signing(), None if partial else state.latest_preview_bytes),
+            args=(arrived, len(body), signed, None if partial else state.latest_preview_bytes),
             name="after-publish",
             daemon=True,
         ).start()
-        bound = envelope.get("state") or {}
         binding = (
             # the binding the server gave this model: the kernel binds the scene it posted under it (E-02c)
             {name: bound.get(name) for name in ("binding_id", "server_instance_id", "activation_epoch", "kernel_epoch")}
@@ -2541,6 +3007,22 @@ def create_app(state: WorkspaceState) -> Starlette:
     async def preview_state(request: Request) -> JSONResponse:
         """The current publish state, plan included (what a page reconnecting is sent first)."""
         return JSONResponse(state.publish.current.to_wire())
+
+    async def model_revision(request: Request) -> JSONResponse:
+        """The stable revision (E-02b) of the model the current binding names (IA-05's minimal transport).
+
+        The request carries the current inspection identity and a page-monotonic ``request_id``.  The revision is
+        computed for the open notebook with the saved parameters, after the binding's publish signature is known;
+        it is returned only if the signature, preview model and binding identity are unchanged across the computation.
+        """
+        try:
+            body = await request.json()
+        except ValueError:
+            return JSONResponse({"ok": False, "error_code": "invalid_request", "message": "the body is not JSON"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"ok": False, "error_code": "invalid_request", "message": "the body is not an object"}, status_code=400)
+        status, reply = await asyncio.to_thread(state.model_revision_reply, body)
+        return JSONResponse(reply, status_code=status)
 
     async def resolve_binding(request: Request) -> JSONResponse:
         """What the current binding resolves a query's instances and entities to (E-02c): the query identity of
@@ -2930,6 +3412,7 @@ def create_app(state: WorkspaceState) -> Starlette:
         Route("/api/runtime/preview", push_preview, methods=["POST"]),
         Route("/api/preview/latest", latest_preview, methods=["GET"]),
         Route("/api/preview/state", preview_state, methods=["GET"]),
+        Route("/api/model/revision", model_revision, methods=["POST"]),
         Route("/api/preview/refine", refine_preview, methods=["POST"]),
         Route("/api/binding/resolve", resolve_binding, methods=["POST"]),
         Route("/api/measure", measure, methods=["POST"]),

@@ -138,6 +138,10 @@ export function isNewerOrSame(held: PreviewState | null, incoming: PreviewState)
 export const modelKeyOf = (state: PreviewState): string =>
   `${state.serverInstanceId}|${state.activationEpoch}|${state.kernelEpoch}|${state.modelPublishId}`;
 
+/** The identity whose change invalidates in-flight inspection operations (publish/binding state, not the plan). */
+const gateIdentity = (state: PreviewState): string =>
+  `${modelKeyOf(state)}|${state.publishStatus}|${state.bindingStatus}|${state.bindingId ?? ''}`;
+
 export type InspectionGate =
   | { readonly allowed: true; readonly state: PreviewState }
   | { readonly allowed: false; readonly reason: 'disconnected' | 'no-state' | 'publish' | 'binding' | 'viewport' };
@@ -153,7 +157,15 @@ export class PreviewStateStore {
   private connected = false;
   /** The server instance the current connection's `hello` announced; `null` before it, and after the stream closes. */
   private instance: string | null = null;
+  /** Bumped when the connection or the gate-relevant model identity changes; long operations compare it across awaits. */
+  private _invalidation = 0;
   private readonly listeners = new Set<() => void>();
+
+  /** Monotonic token that changes on disconnect/reconnect or a different publish/binding, even if the later state
+   * describes the same binding again (a replay after reconnect). */
+  get invalidation(): number {
+    return this._invalidation;
+  }
 
   get state(): PreviewState | null {
     return this.held;
@@ -165,6 +177,7 @@ export class PreviewStateStore {
    * closes). */
   receive(raw: unknown): Arrival {
     if (raw === undefined) {
+      if (this.held !== null) this._invalidation += 1;
       this.update(null, this.shown);
       return 'legacy';
     }
@@ -172,11 +185,13 @@ export class PreviewStateStore {
     if (!parsed.ok) {
       // the watermark stays (an older frame must not slip in after it); the viewport waits for a state it can trust
       console.warn(`[sca edit] a preview state was dropped: ${parsed.error}`);
+      this._invalidation += 1;
       this.update(this.held, null);
       return 'invalid';
     }
     if (parsed.value.serverInstanceId !== this.instance) return 'foreign';
     if (!isNewerOrSame(this.held, parsed.value)) return 'stale';
+    if (this.held === null || gateIdentity(this.held) !== gateIdentity(parsed.value)) this._invalidation += 1;
     this.update(parsed.value, this.shown);
     return 'applied';
   }
@@ -188,6 +203,7 @@ export class PreviewStateStore {
 
   /** The viewport dropped its model (another notebook is opening). */
   viewportCleared(): void {
+    this._invalidation += 1;
     this.update(this.held, null);
   }
 
@@ -195,6 +211,7 @@ export class PreviewStateStore {
    * replayed model again: what changed while it was closed is unknown.  The announced instance is forgotten with the
    * stream: the next connection announces its own. */
   setConnected(open: boolean): void {
+    if (open !== this.connected) this._invalidation += 1;
     this.connected = open;
     if (!open) this.instance = null;
     this.update(this.held, open ? this.shown : null, true);
@@ -203,6 +220,7 @@ export class PreviewStateStore {
   /** The current connection's `hello` named its server instance (`null`: a server that does not say, whose states
    * are then all refused).  Only states of this instance are taken until the stream closes. */
   acceptInstance(instance: string | null): void {
+    if (instance !== this.instance) this._invalidation += 1;
     this.instance = instance;
     this.update(this.held, this.shown, true);
   }

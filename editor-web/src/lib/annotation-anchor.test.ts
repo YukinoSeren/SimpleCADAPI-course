@@ -8,6 +8,8 @@ import { inspectionPose } from '../scene/explode-pose';
 import type { CameraState } from '../scene/renderer';
 import {
   cameraFromState,
+  cameraProjectionUsable,
+  cameraProjectsWorldPoints,
   displayCadToLocalCad,
   displayCadToWorld,
   localCadToDisplayCad,
@@ -230,5 +232,46 @@ describe('anchor projection to CSS pixels', () => {
     expect(Math.hypot(after.x - before.x, after.y - before.y)).toBeGreaterThan(0.1);
     // The offset lifts the point in CAD +Y, so the screen y coordinate decreases.
     expect(after.y).toBeLessThan(before.y);
+  });
+});
+
+describe('camera projection validation against the controller-constrained first frame', () => {
+  const orthoTiny: CameraState = {
+    position: [0, 0, 0.125],
+    target: [0, 0, 0],
+    up: [0, 1, 0],
+    fov_deg: 4e-36,
+    projection: 'orthographic',
+    width: 1113,
+    height: 857,
+  };
+
+  it('clamps the eye-to-target distance to the trackball bounds before accepting the projection', () => {
+    // At the saved 0.125 m distance the orthographic frame is still finite in Float32.
+    expect(cameraProjectionUsable(orthoTiny)).toBe(true);
+    // The controller clamps a too-far eye down to its max distance; at that distance the tiny FOV's framing overflows.
+    expect(cameraProjectionUsable(orthoTiny, { min: 0.001, max: 0.04 })).toBe(false);
+  });
+
+  it('clamps the camera position along the sightline so the first frame matches the validation', () => {
+    const clamped = cameraFromState(orthoTiny, undefined, { min: 0.001, max: 0.04 });
+    expect(clamped.position.distanceTo(new THREE.Vector3(0, 0, 0))).toBeCloseTo(0.04, 9);
+  });
+
+  it('rejects a camera whose projected anchor coordinates overflow the renderer precision', () => {
+    const perspective: CameraState = { ...orthoTiny, projection: 'perspective', fov_deg: 1e-36, width: 800, height: 600 };
+    // The projection centre is finite...
+    expect(cameraProjectsWorldPoints(perspective, undefined, [[0, 0, 0]])).toBe(true);
+    // ...but an off-axis anchor overflows Float32 screen coordinates and must be refused.
+    expect(cameraProjectsWorldPoints(perspective, undefined, [[0.1, 0, 0]])).toBe(false);
+    // An anchor that is merely off-screen (finite coordinates) stays allowed.
+    expect(cameraProjectsWorldPoints({ ...perspective, fov_deg: 90 }, undefined, [[100, 0, 0]])).toBe(true);
+  });
+
+  it('skips anchors at or behind the camera plane (hidden) instead of refusing the record', () => {
+    const camera: CameraState = { position: [0, 0, 5], target: [0, 0, 0], up: [0, 1, 0], fov_deg: 36, projection: 'perspective', width: 800, height: 600 };
+    // A point behind the eye (w <= 0) is not drawn; it must not make an otherwise valid camera look unusable.
+    expect(cameraProjectsWorldPoints(camera, undefined, [[0, 0, 10]])).toBe(true);
+    expect(cameraProjectsWorldPoints(camera, undefined, [[0, 0, 10], [0, 0, 0]])).toBe(true);
   });
 });

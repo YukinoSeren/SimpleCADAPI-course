@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { hasUnsavedAnnotationInput, isAnnotationInputFocused } from './useAnnotations';
+import { hasUnsavedAnnotationInput, isAnnotationInputFocused, nextAnnotationId, noteCounterAfter, shouldWriteAnnotationLayer } from './useAnnotations';
 
 describe('annotation input focus', () => {
   it('only treats the textarea as editing while it actually has focus', () => {
@@ -21,5 +21,34 @@ describe('annotation input focus', () => {
     expect(hasUnsavedAnnotationInput(draft(''), editing)).toBe(true);
     expect(hasUnsavedAnnotationInput(draft(''), null)).toBe(false);
     expect(hasUnsavedAnnotationInput(null, null)).toBe(false);
+  });
+});
+
+describe('annotation id generation after import', () => {
+  it('ignores huge/unsafe numeric suffix ids and never produces Infinity or a collision', () => {
+    const huge = `note-${'9'.repeat(40)}`;
+    expect(noteCounterAfter([huge, 'note-9007199254740993'], 0)).toBe(0);
+    expect(nextAnnotationId([huge, 'note-9007199254740993'], 0)).toEqual({ id: 'note-1', counter: 1 });
+    expect(() => nextAnnotationId([huge], 0)).not.toThrow();
+  });
+
+  it('skips imported ids and wraps at the safe integer limit', () => {
+    expect(nextAnnotationId(['note-1', 'note-3', 'custom'], 0)).toEqual({ id: 'note-4', counter: 4 });
+    const max = Number.MAX_SAFE_INTEGER;
+    expect(nextAnnotationId([`note-${max}`, 'note-1'], max)).toEqual({ id: 'note-2', counter: 2 });
+    expect(nextAnnotationId(['note-2'], 1)).toEqual({ id: 'note-3', counter: 3 });
+  });
+});
+
+describe('single annotation layer write', () => {
+  it('skips the effect write for the exact list/view/version replaceAll already wrote, and writes otherwise', () => {
+    const view = {} as never;
+    const list = [] as never;
+    const skip = { list, view, sceneVersion: 2 };
+    expect(shouldWriteAnnotationLayer(skip, list, view, 2)).toBe(false);
+    expect(shouldWriteAnnotationLayer(skip, list, view, 3)).toBe(true);
+    expect(shouldWriteAnnotationLayer(skip, [] as never, view, 2)).toBe(true);
+    expect(shouldWriteAnnotationLayer(skip, list, {} as never, 2)).toBe(true);
+    expect(shouldWriteAnnotationLayer(null, list, view, 2)).toBe(true);
   });
 });
