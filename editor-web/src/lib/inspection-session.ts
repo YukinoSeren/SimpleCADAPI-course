@@ -11,7 +11,7 @@
  */
 
 import { resolveAnnotationBinding, type AnnotationItem, type AnnotationVec3Mm } from '../scene/annotation-layer';
-import { cameraProjectionUsable } from './annotation-anchor';
+import { cameraProjectionUsable, cameraProjectsWorldPoints, type DistanceClamp } from './annotation-anchor';
 import type { CameraState } from '../scene/renderer';
 import type { InspectionGate, PreviewState } from './preview-state';
 import type { RevisionLoadResult, ModelRevisionAnswer } from './model-revision-transport';
@@ -344,6 +344,10 @@ export type ImportHooks<Snapshot> = {
   instanceMappingReady?(state: PreviewState): boolean;
   /** The actual viewport receiving the restored camera (CSS pixels); validation uses this aspect, not file size. */
   viewportSize?(): { readonly width: number; readonly height: number } | null;
+  /** The trackball's eye-to-target distance bounds, to frame the projection as the first rendered frame will. */
+  distanceClamp?(): DistanceClamp | null;
+  /** World points (Three world metres) the restored camera must project to finite screen coordinates (each anchor). */
+  projectionWorldPoints?(items: readonly AnnotationItem[]): readonly (readonly [number, number, number])[] | null;
   /** Read or validate the file; receives the operation's owner so the page can abort an older read. */
   readText?: (owner: ImportOwner) => Promise<string> | string;
   /** Parse JSON text (defaults to `parseInspectionRecordJson`, for tests/alternate editors). */
@@ -369,13 +373,15 @@ function errorMessage(error: unknown): string {
 function cameraUsableForViewport(
   camera: InspectionRecord['camera'],
   viewport: { readonly width: number; readonly height: number } | null,
+  distanceClamp: DistanceClamp | null,
+  worldPoints: readonly (readonly [number, number, number])[] | null,
 ): boolean {
-  if (!cameraProjectionUsable(camera)) return false;
-  if (viewport === null) return true;
-  const width = Math.max(1, Math.round(viewport.width));
-  const height = Math.max(1, Math.round(viewport.height));
-  if (width === camera.width && height === camera.height) return true;
-  return cameraProjectionUsable({ ...camera, width, height });
+  const width = viewport === null ? camera.width : Math.max(1, Math.round(viewport.width));
+  const height = viewport === null ? camera.height : Math.max(1, Math.round(viewport.height));
+  const input = { ...camera, width, height };
+  const clamp = distanceClamp ?? undefined;
+  if (!cameraProjectionUsable(input, clamp)) return false;
+  return cameraProjectsWorldPoints(input, clamp, worldPoints ?? [camera.target]);
 }
 
 /** Run one import through validation, pre-commit rechecks and one synchronous commit. */
@@ -419,7 +425,7 @@ export async function performInspectionImport<Snapshot>(
 
   const parsed = (hooks.parse ?? parseInspectionRecordJson)(text);
   if (!parsed.ok) return { kind: 'invalid-record', owner, errors: parsed.errors };
-  if (!cameraUsableForViewport(parsed.value.camera, hooks.viewportSize?.() ?? null)) {
+  if (!cameraUsableForViewport(parsed.value.camera, hooks.viewportSize?.() ?? null, hooks.distanceClamp?.() ?? null, null)) {
     return {
       kind: 'invalid-record',
       owner,
@@ -507,8 +513,14 @@ export async function performInspectionImport<Snapshot>(
   if (recheck !== null) return { kind: 'stale-before-commit', owner, reason: recheck };
 
   // The candidate projection must stay usable in the actual receiving viewport right up to the commit (finite,
-  // invertible matrices at renderer precision); re-read the viewport in case it was resized while preparing.
-  if (!cameraUsableForViewport(parsed.value.camera, hooks.viewportSize?.() ?? null)) {
+  // invertible matrices at renderer precision), and the target and every anchor must project to finite screen
+  // coordinates; re-read the viewport in case it was resized while preparing.
+  if (!cameraUsableForViewport(
+    parsed.value.camera,
+    hooks.viewportSize?.() ?? null,
+    hooks.distanceClamp?.() ?? null,
+    hooks.projectionWorldPoints?.(resolved.items) ?? null,
+  )) {
     return {
       kind: 'invalid-record',
       owner,

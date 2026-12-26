@@ -84,18 +84,32 @@ export function worldToDisplayCad(pose: InspectionPose, worldPoint: THREE.Vector
 
 // -- camera and CSS pixel projection -----------------------------------------------------------
 
+/** The trackball's eye-to-target distance bounds; a saved camera outside them renders at the clamped distance. */
+export type DistanceClamp = { readonly min: number; readonly max: number };
+
 /** Build a Three camera at the saved state.  Orthographic uses the renderer's framing, carries the renderer's
  *  orthographic mark and installs its projection switch, so a later `updateProjectionMatrix()` keeps the framing. */
 export function cameraFromState(
   state: CameraState,
   viewport?: { readonly width: number; readonly height: number },
+  distanceClamp?: DistanceClamp,
 ): THREE.PerspectiveCamera {
   const width = viewport?.width ?? state.width;
   const height = viewport?.height ?? state.height;
   if (!(width > 0) || !(height > 0)) throw new RangeError('viewport width and height must be positive');
-  const position = new THREE.Vector3(state.position[0], state.position[1], state.position[2]);
+  let position = new THREE.Vector3(state.position[0], state.position[1], state.position[2]);
   const target = new THREE.Vector3(state.target[0], state.target[1], state.target[2]);
   const up = new THREE.Vector3(state.up[0], state.up[1], state.up[2]).normalize();
+  // The trackball clamps the eye-to-target distance to the controller's bounds; a saved camera outside them renders at
+  // the clamped distance, so the projection must be framed there too (an orthographic frame scales with the distance).
+  if (distanceClamp) {
+    const direction = position.clone().sub(target);
+    const distance = direction.length();
+    if (distance > 0) {
+      const clamped = THREE.MathUtils.clamp(distance, distanceClamp.min, distanceClamp.max);
+      if (clamped !== distance) position = target.clone().add(direction.normalize().multiplyScalar(clamped));
+    }
+  }
   const distance = position.distanceTo(target);
   const near = Math.max(distance * 1e-3, 1e-5);
   const far = Math.max(distance * 1e4, 10);
@@ -122,7 +136,10 @@ export type UsableCameraInput = {
 };
 
 /** Whether the saved camera produces finite, invertible projection/view matrices in the viewport renderer. */
-export function cameraProjectionUsable(state: UsableCameraInput): boolean {
+export function cameraProjectionUsable(
+  state: UsableCameraInput,
+  distanceClamp?: DistanceClamp,
+): boolean {
   try {
     const camera = cameraFromState({
       position: [state.position[0], state.position[1], state.position[2]],
@@ -132,7 +149,7 @@ export function cameraProjectionUsable(state: UsableCameraInput): boolean {
       projection: state.projection ?? 'perspective',
       width: state.width,
       height: state.height,
-    });
+    }, { width: state.width, height: state.height }, distanceClamp);
     camera.updateMatrixWorld(true);
     camera.updateProjectionMatrix();
     // The renderer uploads matrices as Float32: an element that is finite in double but overflows to Infinity (or
@@ -148,6 +165,42 @@ export function cameraProjectionUsable(state: UsableCameraInput): boolean {
     const identity = new THREE.Matrix4();
     if (!finiteInRenderPrecision(product)) return false;
     return product.elements.every((value, index) => Math.abs(value - identity.elements[index]) <= 1e-6);
+  } catch {
+    return false;
+  }
+}
+
+/** Whether every *worldPoints* (Three world metres) projects to a finite, Float32-representable screen position at the
+ * controller-constrained camera.  An annotation that merely falls outside the viewport stays finite and is allowed; one
+ * whose projected coordinate overflows the renderer's Float32 precision (a blank viewport or an empty SVG path) is
+ * refused. */
+export function cameraProjectsWorldPoints(
+  state: UsableCameraInput,
+  distanceClamp: DistanceClamp | undefined,
+  worldPoints: readonly (readonly [number, number, number])[],
+): boolean {
+  try {
+    const width = Math.max(1, Math.round(state.width));
+    const height = Math.max(1, Math.round(state.height));
+    const camera = cameraFromState({
+      position: [state.position[0], state.position[1], state.position[2]],
+      target: [state.target[0], state.target[1], state.target[2]],
+      up: [state.up[0], state.up[1], state.up[2]],
+      fov_deg: state.fov_deg,
+      projection: state.projection ?? 'perspective',
+      width,
+      height,
+    }, { width, height }, distanceClamp);
+    camera.updateMatrixWorld(true);
+    camera.updateProjectionMatrix();
+    for (const point of worldPoints) {
+      const world = new THREE.Vector3(point[0], point[1], point[2]);
+      const ndc = world.clone().project(camera);
+      if (!Number.isFinite(ndc.x) || !Number.isFinite(ndc.y) || !Number.isFinite(ndc.z)) return false;
+      const screen = projectWorldToScreen(camera, world, { width, height });
+      if (!Number.isFinite(Math.fround(screen.x)) || !Number.isFinite(Math.fround(screen.y))) return false;
+    }
+    return true;
   } catch {
     return false;
   }

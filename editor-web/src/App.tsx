@@ -87,6 +87,7 @@ import { Boxes, Cable, Play, Square } from "lucide-react";
 import { Viewport, type PickResult, type SelectionMode } from "@/scene/Viewport";
 import type { SceneView } from "@/scene/scene-view";
 import { localCadPointToWorld } from "@/scene/explode-pose";
+import type { AnnotationItem } from "@/scene/annotation-layer";
 import { t, useI18n } from "@/i18n";
 
 /** The pick intents and their keys: 1 vertex, 2 edge, 3 face, 4 solid (Plasticity's order), 5 component, 6 sketch. */
@@ -1969,6 +1970,27 @@ export function App() {
     if (!(rect.width > 0) || !(rect.height > 0)) return null;
     return { width: Math.max(1, Math.round(rect.width)), height: Math.max(1, Math.round(rect.height)) };
   };
+  const cameraDistanceClamp = (): { min: number; max: number } | null => {
+    const view = viewRef.current;
+    if (!view) return null;
+    const min = view.engine.controls.minDistance;
+    const max = view.engine.controls.maxDistance;
+    if (!Number.isFinite(min) || !Number.isFinite(max) || !(max > min)) return null;
+    return { min, max };
+  };
+  const projectionWorldPoints = (items: readonly AnnotationItem[]): readonly [number, number, number][] | null => {
+    const view = viewRef.current;
+    if (!view) return null;
+    const points: [number, number, number][] = [];
+    for (const item of items) {
+      const posed = view.inspectionPose(item.nodeId);
+      if (!posed) continue;
+      const world = localCadPointToWorld(posed.pose, item.localCadPointMm);
+      if (!Number.isFinite(world.x) || !Number.isFinite(world.y) || !Number.isFinite(world.z)) continue;
+      points.push([world.x, world.y, world.z]);
+    }
+    return points.length > 0 ? points : null;
+  };
 
   const handleSaveRecord = async () => {
     if (recordBusyRef.current) return;
@@ -2051,6 +2073,8 @@ export function App() {
           invalidationToken: () => previewState.invalidation,
           instanceMappingReady,
           viewportSize,
+          distanceClamp: cameraDistanceClamp,
+          projectionWorldPoints,
           loadRevision: async (state: PreviewState) => loadStableRevision(state),
           resolve: (record, state, revision) => {
             const view = viewRef.current;

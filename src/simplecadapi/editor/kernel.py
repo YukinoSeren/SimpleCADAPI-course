@@ -165,12 +165,10 @@ class MarimoKernel:
         server_port: int,
         on_run_complete: Callable[[], None] | None = None,
         on_cell_status: Callable[[str, str], None] | None = None,
-        on_run_end: Callable[[], None] | None = None,
     ) -> None:
         self.notebook = notebook.expanduser().resolve()
         self.on_run_complete = on_run_complete
         self.on_cell_status = on_cell_status
-        self.on_run_end = on_run_end
         self._interrupt_generation = 0
         self.setup_errors: list[str] = []
         self._ran = threading.Event()  # a run of cells completed (see wait_instantiated)
@@ -354,8 +352,6 @@ class MarimoKernel:
             return
         if not isinstance(data, dict) or data.get("op") != "completed-run":
             return
-        if self.on_run_end is not None:
-            self.on_run_end()
         self._ran.set()
         # Runs this bridge asked for (scratch snippets, publishing) end in a
         # completed-run too; only the cell runs of someone else count.

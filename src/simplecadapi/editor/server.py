@@ -316,7 +316,6 @@ class WorkspaceState:
         # Source/input identity captured at the start of the actual kernel cell run (before any disk edits made
         # while a cell is still running).  Used with the binding to prove the revision belongs to the same run.
         self._run_inputs: dict[str, Any] | None = None
-        self._run_capture_active = False
         self._run_inputs_lock = threading.Lock()
         self._stopped = False
         self._selection_code: str | None = None
@@ -406,7 +405,6 @@ class WorkspaceState:
             self.emit_state(composite)
             with self._run_inputs_lock:
                 self._run_inputs = None
-                self._run_capture_active = False
             self._drop_kernel()
         return True
 
@@ -455,7 +453,6 @@ class WorkspaceState:
             server_port=self.port,
             on_run_complete=lambda: self._superseded(generation) or self.schedule_settle(),
             on_cell_status=lambda cell_id, status: self._superseded(generation) or self.cell_status(cell_id, status),
-            on_run_end=lambda: self._superseded(generation) or self.run_ended(),
         )
         with self.lock:
             if self._superseded(generation):
@@ -464,8 +461,7 @@ class WorkspaceState:
         # The notebook file and saved params as they are when the kernel begins running its cells.
         with self._run_inputs_lock:
             self._run_inputs = None
-            self._run_capture_active = False
-        self.capture_run_inputs(force=True)
+        self.capture_run_inputs()
         try:
             kernel.start()
             with self.lock:
@@ -1027,7 +1023,7 @@ class WorkspaceState:
 
     def _rerun_changed(self, kernel: MarimoKernel, changed: list[str]) -> None:
         self._begin_run()
-        self.capture_run_inputs(force=True)
+        self.capture_run_inputs()
         kernel.run_until_settled(changed)
         self.schedule_settle()
 
@@ -1084,19 +1080,19 @@ class WorkspaceState:
                 if any(file in paths for file in own_names.values()):
                     shown = ", ".join(Path(path).name for path in sorted(paths))
                     self.hub.broadcast({"type": "status", "working": f"reloading {shown}…"})
-                    self.capture_run_inputs(force=True)
+                    self.capture_run_inputs()
                     kernel.reload_modules(list(own_names))
                     kernel.wait_idle(300)
                 elif any(file in paths for file in own_inputs):
                     shown = ", ".join(Path(path).name for path in sorted(paths & own_inputs))
                     self.hub.broadcast({"type": "status", "working": f"{shown} changed: rerunning…"})
-                    self.capture_run_inputs(force=True)
+                    self.capture_run_inputs()
                     kernel.run_until_settled([cell["id"] for cell in self.cells])
                 else:
                     uses = [cell["id"] for cell in self.cells if "use(" in cell["code"]]
                     if not uses:
                         continue
-                    self.capture_run_inputs(force=True)
+                    self.capture_run_inputs()
                     kernel.run_until_settled(uses)
                 self._begin_run()
                 self.schedule_settle()
@@ -1194,9 +1190,6 @@ class WorkspaceState:
 
     def cell_status(self, cell_id: str, status: str) -> None:
         """A cell's state changed in the kernel: tell the webuis (its run button shows it)."""
-        if status == "running":
-            # Actual run start: freeze the disk inputs before the cell body (which may pause while files change).
-            self.capture_run_inputs()
         title = None
         for cell in self.cells:
             if cell["id"] == cell_id:
@@ -1294,16 +1287,13 @@ class WorkspaceState:
         problems = tuple(problem.to_wire() for problem in manifest.problems)
         return files, problems
 
-    def capture_run_inputs(self, *, force: bool = False) -> None:
-        """Record the source manifest and saved parameter file at the start of a cell-run batch.
+    def capture_run_inputs(self) -> None:
+        """Record the source manifest and saved parameter file when the model is actually (re)built from disk.
 
-        Only the first cell of a run batch captures (or a server-triggered run start with *force*); downstream
-        read-only cells then cannot replace the evidence of the cells that actually built the model.
+        Called at the genuine build points only (a fresh kernel boot, a parameter write, a module reload).  Re-running
+        cells of an already-loaded kernel does not reload the notebook source, so it must not re-capture the disk
+        inputs and stamp a record with a later source than the model actually shows.
         """
-        with self._run_inputs_lock:
-            if not force and self._run_capture_active:
-                return
-            self._run_capture_active = True
         notebook = self.notebook
         if notebook is None:
             with self._run_inputs_lock:
@@ -1327,11 +1317,6 @@ class WorkspaceState:
                 "manifest_problems": problems,
                 "saved_params": saved,
             }
-
-    def run_ended(self) -> None:
-        """A batch of kernel cell runs ended; the next first cell starts a new input snapshot."""
-        with self._run_inputs_lock:
-            self._run_capture_active = False
 
     @staticmethod
     def _effective_matches_saved(
@@ -1370,8 +1355,8 @@ class WorkspaceState:
         with self._run_inputs_lock:
             run_inputs = dict(self._run_inputs) if self._run_inputs is not None else None
         if run_inputs is not None:
-            # The actual run start is authoritative: disk edits made while a cell was running (or after the model
-            # cells ran but before publish) must not replace its source manifest or saved parameters.
+            # The actual build is authoritative: disk edits made while a cell was running (or after the model cells
+            # ran but before publish) must not replace its source manifest or saved parameters.
             files = run_inputs["files"]
             problems = run_inputs["manifest_problems"]
             run_saved = run_inputs.get("saved_params")
@@ -1380,28 +1365,11 @@ class WorkspaceState:
             else:
                 saved = None
         else:
-            captured = self._manifest_files(notebook, self.workspace)
-            if captured is None:
-                return
-            files, problems = captured
+            # No run-start snapshot (the capture failed, or no build happened): never invent inputs from the current
+            # disk.  The revision route then refuses until a genuine reload rebuilds and freezes them again.
+            files = None
+            problems = ()
             saved = None
-            if isinstance(effective, dict):
-                reconstructed: dict[str, float | int | bool] = {}
-                ok = True
-                for name, value in effective.items():
-                    if isinstance(value, bool):
-                        pass
-                    elif isinstance(value, (int, float)) and not (isinstance(value, float) and not math.isfinite(value)):
-                        pass
-                    else:
-                        ok = False
-                        break
-                    default = defaults.get(str(name))
-                    if default is not None and value == default:
-                        continue
-                    reconstructed[str(name)] = value
-                if ok:
-                    saved = reconstructed
         model_digest = report.get("model_digest") if isinstance(report, Mapping) else None
         with self._signing_lock:
             self._binding_inputs[binding_id] = {
@@ -1981,6 +1949,8 @@ class WorkspaceState:
         evidence = self.binding_inputs(binding_id)
         if evidence is None:
             return refusal_reply(("not_ready", "the published model has no frozen input snapshot yet"))
+        if evidence.get("files") is None:
+            return refusal_reply(("not_ready", "the published model's source inputs were not frozen at run start"))
         if evidence.get("saved_params") is None:
             return refusal_reply(("not_ready", "the published model's effective parameters could not be frozen"))
         if not evidence.get("mapping_complete", False):
@@ -2419,7 +2389,7 @@ class WorkspaceState:
                 cells.append(spec.cell)
         write_saved_params(config, saved)
         self.emit_params()
-        self.capture_run_inputs(force=True)
+        self.capture_run_inputs()
         kernel.run_until_settled(cells)
         self.schedule_settle()
 
@@ -2451,7 +2421,7 @@ class WorkspaceState:
             saved.pop(name, None)
         write_saved_params(config, saved)
         if revert:
-            self.capture_run_inputs(force=True)
+            self.capture_run_inputs()
             kernel.run_until_settled([self.specs[name].cell for name in names if name in self.specs])
         self._begin_run()
         self.schedule_settle()

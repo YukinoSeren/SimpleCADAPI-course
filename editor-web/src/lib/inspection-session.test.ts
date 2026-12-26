@@ -466,6 +466,54 @@ describe('import transaction', () => {
     expect(rollback).not.toHaveBeenCalled();
   });
 
+  it('rejects an orthographic camera whose controller-clamped projection overflows', async () => {
+    const coordinator = new InspectionImportCoordinator();
+    const base = recordOf();
+    const camera = {
+      ...base.camera,
+      position: [0, 0, 0.125],
+      target: [0, 0, 0],
+      up: [0, 1, 0],
+      fov_deg: 4e-36,
+      projection: 'orthographic',
+      width: 1113,
+      height: 857,
+    };
+    const { hooks, apply, snapshot, rollback } = importHooks({
+      parse: () => ({ ok: true, value: { ...base, camera } }),
+      distanceClamp: () => ({ min: 0.001, max: 0.04 }),
+    });
+    const outcome = await performInspectionImport('{}', coordinator, hooks);
+    expect(outcome).toMatchObject({ kind: 'invalid-record', errors: [{ path: 'camera.fov_deg' }] });
+    expect(apply).not.toHaveBeenCalled();
+    expect(snapshot).not.toHaveBeenCalled();
+    expect(rollback).not.toHaveBeenCalled();
+  });
+
+  it('rejects a camera whose projected anchor coordinates overflow the renderer precision', async () => {
+    const coordinator = new InspectionImportCoordinator();
+    const base = recordOf();
+    const camera = {
+      ...base.camera,
+      position: [0, 0, 5],
+      target: [0, 0, 0],
+      up: [0, 1, 0],
+      fov_deg: 1e-36,
+      projection: 'perspective',
+      width: 800,
+      height: 600,
+    };
+    const { hooks, apply, snapshot, rollback } = importHooks({
+      parse: () => ({ ok: true, value: { ...base, camera } }),
+      projectionWorldPoints: () => [[0.1, 0, 0]],
+    });
+    const outcome = await performInspectionImport('{}', coordinator, hooks);
+    expect(outcome).toMatchObject({ kind: 'invalid-record', errors: [{ path: 'camera.fov_deg' }] });
+    expect(apply).not.toHaveBeenCalled();
+    expect(snapshot).not.toHaveBeenCalled();
+    expect(rollback).not.toHaveBeenCalled();
+  });
+
   it('lists all invalid anchors in order and applies none of them', async () => {
     const coordinator = new InspectionImportCoordinator();
     const { hooks, apply, snapshot, rollback } = importHooks();

@@ -157,6 +157,9 @@ class ModelRevisionRouteTest(ServerCase):
         from simplecadapi.runtime.provenance import model_revision
 
         (self.workspace / "gap.py").write_text(GAP_NOTEBOOK, encoding="utf-8")
+        config = read_notebook_config(self.workspace / "gap.py")
+        assert config is not None
+        write_saved_params(config, {"height": 4.0})  # the model is built at 4 mm, before the saved value changes
         self.kernel = ParameterFakeKernel(self.client)
         self.kernel.binds = True
         self.kernel.scene = height_scene(4.0)
@@ -170,8 +173,6 @@ class ModelRevisionRouteTest(ServerCase):
         self.assertTrue(signing.done.wait(5))
 
         # The model displayed at 4 mm was built before the saved parameter changed to 5 mm.
-        config = read_notebook_config(self.workspace / "gap.py")
-        assert config is not None
         write_saved_params(config, {"height": 5.0})
         reply = self.client.post("/api/model/revision", json=self.request_body(state))
         self.assertEqual(reply.status_code, 200, reply.text)
@@ -191,6 +192,11 @@ class ModelRevisionRouteTest(ServerCase):
         self.settle()
         mismatch_state = self.state.publish.current.to_wire()
         self.assertEqual(mismatch_state["binding_status"], "ready", mismatch_state)
+        # The second binding has its own background signature; wait for it, so the mismatch is reported as a stale model
+        # (the digest cannot describe the 5 mm scene) rather than an unfinished signature (not_ready).
+        signing = self.state.take_published_signing(mismatch_state["binding_id"])
+        self.assertIsNotNone(signing)
+        self.assertTrue(signing.done.wait(5))
         mismatch = self.client.post("/api/model/revision", json=self.request_body(mismatch_state))
         self.assertEqual(mismatch.status_code, 409, mismatch.text)
         self.assertEqual(mismatch.json()["error_code"], "stale_model")
@@ -217,25 +223,59 @@ class ModelRevisionRouteTest(ServerCase):
         # No summary is ever issued for the later disk source B.
         self.assertFalse(reply.json().get("ok"))
 
-    def test_a_downstream_readonly_cell_does_not_replace_the_run_start_inputs(self) -> None:
-        import hashlib
-
+    def test_rerunning_cells_does_not_recapture_the_disk_source_after_a_change(self) -> None:
+        # Re-running cells of an already-loaded kernel (marimo's "run all" or "run this cell") re-executes the in-memory
+        # cells; it does not reload the notebook source.  The input evidence must stay bound to the build that actually
+        # loaded the model, so a disk change mid-session is refused, not silently stamped as the later source.
         path = self.workspace / "pair.py"
-        source_a = PAIR_NOTEBOOK + "\n# label A\n"
-        source_b = PAIR_NOTEBOOK + "\n# label B\n"
-        path.write_text(source_a, encoding="utf-8")
-        digest_a = hashlib.sha256(path.read_bytes()).hexdigest()
+        path.write_text(PAIR_NOTEBOOK + "\n# label A\n", encoding="utf-8")
         self.kernel = FakeKernel(self.client)
         self.kernel.binds = True
         self.kernel.scene = pair_scene()
-        self.open("pair.py")
-        # The model cell starts and captures A; the downstream read-only cell starts after the disk changed to B.
-        self.state.cell_status("model-cell", "running")
-        path.write_text(source_b, encoding="utf-8")
-        digest_b = hashlib.sha256(path.read_bytes()).hexdigest()
-        self.state.cell_status("readonly-downstream", "running")
-        pair_file = next(entry for entry in self.state._run_inputs["files"] if entry[0] == "pair.py")
-        self.assertEqual(pair_file[2], digest_a)
+        self.open("pair.py")  # the build loaded source A
+        self.settle()
+        first = self.state.publish.current.to_wire()
+        self.assertEqual(first["binding_status"], "ready", first)
+        path.write_text(PAIR_NOTEBOOK + "\n# label B\n", encoding="utf-8")
+
+        for label in ("run all cells", "run this cell"):
+            with self.subTest(label):
+                # Both re-run paths fire cell-status and produce a fresh binding, but neither re-captures the disk inputs.
+                self.state.cell_status("cell", "running")
+                self.state.cell_status("cell", "finished")
+                self.settle()
+                state = self.state.publish.current.to_wire()
+                self.assertEqual(state["binding_status"], "ready", state)
+                signing = self.state.take_published_signing(state["binding_id"])
+                self.assertIsNotNone(signing)
+                self.assertTrue(signing.done.wait(5))
+                reply = self.client.post("/api/model/revision", json=self.request_body(state))
+                self.assertEqual(reply.status_code, 409, reply.text)
+                self.assertEqual(reply.json()["error_code"], "stale_model")
+                self.assertFalse(reply.json().get("ok"))
+
+    def test_a_failed_run_start_capture_is_not_repaired_by_reading_the_current_disk(self) -> None:
+        path = self.workspace / "pair.py"
+        path.write_text(PAIR_NOTEBOOK + "\n# label A\n", encoding="utf-8")
+        self.kernel = FakeKernel(self.client)
+        self.kernel.binds = True
+        self.kernel.scene = pair_scene()
+        original = self.state._manifest_files
+        calls = 0
+
+        def flaky(notebook, workspace):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return None  # the run-start read hits a transient OSError
+            return original(notebook, workspace)
+
+        self.state._manifest_files = flaky
+        try:
+            self.open("pair.py")  # capture_run_inputs fails once -> no frozen inputs
+        finally:
+            self.state._manifest_files = original
+        self.assertEqual(self.state._run_inputs, None)
         self.settle()
         state = self.state.publish.current.to_wire()
         self.assertEqual(state["binding_status"], "ready", state)
@@ -244,13 +284,34 @@ class ModelRevisionRouteTest(ServerCase):
         self.assertTrue(signing.done.wait(5))
         reply = self.client.post("/api/model/revision", json=self.request_body(state))
         self.assertEqual(reply.status_code, 409, reply.text)
-        self.assertEqual(reply.json()["error_code"], "stale_model")
-        self.assertIn("inputs changed", reply.json()["message"])
-        # A finished batch releases the latch; the next run's first cell captures the then-current disk inputs.
-        self.state.run_ended()
-        self.state.cell_status("next-run", "running")
-        pair_file = next(entry for entry in self.state._run_inputs["files"] if entry[0] == "pair.py")
-        self.assertEqual(pair_file[2], digest_b)
+        self.assertEqual(reply.json()["error_code"], "not_ready")
+        self.assertFalse(reply.json().get("ok"))
+
+    def test_a_genuine_reload_after_the_disk_change_issues_the_new_source(self) -> None:
+        from simplecadapi.runtime.provenance import model_revision
+
+        path = self.workspace / "pair.py"
+        path.write_text(PAIR_NOTEBOOK + "\n# label A\n", encoding="utf-8")
+        self.kernel = FakeKernel(self.client)
+        self.kernel.binds = True
+        self.kernel.scene = pair_scene()
+        self.open("pair.py")  # source A
+        self.settle()
+        first = self.state.publish.current.to_wire()
+        self.assertEqual(first["binding_status"], "ready", first)
+        path.write_text(PAIR_NOTEBOOK + "\n# label B\n", encoding="utf-8")
+        # A file change is a genuine rebuild: the server re-captures the inputs and the model is re-published from B.
+        self.state.capture_run_inputs()
+        self.settle()
+        state = self.state.publish.current.to_wire()
+        self.assertEqual(state["binding_status"], "ready", state)
+        signing = self.state.take_published_signing(state["binding_id"])
+        self.assertIsNotNone(signing)
+        self.assertTrue(signing.done.wait(5))
+        reply = self.client.post("/api/model/revision", json=self.request_body(state))
+        self.assertEqual(reply.status_code, 200, reply.text)
+        self.assertTrue(reply.json()["ok"])
+        self.assertEqual(reply.json()["model_revision"]["model_revision"], model_revision(self.workspace / "pair.py", root=self.workspace).revision)
 
     def test_an_explicitly_saved_default_parameter_is_preserved_in_the_frozen_snapshot(self) -> None:
         from simplecadapi.runtime.config import read_notebook_config

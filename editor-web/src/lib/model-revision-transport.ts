@@ -45,8 +45,6 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 const isCount = (value: unknown): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 
-const isText = (value: unknown): value is string => typeof value === 'string' && value.length > 0;
-
 /** The request identity for *state* at *requestId*; null until the model has a queryable binding. */
 export function modelRevisionRequest(state: PreviewState, requestId: number): ModelRevisionRequest | null {
   if (state.publishStatus !== 'complete' || state.bindingStatus !== 'ready' || state.bindingId === null) return null;
