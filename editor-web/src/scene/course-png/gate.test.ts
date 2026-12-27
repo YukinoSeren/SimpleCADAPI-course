@@ -1,3 +1,4 @@
+import i18n from '../../i18n';
 import { Matrix4, PerspectiveCamera } from 'three';
 import { describe, expect, it } from 'vitest';
 
@@ -72,6 +73,8 @@ function input(phase: 'ready' | 'empty' | 'closed' = 'ready', z = 30) {
     items: [], annotations: EMPTY_ANNOTATION_SNAPSHOT,
   } satisfies GateInput;
 }
+
+void i18n.changeLanguage('zh-CN');
 
 describe('course PNG admission before readback', () => {
   it('accepts an ordinary model without notes, and open contours without a calculated area', () => {

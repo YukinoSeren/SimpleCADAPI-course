@@ -43,6 +43,6 @@ describe('course PNG coordinates', () => {
     expect(ctx.stroke).toHaveBeenCalledTimes(4);
     expect(ctx.save.mock.calls.length).toBe(ctx.restore.mock.calls.length);
     canvas.width--;
-    expect(() => composeAnnotations(canvas, viewport, snapshot)).toThrow(/底图尺寸/);
+    expect(() => composeAnnotations(canvas, viewport, snapshot)).toThrow(/image size no longer matches/);
   });
 });

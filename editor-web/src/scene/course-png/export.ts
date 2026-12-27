@@ -1,8 +1,8 @@
+import { t } from '../../i18n';
 import { Color } from 'three';
 import { modelKeyOf, type PreviewStateStore } from '../../lib/preview-state';
 import type { SceneView } from '../scene-view';
 import { checkFrame, type GateInput } from './gate';
-import { captureBase } from './pixels';
 import { composeAnnotations } from './compose';
 
 export type PngHost = {
@@ -30,11 +30,11 @@ function read(host: PngHost) {
   checkFrame(input);
   if (!frame || !host.current() || engine.sceneGeneration !== frame.sceneGeneration ||
     engine.poseRevision !== frame.poseRevision || engine.currentBindingId !== frame.binding?.bindingId) {
-    throw new Error('模型或拆解姿态已变化，请重试。');
+    throw new Error(t('The model or exploded pose changed. Please retry.'));
   }
   const appearance = JSON.stringify([
     engine.renderer.getClearColor(new Color()).toArray(), engine.ssaoOn, engine.seamsShown,
-    engine['edgesVisible'], [...engine.nodeVisibility],
+    engine.edgesShown, [...engine.nodeVisibility],
   ]);
   return { ...input, frame, appearance };
 }
@@ -68,7 +68,7 @@ function captureNext(host: PngHost, click: Checked, valid: () => boolean) {
     const timeout = setTimeout(() => {
       offGeometry();
       stop();
-      reject(new Error('捕获超时，请稍后重试。'));
+      reject(new Error(t('Capture timed out. Please retry.')));
     }, 10000);
     const stop = engine.onFramePresented(frame => {
       stop();
@@ -77,11 +77,11 @@ function captureNext(host: PngHost, click: Checked, valid: () => boolean) {
       try {
         const frozen = read(host);
         if (geometryChanged || frozen.frame !== frame || !valid() || !unchanged(click, frozen)) {
-          throw new Error('视口或批注已改变，请在画面稳定后重试。');
+          throw new Error(t('The view or annotations changed. Retry once the view is stable.'));
         }
         // No await between checking the frame and submitting the offscreen draw.
-        captureBase(engine, frame).then(({ source, canvas }) => {
-          if (source !== frame) throw new Error('底图来自不同的呈现帧，请重试。');
+        engine.captureCourseBase(frame).then(({ source, canvas }) => {
+          if (source !== frame) throw new Error(t('The image came from another frame. Please retry.'));
           resolve({ frozen, canvas });
         }).catch(reject);
       } catch (error) {
@@ -101,7 +101,7 @@ function captureNext(host: PngHost, click: Checked, valid: () => boolean) {
 
 function encode(canvas: HTMLCanvasElement): Promise<Blob> {
   return new Promise((resolve, reject) => {
-    const fail = () => reject(new Error('PNG 编码失败，请重试。'));
+    const fail = () => reject(new Error(t('Could not encode the PNG. Please retry.')));
     const timeout = setTimeout(fail, 15000);
     try {
       canvas.toBlob(blob => {
@@ -132,15 +132,16 @@ const busy = new WeakSet<SceneView>();
 /** One manual attempt. The caller displays any rejection; no retries or tool mutations. */
 export async function exportCoursePng(host: PngHost) {
   const { view, preview } = host;
-  if (busy.has(view)) throw new Error('PNG 正在导出，请勿重复点击。');
+  if (busy.has(view)) throw new Error(t('A PNG export is already in progress.'));
   const click = read(host);
-  if (!click.gate.allowed) throw new Error('模型尚未就绪，请重试。');
+  if (!click.gate.allowed) throw new Error(t('The model is not ready. Please retry.'));
+  const invalidation = preview.invalidation;
   const key = modelKeyOf(click.gate.state);
   const { bindingId: binding, notebookKey, workspaceId } = click.gate.state;
   let revoked = false;
   const valid = () => {
     const gate = preview.gate();
-    return !revoked && host.current() && gate.allowed && modelKeyOf(gate.state) === key &&
+    return !revoked && invalidation === preview.invalidation && host.current() && gate.allowed && modelKeyOf(gate.state) === key &&
       gate.state.workspaceId === workspaceId && gate.state.notebookKey === notebookKey &&
       gate.state.bindingId === binding && view.engine.currentBindingId === binding &&
       view.engine.sceneGeneration === click.frame.sceneGeneration &&
@@ -153,7 +154,7 @@ export async function exportCoursePng(host: PngHost) {
     const { frozen, canvas } = await captureNext(host, click, valid);
     composeAnnotations(canvas, frozen.frame.viewport, frozen.annotations);
     const blob = await encode(canvas);
-    if (!valid()) throw new Error('模型已更换或连接已中断，未下载图片，请重试。');
+    if (!valid()) throw new Error(t('The model or connection changed. No image was downloaded. Please retry.'));
     download(blob);
     return frozen;
   } finally {

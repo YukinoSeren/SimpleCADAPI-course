@@ -1,10 +1,11 @@
+import { t } from '../../i18n';
 import { annotationArrowPoints, type AnnotationSnapshot } from '../annotation-layer';
 import type { FrameViewport } from '../presented-frame';
 
 function scale(viewport: FrameViewport): [number, number] {
   const { widthCss, heightCss, drawingBuffer: [width, height] } = viewport;
   if (![widthCss, heightCss, width, height].every(value => Number.isFinite(value) && value > 0)) {
-    throw new Error('视口尺寸无效，请重试。');
+    throw new Error(t('Invalid viewport size. Please retry.'));
   }
   return [width / widthCss, height / heightCss];
 }
@@ -18,10 +19,10 @@ export function clientToPng(viewport: FrameViewport, client: readonly [number, n
 /** IA-04 already chose visibility, offsets and lines. Match the SVG-then-HTML paint order. */
 export function composeAnnotations(canvas: HTMLCanvasElement, viewport: FrameViewport, snapshot: AnnotationSnapshot) {
   if (canvas.width !== viewport.drawingBuffer[0] || canvas.height !== viewport.drawingBuffer[1]) {
-    throw new Error('底图尺寸与呈现帧不一致，请重试。');
+    throw new Error(t('The image size no longer matches the frame. Please retry.'));
   }
   const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('无法合成批注，请重试。');
+  if (!ctx) throw new Error(t('Could not compose annotations. Please retry.'));
   const { style, visible } = snapshot;
   ctx.save();
   try {

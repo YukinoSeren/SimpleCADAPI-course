@@ -1,5 +1,6 @@
-import type { Node } from 'three/webgpu';
-import { RenderTarget, Vector2, type Object3D } from 'three';
+import { t } from '../../i18n';
+import type { Node, RenderPipeline } from 'three/webgpu';
+import { RenderTarget, Vector2, type Object3D, type Vector4 } from 'three';
 
 import type { PresentedFrame } from '../presented-frame';
 import type { BRepRenderer } from '../renderer';
@@ -29,34 +30,23 @@ function checkSource(engine: BRepRenderer, frame: PresentedFrame): void {
     rect.left !== originCss[0] || rect.top !== originCss[1] || rect.width !== widthCss || rect.height !== heightCss ||
     renderer.getPixelRatio() !== pixelRatio || buffer.x !== width || buffer.y !== height ||
     domElement.width !== width || domElement.height !== height
-  ) throw new Error('视口已变化，请重新导出');
+  ) throw new Error(t('The viewport changed. Export again.'));
 }
 
 const helpers = new Set(['scene-layer:section-handle', 'scene-layer:workplanes', 'scene-layer:connectors', 'entity-overlay']);
 
-function drawBase(engine: BRepRenderer, target: RenderTarget): void {
-  // Experiment only. Move this access behind a registered BRepRenderer method before integration.
-  // Calling engine.render(target) or snapshotPng() would step controls and before-render hooks again.
-  const pipeline = engine['pipeline'];
-  const corner = engine['gizmoRect'].value;
-  if (!pipeline) throw new Error('渲染器尚未就绪，请稍后重试');
+type Output = {
+  readonly pipeline: Pick<RenderPipeline, 'render'>;
+  readonly corner: Vector4;
+  readonly scenePass: Pick<Node, 'updateBeforeType'>;
+};
 
+function drawBase(engine: BRepRenderer, target: RenderTarget, output: Output): void {
+  // Reuse this presentation's camera without running controls, pose callbacks or another animation step.
+  const { scenePass, corner, pipeline } = output;
   const { renderer, threeScene, camera } = engine;
-  // PassNode caches one scene texture per animation frame. Without a per-render colour
-  // pass, changing visibility after presentation still exports the previous handle pixels.
-  const passes = new Set<Node>();
-  const visited = new Set<Node>();
-  function findScenePass(node: Node) {
-    if (visited.has(node)) return;
-    visited.add(node);
-    if ('isPassNode' in node && node.isPassNode) {
-      if ('scene' in node && node.scene === threeScene && node.updateBeforeType === 'frame') passes.add(node);
-      return;
-    }
-    for (const child of node.getChildren()) findScenePass(child);
-  }
-  findScenePass(pipeline.outputNode);
-  if (!passes.size) throw new Error('无法确认场景重绘，请重试。');
+  // Three caches the colour pass per animation frame. Refresh it for this draw so hidden helpers disappear.
+  const previousFrequency = scenePass.updateBeforeType;
   const previousTarget = renderer.getRenderTarget();
   const face = renderer.getActiveCubeFace();
   const level = renderer.getActiveMipmapLevel();
@@ -83,12 +73,16 @@ function drawBase(engine: BRepRenderer, target: RenderTarget): void {
     });
     for (const object of hidden) object.visible = false;
     corner.set(2, 2, 3, 3); // outside screen UV, with nonzero area
-    for (const pass of passes) pass.updateBeforeType = 'render';
+    scenePass.updateBeforeType = 'render';
     renderer.setRenderTarget(target);
-    pipeline.render();
-    if (renderer.getRenderTarget() !== target) throw new Error('无法核对捕获来源，请重试');
+    try {
+      pipeline.render();
+    } catch (cause) {
+      throw new Error(t('Could not render the image. Wait for the viewport to recover and retry.'), { cause });
+    }
+    if (renderer.getRenderTarget() !== target) throw new Error(t('Could not verify the render target. Please retry.'));
   } finally {
-    for (const pass of passes) pass.updateBeforeType = 'frame';
+    scenePass.updateBeforeType = previousFrequency;
     for (const object of hidden) object.visible = true;
     corner.copy(previousCorner);
     camera.layers.mask = mask;
@@ -100,13 +94,22 @@ function drawBase(engine: BRepRenderer, target: RenderTarget): void {
   }
 }
 
-async function readPixels(engine: BRepRenderer, target: RenderTarget) {
+async function readPixels(engine: BRepRenderer, target: RenderTarget, backend: PresentedFrame['backend']) {
+  async function transfer() {
+    try {
+      const pixels = await engine.renderer.readRenderTargetPixelsAsync(target, 0, 0, target.width, target.height);
+      if (!(pixels instanceof Uint8Array)) throw new TypeError('Expected RGBA8 pixels');
+      return snapshotPixels(pixels, target.width, target.height, backend);
+    } catch (cause) {
+      throw new Error(t('Could not read viewport pixels. Please retry.'), { cause });
+    }
+  }
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
-      engine.renderer.readRenderTargetPixelsAsync(target, 0, 0, target.width, target.height),
+      transfer(),
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error('读取视口超时，请重试。')), 10000);
+        timer = setTimeout(() => reject(new Error(t('Viewport readback timed out. Please retry.'))), 10000);
       }),
     ]);
   } finally {
@@ -117,23 +120,22 @@ async function readPixels(engine: BRepRenderer, target: RenderTarget) {
 /** Call synchronously at the end of onFramePresented after the layer records have been checked.
  * Each capture owns its texture. Subsequent animation cannot overwrite its pixels during readback. */
 export async function captureBase(
-  engine: BRepRenderer, frame: PresentedFrame,
+  engine: BRepRenderer, frame: PresentedFrame, output: Output | null,
 ): Promise<{ source: PresentedFrame; canvas: HTMLCanvasElement }> {
+  if (!output) throw new Error(t('The renderer is not ready. Please retry.'));
   checkSource(engine, frame);
   const [width, height] = frame.viewport.drawingBuffer;
   const target = new RenderTarget(width, height, { depthBuffer: false });
   try {
-    drawBase(engine, target);
+    drawBase(engine, target, output);
     checkSource(engine, frame);
-    if (target.width !== width || target.height !== height) throw new Error('捕获尺寸已变化，请重试');
-    const pixels = await readPixels(engine, target);
-    if (!(pixels instanceof Uint8Array)) throw new Error('无法读取视口像素，请重试');
-    const rgba = snapshotPixels(pixels, width, height, frame.backend);
+    if (target.width !== width || target.height !== height) throw new Error(t('Capture size changed. Please retry.'));
+    const rgba = await readPixels(engine, target, frame.backend);
     // Shadows and grid lines can be translucent. A missing row cannot be a valid background.
     for (let y = 0; y < height; y++) {
       let x = 0;
       while (x < width && !rgba[(y * width + x) * 4 + 3]) x++;
-      if (x === width) throw new Error('未读取到完整视口画面，请重试。');
+      if (x === width) throw new Error(t('The viewport image was incomplete. Please retry.'));
     }
     // Like the editor's alpha:false display, show the final RGB without a second composite
     // against an arbitrary image viewer's background.
@@ -142,7 +144,7 @@ export async function captureBase(
     canvas.width = width;
     canvas.height = height;
     const context = canvas.getContext('2d');
-    if (!context) throw new Error('无法创建合成画布，请重试');
+    if (!context) throw new Error(t('Could not create a canvas. Please retry.'));
     context.putImageData(new ImageData(rgba, width, height), 0, 0);
     return { source: frame, canvas };
   } finally {

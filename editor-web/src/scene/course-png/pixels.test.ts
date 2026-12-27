@@ -1,3 +1,4 @@
+import i18n from '../../i18n';
 import { Group, PerspectiveCamera, RenderTarget, Scene, Vector3, Vector4 } from 'three';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -72,9 +73,8 @@ function setup(backend: PresentedFrame['backend'] = 'WebGL2') {
     getMRT: () => null, setMRT: vi.fn(),
     readRenderTargetPixelsAsync: vi.fn(async () => bytes),
   };
-  const scenePass = { isPassNode: true, scene: threeScene, updateBeforeType: 'frame' };
+  const scenePass = { updateBeforeType: 'frame' as const };
   const pipeline = {
-    outputNode: { getChildren: () => [scenePass] },
     render: vi.fn(() => {
       expect(scenePass.updateBeforeType).toBe('render');
       expect(current).not.toBe(previous);
@@ -86,11 +86,11 @@ function setup(backend: PresentedFrame['backend'] = 'WebGL2') {
   };
   const engine = {
     backend, viewportGeneration: 7, sceneGeneration: 3, poseRevision: 6, currentBindingId: 'current',
-    camera, controls, modelRoot, threeScene, renderer, pipeline, gizmoRect: { value: corner },
+    camera, controls, modelRoot, threeScene, renderer,
     presentedFrame: frame,
     domElement: { getBoundingClientRect: () => rect, width: 2, height: 2 },
   };
-  const capture = () => captureBase(engine as unknown as BRepRenderer, frame);
+  const capture = () => captureBase(engine as unknown as BRepRenderer, frame, { pipeline, scenePass, corner });
   const restored = () => {
     expect(scenePass.updateBeforeType).toBe('frame');
     expect(current).toBe(previous);
@@ -104,6 +104,8 @@ function setup(backend: PresentedFrame['backend'] = 'WebGL2') {
   };
   return { engine, frame, capture, restored, renderer, pipeline, rect, handles, bytes, canvas, putImageData };
 }
+
+void i18n.changeLanguage('zh-CN');
 
 describe('course PNG offscreen submission', () => {
   it.each(['WebGPU', 'WebGL2'] as const)('owns one %s texture and restores the viewport before awaiting', async (backend) => {
@@ -137,6 +139,12 @@ describe('course PNG offscreen submission', () => {
     expect(renderer.readRenderTargetPixelsAsync).not.toHaveBeenCalled();
   });
 
+  it('discards a renderer without a live pipeline before requesting a readback', async () => {
+    const rig = setup();
+    await expect(captureBase(rig.engine as unknown as BRepRenderer, rig.frame, null)).rejects.toThrow(/尚未就绪/);
+    expect(rig.renderer.readRenderTargetPixelsAsync).not.toHaveBeenCalled();
+  });
+
   it('rejects a frame replacement during submission and never reads the target', async () => {
     const rig = setup();
     rig.pipeline.render.mockImplementationOnce(() => {
@@ -157,10 +165,25 @@ describe('course PNG offscreen submission', () => {
       rig.renderer.xr.enabled = false;
       throw new Error('failed pass');
     });
-    await expect(rig.capture()).rejects.toThrow('failed pass');
+    await expect(rig.capture()).rejects.toMatchObject({ message: expect.stringMatching(/无法渲染/), cause: expect.any(Error) });
     rig.restored();
     expect(rig.handles.visible).toBe(false);
     expect(dispose).toHaveBeenCalledOnce();
+  });
+
+  it('reports GPU transfer failures in the active language and permits a fresh manual attempt', async () => {
+    const rig = setup('WebGPU');
+    const cause = new TypeError('device texture unavailable');
+    rig.renderer.readRenderTargetPixelsAsync.mockRejectedValueOnce(cause);
+    await expect(rig.capture()).rejects.toMatchObject({ message: expect.stringMatching(/无法读取视口像素/), cause });
+    rig.restored();
+    await i18n.changeLanguage('en');
+    try {
+      await expect(captureBase(rig.engine as unknown as BRepRenderer, rig.frame, null)).rejects.toThrow(/renderer is not ready/);
+      await expect(rig.capture()).resolves.toMatchObject({ source: rig.frame });
+    } finally {
+      await i18n.changeLanguage('zh-CN');
+    }
   });
 
   it('releases the private texture when a GPU transfer never settles', async () => {

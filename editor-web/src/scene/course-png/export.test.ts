@@ -1,3 +1,4 @@
+import i18n from '../../i18n';
 import { Color, Group, Matrix4, Scene } from 'three';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -8,11 +9,11 @@ import { frameIdentity, type PresentedFrame } from '../presented-frame';
 import type { SceneView } from '../scene-view';
 import { composeAnnotations } from './compose';
 import { exportCoursePng, type PngHost } from './export';
-import { captureBase } from './pixels';
+
 
 // Drive the real admission gate and preview subscriptions. Keep the GPU and browser
 // boundaries controllable so each test can deliver a callback at a precise instant.
-vi.mock('./pixels', () => ({ captureBase: vi.fn() }));
+const captureBase = vi.fn<SceneView['engine']['captureCourseBase']>();
 vi.mock('./compose', () => ({ composeAnnotations: vi.fn() }));
 
 afterEach(() => {
@@ -56,7 +57,7 @@ function setup() {
   threeScene.add(modelRoot);
   const clear = new Color('white');
   const engine = {
-    modelRoot, threeScene, ssaoOn: true, seamsShown: false, edgesVisible: true,
+    captureCourseBase: captureBase, modelRoot, threeScene, ssaoOn: true, seamsShown: false, edgesShown: true,
     nodeVisibility: new Map<string, boolean>(), nodes: [{ node_id: 'lid' }], nodeObject: () => lid,
     domElement: { width: 1600, height: 1200, getBoundingClientRect: () => rect },
     renderer: { getPixelRatio: () => 2, getClearColor: (out: Color) => out.copy(clear) },
@@ -86,7 +87,7 @@ function setup() {
   const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
   const toBlob = vi.fn((done: BlobCallback) => done(png));
   const canvas = { toBlob } as unknown as HTMLCanvasElement;
-  vi.mocked(captureBase).mockImplementation(async (_, source) => ({ source, canvas }));
+  captureBase.mockImplementation(async (source) => ({ source, canvas }));
 
   const click = () => exportCoursePng(host);
   function present(change: Partial<PresentedFrame> = {}) {
@@ -111,17 +112,19 @@ function setup() {
     click, present, released, discarded, link, create, revoke, canvas, toBlob };
 }
 
+void i18n.changeLanguage('zh-CN');
+
 describe('manual course PNG export', () => {
   it('submits once on the next draw, keeps the frozen annotations during readback and revokes the URL', async () => {
     const r = setup();
     let finish!: () => void;
-    vi.mocked(captureBase).mockImplementationOnce((_, source) =>
+    captureBase.mockImplementationOnce((source) =>
       new Promise(resolve => { finish = () => resolve({ source, canvas: r.canvas }); }));
     const attempt = r.click();
     expect(r.engine.requestFrame).toHaveBeenCalledOnce();
     expect(captureBase).not.toHaveBeenCalled();
     const source = r.present();
-    expect(captureBase).toHaveBeenCalledWith(r.engine, source);
+    expect(captureBase).toHaveBeenCalledWith(source);
     r.released();
     r.tools.snapshot = { ...EMPTY_ANNOTATION_SNAPSHOT, frame: frameIdentity(source) };
     r.present({ camera: { ...source.camera, fovDeg: 55 } });
@@ -174,7 +177,7 @@ describe('manual course PNG export', () => {
       case 'theme': r.clear.set('black'); break;
       case 'ssao': r.engine.ssaoOn = false; break;
       case 'seams': r.engine.seamsShown = true; break;
-      case 'edges': r.engine.edgesVisible = false; break;
+      case 'edges': r.engine.edgesShown = false; break;
       case 'visibility': r.engine.nodeVisibility.set('lid', false); break;
       case 'geometry': for (const changed of r.geometry) changed(); break;
       case 'duplicate frame': Object.assign(next, { frameId: r.first.frameId }); break;
@@ -247,8 +250,8 @@ describe('manual course PNG export', () => {
       let late!: BlobCallback;
       switch (failure) {
         case 'request': r.engine.requestFrame.mockImplementationOnce(() => { throw Error('request'); }); break;
-        case 'source': vi.mocked(captureBase).mockResolvedValueOnce({ source: r.first, canvas: r.canvas }); break;
-        case 'read': vi.mocked(captureBase).mockRejectedValueOnce(Error('read')); break;
+        case 'source': captureBase.mockResolvedValueOnce({ source: r.first, canvas: r.canvas }); break;
+        case 'read': captureBase.mockRejectedValueOnce(Error('read')); break;
         case 'compose': vi.mocked(composeAnnotations).mockImplementationOnce(() => { throw Error('compose'); }); break;
         case 'throw': r.toBlob.mockImplementationOnce(() => { throw Error('encode'); }); break;
         case 'null': r.toBlob.mockImplementationOnce(done => done(null)); break;

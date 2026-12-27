@@ -35,6 +35,7 @@ import { fitDistance } from '../camera-fit';
 import { installProjectionSwitch, isOrthographic } from '../camera-projection';
 import { GroundGrid } from '../ground-grid';
 import type { Entity, EntitySidecar, FaceGroup, SceneManifest, SceneNode, Vec3 } from '../scene2';
+import { captureBase } from '../course-png/pixels';
 import { snapshotPixels } from './snapshot-pixels';
 import { DisplayMatrices, type DisplayMatrixUpdate } from './display-matrices';
 import {
@@ -219,6 +220,7 @@ export class BRepRenderer implements InspectionDisplayMatrices {
   private entityCache = new Map<string, EntitySidecar>();
   private nodeObjects = new Map<string, THREE.Group>();
   private pipeline: RenderPipeline | null = null;
+  private scenePass: ReturnType<typeof pass> | null = null;
   private aoNode: ReturnType<typeof ao> | null = null;
   private plainOutput: ReturnType<typeof vec4> | null = null;
   private occludedOutput: ReturnType<typeof vec4> | null = null;
@@ -430,6 +432,7 @@ export class BRepRenderer implements InspectionDisplayMatrices {
     this.renderer.setOpaqueSort((a, b) => afterFaces(a) - afterFaces(b) || painterOrder(a, b, false));
     this.renderer.setTransparentSort((a, b) => afterFaces(a) - afterFaces(b) || painterOrder(a, b, true));
     const scenePass = pass(this.threeScene, this.camera, { samples: 4 });
+    this.scenePass = scenePass;
     scenePass.setMRT(mrt({ output, aoMask: float(0) }));
     const color = scenePass.getTextureNode('output');
     const mask = scenePass.getTextureNode('aoMask').x;
@@ -1588,6 +1591,10 @@ private buildPreviewPart(part: PreviewPart): BuiltPart {
     });
   }
 
+  get edgesShown(): boolean {
+    return this.edgesVisible;
+  }
+
   get seamsShown(): boolean {
     return this.seamsVisible;
   }
@@ -1739,6 +1746,14 @@ private buildPreviewPart(part: PreviewPart): BuiltPart {
     };
   }
 
+  /** Submit a clean image during the presentation callback. Never advance the camera or publish a new frame. */
+  captureCourseBase(frame: PresentedFrame) {
+    const output = !this.disposed && this.pipeline && this.scenePass
+      ? { pipeline: this.pipeline, scenePass: this.scenePass, corner: this.gizmoRect.value }
+      : null;
+    return captureBase(this, frame, output);
+  }
+
   async snapshotPng(): Promise<string | null> {
     const generation = this.sceneGeneration;
     let target: THREE.RenderTarget | undefined;
@@ -1808,6 +1823,7 @@ private buildPreviewPart(part: PreviewPart): BuiltPart {
     });
     this.controls.dispose();
     this.pipeline?.dispose();
+    this.scenePass = null;
     this.aoNode?.dispose();
     this.gizmoTarget.dispose();
     this.renderer.dispose();
