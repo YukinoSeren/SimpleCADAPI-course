@@ -1,3 +1,4 @@
+import type { Node } from 'three/webgpu';
 import { RenderTarget, Vector2, type Object3D } from 'three';
 
 import type { PresentedFrame } from '../presented-frame';
@@ -39,6 +40,21 @@ function drawBase(engine: BRepRenderer, target: RenderTarget): void {
   if (!pipeline) throw new Error('渲染器尚未就绪，请稍后重试');
 
   const { renderer, threeScene, camera } = engine;
+  // PassNode caches one scene texture per animation frame. Without a per-render colour
+  // pass, changing visibility after presentation still exports the previous handle pixels.
+  const passes = new Set<Node>();
+  const visited = new Set<Node>();
+  function findScenePass(node: Node) {
+    if (visited.has(node)) return;
+    visited.add(node);
+    if ('isPassNode' in node && node.isPassNode) {
+      if ('scene' in node && node.scene === threeScene && node.updateBeforeType === 'frame') passes.add(node);
+      return;
+    }
+    for (const child of node.getChildren()) findScenePass(child);
+  }
+  findScenePass(pipeline.outputNode);
+  if (!passes.size) throw new Error('无法确认场景重绘，请重试。');
   const previousTarget = renderer.getRenderTarget();
   const face = renderer.getActiveCubeFace();
   const level = renderer.getActiveMipmapLevel();
@@ -66,10 +82,12 @@ function drawBase(engine: BRepRenderer, target: RenderTarget): void {
     });
     for (const object of hidden) object.visible = false;
     corner.set(2, 2, 3, 3); // outside screen UV, with nonzero area
+    for (const pass of passes) pass.updateBeforeType = 'render';
     renderer.setRenderTarget(target);
     pipeline.render();
     if (renderer.getRenderTarget() !== target) throw new Error('无法核对捕获来源，请重试');
   } finally {
+    for (const pass of passes) pass.updateBeforeType = 'frame';
     for (const object of hidden) object.visible = true;
     corner.copy(previousCorner);
     camera.layers.mask = mask;
@@ -78,6 +96,20 @@ function drawBase(engine: BRepRenderer, target: RenderTarget): void {
     Object.assign(renderer, rendererState);
     renderer.setMRT(mrt);
     renderer.setRenderTarget(previousTarget, face, level);
+  }
+}
+
+async function readPixels(engine: BRepRenderer, target: RenderTarget) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      engine.renderer.readRenderTargetPixelsAsync(target, 0, 0, target.width, target.height),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('读取视口超时，请重试。')), 10000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -93,11 +125,18 @@ export async function captureBase(
     drawBase(engine, target);
     checkSource(engine, frame);
     if (target.width !== width || target.height !== height) throw new Error('捕获尺寸已变化，请重试');
-    const pixels = await engine.renderer.readRenderTargetPixelsAsync(target, 0, 0, width, height);
+    const pixels = await readPixels(engine, target);
     if (!(pixels instanceof Uint8Array)) throw new Error('无法读取视口像素，请重试');
     const rgba = snapshotPixels(pixels, width, height, frame.backend);
-    // The viewport clears opaque. Even a fully clipped model must have a background.
-    if (!rgba.some((value, i) => i % 4 === 3 && value > 0)) throw new Error('未读取到视口画面，请重试');
+    // Shadows and grid lines can be translucent. A missing row cannot be a valid background.
+    for (let y = 0; y < height; y++) {
+      let x = 0;
+      while (x < width && !rgba[(y * width + x) * 4 + 3]) x++;
+      if (x === width) throw new Error('未读取到完整视口画面，请重试。');
+    }
+    // Like the editor's alpha:false display, show the final RGB without a second composite
+    // against an arbitrary image viewer's background.
+    for (let i = 3; i < rgba.length; i += 4) rgba[i] = 255;
     const canvas = document.createElement('canvas');
     canvas.width = width;
     canvas.height = height;
