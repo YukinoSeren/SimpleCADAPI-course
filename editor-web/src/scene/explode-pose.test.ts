@@ -7,6 +7,7 @@ import {
   inspectionPose,
   localCadNormalToWorld,
   localCadPointToAssembled,
+  localCadPointToAssembledWorld,
   localCadPointToWorld,
   localCadToWorldMatrix,
   offsetToGltf,
@@ -96,6 +97,14 @@ describe("two poses under a rotated model root and a rotated parent", () => {
 
   it("H = R D F maps local CAD mm to world metres", () => {
     near(new THREE.Vector3(...LOCAL_POINT).applyMatrix4(localCadToWorldMatrix(pose)), [0.012, 0.027, 0.041], 12);
+  });
+
+  it("the assembled world position ignores the explode offset (import pre-check uses the post-reset state)", () => {
+    const assembledPose = inspectionPose(ROTATED_PARENT, [0, 0, 0], modelRootWorld());
+    const expected = localCadPointToWorld(assembledPose, LOCAL_POINT);
+    near(localCadPointToAssembledWorld(pose, LOCAL_POINT), [expected.x, expected.y, expected.z], 12);
+    // It differs from the currently displayed (exploded) position, so an import pre-check must not use that.
+    expect(localCadPointToWorld(pose, LOCAL_POINT).distanceTo(expected)).toBeGreaterThan(0.001);
   });
 });
 

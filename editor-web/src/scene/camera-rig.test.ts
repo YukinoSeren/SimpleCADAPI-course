@@ -104,3 +104,35 @@ it.each(['animateTo', 'turnTo'] as const)('restoring FOV settles %s without a la
     vi.unstubAllGlobals();
   }
 });
+
+it.each(['animateTo', 'turnTo'] as const)('snapshots and resumes a %s move after cancellation for rollback', (method) => {
+  const { rig } = createRig(false);
+  const frames = new Map<number, FrameRequestCallback>();
+  let nextFrame = 0;
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+    frames.set(++nextFrame, callback);
+    return nextFrame;
+  });
+  vi.stubGlobal('cancelAnimationFrame', (frame: number) => { frames.delete(frame); });
+  try {
+    const start = rig.pose;
+    const running = method === 'animateTo'
+      ? rig.animateTo({ ...start, position: new THREE.Vector3(1, 2, 7) }, 1000)
+      : rig.turnTo(new THREE.Vector3(1, 0, 0), start.up, 1000);
+    const snapshot = rig.snapshotAnimation();
+    expect(snapshot?.kind).toBe(method === 'animateTo' ? 'pose' : 'turn');
+    expect(snapshot?.remainingMs).toBeGreaterThan(0);
+
+    rig.cancelAnimation();
+    void running;
+    expect(rig.snapshotAnimation()).toBeNull();
+    expect(frames.size).toBe(0);
+
+    rig.resumeAnimation(snapshot!);
+    expect(frames.size).toBe(1);
+    expect(rig.snapshotAnimation()?.kind).toBe(snapshot?.kind);
+  } finally {
+    rig.cancelAnimation();
+    vi.unstubAllGlobals();
+  }
+});

@@ -35,7 +35,7 @@ import urllib.error
 import urllib.request
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from pathlib import Path
-from typing import Any, Callable, Mapping, NamedTuple
+from typing import Any, Callable, Iterable, Mapping, NamedTuple
 
 import websockets
 
@@ -527,7 +527,7 @@ class MarimoKernel:
         Python checks by size and whole-second mtime only) are dropped and
         every cell, the setup cell included, runs against the new files.
         """
-        self.execute(
+        cleared = self.execute(
             "import importlib, os, sys\n"
             f"__names = {names!r}\n"
             "for __n in [m for m in sys.modules if m in __names or any(m.startswith(x + '.') for x in __names)]:\n"
@@ -539,6 +539,8 @@ class MarimoKernel:
             "            pass\n"
             "importlib.invalidate_caches()\n"
         )
+        if cleared.get("success") is not True:
+            return cleared
         return self.execute(
             _driver("    for __c in ctx.cells:\n        ctx.run_cell(__c.id)\n    ctx.run_cell('setup')"),
         )
@@ -622,11 +624,12 @@ class MarimoKernel:
             self.wait_idle()
 
     @staticmethod
-    def _preview_code(url: str, step: str) -> str:
+    def _preview_code(url: str, step: str, param_names: Iterable[str] = ()) -> str:
+        names = [str(name) for name in param_names]
         return (
             "from simplecadapi.runtime.live import publish_preview as _preview\n"
             "try:\n"
-            f"    _p = _preview({url!r}, step={step!r})\n"
+            f"    _p = _preview({url!r}, step={step!r}, param_names={names!r})\n"
             "    print('SCA-PREVIEWED', _p['nodes'], _p['parts'], _p['bytes'], _p.get('compile_ms', 0), _p.get('encode_ms', 0), _p.get('post_ms', 0))\n"
             # a cell failed: the model is the one before it (what failed, what is shown)
             "    if _p.get('partial') is not None:\n"
@@ -717,7 +720,7 @@ class MarimoKernel:
                 return {"ok": False, "error": line[len("SCA-PREVIEW-ERROR "):]}
         return {"ok": False, "error": (result.get("log") or "preview failed").strip()[-300:]}
 
-    def publish_preview(self, url: str, step: str = "") -> dict:
+    def publish_preview(self, url: str, step: str = "", param_names: Iterable[str] = ()) -> dict:
         """Have the kernel preview its product and POST the bytes to *url*.
 
         Returns ``{"ok": True, ...}`` or ``{"ok": False, "error"}``; a notebook that
@@ -726,7 +729,7 @@ class MarimoKernel:
         # Every call into the kernel costs a fixed ~60 ms (marimo queues a scratch cell and waits for it), and a
         # settle needs the cells as well: the snippet that lists them rides along, and :meth:`list_cells` hands out
         # what it read (see ``_fresh_cells``).
-        result = self._submit_execution(_CELLS_CODE + self._preview_code(url, step), capture_cells=True).result()
+        result = self._submit_execution(_CELLS_CODE + self._preview_code(url, step, param_names), capture_cells=True).result()
         return self._preview_result(result)
 
     # -- queries (each a KernelQuery: what a route submits; the method of the same name waits for it) -------------
