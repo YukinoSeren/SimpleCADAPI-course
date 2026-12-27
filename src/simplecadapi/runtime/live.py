@@ -19,9 +19,11 @@ body that feature was applied to, not the last model that built.
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -30,7 +32,7 @@ from typing import Any
 
 from ..artifacts.assembly_io import attached_definition
 from ..product.packages import build_product_package, encode_product_package
-from .._cpp import Face, Shell
+from .._cpp import Face, Shell, Var
 from ..scene.preview import (
     BindingError,
     BoundEntity,
@@ -374,7 +376,109 @@ def _server_words(error: urllib.error.HTTPError) -> str:
     return f"HTTP {error.code}: {said}" if said else str(error)
 
 
-def publish_preview(url: str, *, step: str = "", timeout: float = 60.0) -> dict[str, Any]:
+def _plain_parameter(value: Any) -> Any:
+    """A parameter's effective value as plain data (a ``scad.var`` reports its default, as in E-02b)."""
+    if isinstance(value, Var):
+        return float(value.default)
+    return value
+
+
+def _effective_parameters(param_names: Iterable[str]) -> dict[str, float | int | bool] | None:
+    """The values the running cells actually hold for *param_names*, or None when that cannot be proven.
+
+    Read from the live kernel's globals, not from the saved-params file: a parameter change after the model cells ran
+    must not replace the inputs that built the displayed model.
+    """
+    names = list(dict.fromkeys(str(name) for name in param_names))
+    if not names:
+        return {}
+    try:
+        scope = live_scope()
+    except LiveUnavailableError:
+        return None
+    values: dict[str, float | int | bool] = {}
+    for name in names:
+        if name not in scope.values:
+            return None
+        value = _plain_parameter(scope.values[name])
+        if isinstance(value, bool):
+            values[name] = value
+        elif isinstance(value, (int, float)) and not isinstance(value, complex):
+            if isinstance(value, float) and not math.isfinite(value):
+                return None
+            values[name] = value
+        else:
+            return None
+    return values
+
+
+def _scene_model_digest(scene: PreviewScene) -> dict[str, Any] | None:
+    """E-02b's model digest for the scene the kernel is publishing, or None when it cannot be formed.
+
+    The occurrence paths are decoded from the percent-encoded occurrence keys, so names such as ``1id:1`` or names
+    containing ``/`` compare with the raw component ids a fresh E-02b run records.
+    """
+    from ..artifacts.geometry_interface import geometry_interface_fingerprint
+
+    occurrences: list[dict[str, Any]] = []
+    definitions: dict[str, str] = {}
+    root: str | None = None
+    try:
+        for node in scene.nodes:
+            key = node.occurrence_key
+            if node.kind == "assembly-occurrence":
+                if not key:
+                    return None
+                parts = key.split("/")
+                if len(parts) < 2 or parts[0] != "occ":
+                    return None
+                node_root = urllib.parse.unquote(parts[1])
+                path = [urllib.parse.unquote(segment) for segment in parts[2:]]
+                if not path:
+                    return None
+            elif node.kind == "part-root":
+                if not key:
+                    return None
+                parts = key.split("/")
+                if len(parts) != 2 or parts[0] != "part":
+                    return None
+                node_root = urllib.parse.unquote(parts[1])
+                path = []
+            else:
+                continue  # loose surfaces/open bodies are not product occurrences in E-02b's digest
+            if root is None:
+                root = node_root
+            elif root != node_root:
+                return None
+            solid = scene.solids.get(node.part_key)
+            if solid is None:
+                return None
+            definition = node.definition_id
+            fingerprint = geometry_interface_fingerprint(solid, tolerance_profile="simplecad-default")
+            known = definitions.setdefault(definition, fingerprint)
+            if known != fingerprint:
+                return None
+            placement = node.placement
+            occurrences.append(
+                {
+                    "path": path,
+                    "definition": definition,
+                    "placement": {
+                        "origin": [float(v) for v in placement.origin],
+                        "x_axis": [float(v) for v in placement.x_axis],
+                        "y_axis": [float(v) for v in placement.y_axis],
+                        "z_axis": [float(v) for v in placement.z_axis],
+                    },
+                }
+            )
+    except Exception:  # noqa: BLE001 - a digest that cannot be formed is reported as missing, never guessed
+        return None
+    if root is None or not occurrences:
+        return None
+    return {"root": root, "occurrences": occurrences, "definitions": dict(sorted(definitions.items()))}
+
+
+def publish_preview(url: str, *, step: str = "", timeout: float = 60.0, param_names: Iterable[str] = ()) -> dict[str, Any]:
     """:func:`live_preview`, then POST it to *url*; returns a short summary.
 
     When a cell failed the preview is of the model before it (see :func:`preview_product`): the post says so (its
@@ -412,6 +516,13 @@ def publish_preview(url: str, *, step: str = "", timeout: float = 60.0) -> dict[
     }
     binding = _bind_accepted(scene, reply)
     if binding is not None:
+        if binding.get("ok") is True:
+            # The binding report carries the same-run evidence IA-05's revision gate checks: the live model digest
+            # (geometry + placements) and the effective parameter values that actually built it.
+            digest = _scene_model_digest(scene)
+            if digest is not None:
+                binding["model_digest"] = digest
+            binding["effective_params"] = _effective_parameters(param_names)
         summary["binding"] = binding
     return summary
 

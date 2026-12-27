@@ -223,6 +223,9 @@ class ServerCase(unittest.TestCase):
         generation = state.reserve_switch()
         self.assertTrue(state._begin_switch(target, generation))
         self.adopt()
+        # ``start_kernel`` freezes the source manifest and saved params before the kernel runs its cells; the fake
+        # kernel lifecycle skips that, so capture it here for the revision transport.
+        state.capture_run_inputs()
 
     def adopt(self) -> None:
         state = self.state

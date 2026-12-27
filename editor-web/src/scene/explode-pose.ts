@@ -102,6 +102,15 @@ export function localCadPointToAssembled(pose: InspectionPose, pointMm: Vec3Mm):
     .applyMatrix4(GLTF_TO_CAD);
 }
 
+/** A part-local CAD point (mm) where the assembly puts it (no explode offset), in Three world metres:
+ * root × assembled × CAD_TO_GLTF.  Used to pre-check an import against the post-reset assembled state. */
+export function localCadPointToAssembledWorld(pose: InspectionPose, pointMm: Vec3Mm): THREE.Vector3 {
+  return new THREE.Vector3(pointMm[0], pointMm[1], pointMm[2])
+    .applyMatrix4(CAD_TO_GLTF)
+    .applyMatrix4(pose.assembled)
+    .applyMatrix4(pose.root);
+}
+
 /** A part-local CAD normal in Three world: the inverse transpose of H's linear part, normalised.  null if singular. */
 export function localCadNormalToWorld(pose: InspectionPose, normal: Vec3Mm): THREE.Vector3 | null {
   const h = localCadToWorldMatrix(pose);

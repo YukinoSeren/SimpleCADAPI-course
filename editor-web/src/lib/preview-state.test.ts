@@ -255,3 +255,31 @@ describe("the server instance of the current connection", () => {
     expect(store.receive(wire("bound"))).toBe("foreign");
   });
 });
+
+describe("in-flight invalidation token", () => {
+  it("changes when the stream closes and reopens with the same binding replayed", () => {
+    const store = connected(SERVER_A);
+    store.receive(wire("bound"));
+    store.viewportApplied(store.state);
+    const before = store.invalidation;
+    expect(store.gate().allowed).toBe(true);
+
+    store.setConnected(false);
+    store.setConnected(true);
+    store.acceptInstance(SERVER_A);
+    store.receive(wire("bound"));
+    store.viewportApplied(store.state);
+
+    expect(store.gate().allowed).toBe(true);
+    expect(store.invalidation).toBeGreaterThan(before);
+  });
+
+  it("does not change for an unrelated plan-only state of the same binding", () => {
+    const store = connected(SERVER_A);
+    store.receive(wire("bound"));
+    store.viewportApplied(store.state);
+    const before = store.invalidation;
+    store.receive(wire("bound", { transport_seq: BOUND_SEQ + 1 }));
+    expect(store.invalidation).toBe(before);
+  });
+});

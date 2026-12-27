@@ -11,7 +11,7 @@ import { pointSprites } from './point-sprites';
 import { bindClickSelection } from './components/click-selection';
 import { disposeObject } from './cad-three';
 import { CameraRig } from './camera-rig';
-import { rayThrough } from './camera-projection';
+import { PROJECTION_CHANGED_EVENT, rayThrough } from './camera-projection';
 import { emptyMeasurementSelection, measurementCandidates, type MeasurementCandidate } from '../lib/measure-selection';
 import type { InspectionEntityKind, InspectionHit, InspectionPickReceiver, InspectionSectionVisibility } from '../lib/inspection-contracts';
 import { BRepRenderer, OVERLAY_LAYER, type CameraState, type LiveGeometryPayload, type SectionClipInput, type SectionClipState } from './renderer';
@@ -930,6 +930,9 @@ export class SceneView implements InspectionSectionVisibility {
   /** Restore the saved projection (a record without one restores as perspective), framing and field of view within the current viewport. */
   setCameraState({ position, target, up, fov_deg, projection }: CameraState): void {
     this.engine.preferProjection(projection === 'orthographic', true);
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      window.dispatchEvent(new Event(PROJECTION_CHANGED_EVENT));
+    }
     this.rig.set({
       position: new THREE.Vector3(...position),
       target: new THREE.Vector3(...target),

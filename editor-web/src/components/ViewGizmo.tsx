@@ -4,6 +4,7 @@ import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp } from "lucide-react"
 import { t } from "@/i18n";
 import { cn } from "@/lib/utils";
 import { GIZMO_MARGIN, GIZMO_SIDE, type GizmoHandle } from "@/scene/renderer/brep-renderer";
+import { PROJECTION_CHANGED_EVENT } from "@/scene/camera-projection";
 import type { SceneView } from "@/scene/scene-view";
 
 const PROJECTION_KEY = "sca.view.orthographic";
@@ -34,6 +35,14 @@ export function ViewGizmo({ view, sketching }: { view: SceneView; sketching: boo
       // storage blocked: the choice lasts until the page reloads
     }
   }, [view, orthographic]);
+
+  // A restored inspection record applies its own projection through SceneView.setCameraState; keep the indicator in
+  // step (and let its effect remember the restored projection for the next page load).
+  useEffect(() => {
+    const sync = () => setOrthographic(view.engine.orthographicPreferred);
+    window.addEventListener(PROJECTION_CHANGED_EVENT, sync);
+    return () => window.removeEventListener(PROJECTION_CHANGED_EVENT, sync);
+  }, [view]);
 
   const handleAt = (event: React.MouseEvent<HTMLDivElement>) => {
     const box = event.currentTarget.getBoundingClientRect();

@@ -10,6 +10,7 @@
  * file can be reported without guessing which field was wrong. */
 
 import type { PreviewNode } from './preview';
+import { cameraProjectionUsable } from './annotation-anchor';
 
 export const INSPECTION_RECORD_SCHEMA = 'sca-inspection-record-1';
 
@@ -276,6 +277,27 @@ function validateCamera(value: unknown, issues: Issues): InspectionRecordCamera 
     const distanceSquared = dx * dx + dy * dy + dz * dz;
     if (!(Number.isFinite(distanceSquared) && distanceSquared > 0)) {
       add(issues, 'invalid-value', 'camera.position', 'camera.position and camera.target must be a finite, non-zero distance apart');
+    } else if (up) {
+      // CameraRig.set normalizes up and calls lookAt.  Compare normalized directions: a raw cross product of parallel
+      // vectors such as [0.02, 0.05, 0.03] / [2, 5, 3] leaves a floating-point residue and must still be refused.
+      const dxn = dx / Math.sqrt(distanceSquared);
+      const dyn = dy / Math.sqrt(distanceSquared);
+      const dzn = dz / Math.sqrt(distanceSquared);
+      const upLength = Math.hypot(up[0], up[1], up[2]);
+      if (!(Number.isFinite(upLength) && upLength > 0)) {
+        add(issues, 'invalid-value', 'camera.up', 'camera.up must be a finite non-zero direction');
+      } else {
+        const ux = up[0] / upLength;
+        const uy = up[1] / upLength;
+        const uz = up[2] / upLength;
+        const cx = dyn * uz - dzn * uy;
+        const cy = dzn * ux - dxn * uz;
+        const cz = dxn * uy - dyn * ux;
+        const sine = Math.hypot(cx, cy, cz);
+        if (!(Number.isFinite(sine) && sine > 1e-6)) {
+          add(issues, 'invalid-value', 'camera.up', 'camera.up must not be collinear with the view direction');
+        }
+      }
     }
   }
   const fov = readNumber(v.fov_deg, 'camera.fov_deg', issues);
@@ -285,6 +307,15 @@ function validateCamera(value: unknown, issues: Issues): InspectionRecordCamera 
   const width = readPositiveInteger(v.width, 'camera.width', issues);
   const height = readPositiveInteger(v.height, 'camera.height', issues);
   const projection = readProjection(v.projection, 'camera.projection', issues);
+
+  if (position !== undefined && target !== undefined && up !== undefined && fov !== undefined
+    && width !== undefined && height !== undefined && fov > 0 && fov < 180
+    && (v.projection === undefined || projection !== undefined)) {
+    // Subnormal FOVs such as 1e-320 pass > 0 but make tan(fov/2) underflow and the projection matrices non-finite.
+    if (!cameraProjectionUsable({ position, target, up, fov_deg: fov, projection: projection ?? 'perspective', width, height })) {
+      add(issues, 'invalid-value', 'camera.fov_deg', 'camera projection matrix and its inverse must be finite and invertible');
+    }
+  }
 
   if (position === undefined || target === undefined || up === undefined || fov === undefined
     || width === undefined || height === undefined
