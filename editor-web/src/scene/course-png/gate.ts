@@ -43,11 +43,13 @@ function checkBinding(frame: PresentedFrame, gate: InspectionGate) {
   }
   const { state } = gate;
   const session = binding.session;
+  // E-05 also returns null before its player binds to a newly published scene.
+  const framePlanRevision = frame.explode?.planRevision ?? null;
   if (state.publishStatus !== 'complete' || state.bindingStatus !== 'ready' || state.bindingId !== binding.bindingId
     || state.serverInstanceId !== session.serverInstanceId || state.workspaceId !== session.workspaceId
     || state.notebookKey !== session.notebookKey || state.activationEpoch !== session.activationEpoch
     || state.kernelEpoch !== session.kernelEpoch || state.modelPublishId !== session.modelPublishId
-    || (frame.explode && frame.explode.planRevision !== state.planRevision)) {
+    || framePlanRevision !== state.planRevision) {
     throw new Error(t('The model binding or explode plan changed. Wait for the view to update, then retry.'));
   }
   return state;
