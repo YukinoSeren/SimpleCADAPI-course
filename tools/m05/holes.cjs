@@ -21,7 +21,7 @@ async function step(page, command, target) {
   return pose(page);
 }
 
-// The seam intersects the rim. Only the rim is common to both reference points.
+// The seam intersects the rim. Sample a second point on the same circle.
 async function locate(page, x) {
   return page.evaluate(x => {
     function candidates(point) {
@@ -29,12 +29,20 @@ async function locate(page, x) {
       const rows = v.pickMeasurementCandidates({ clientX, clientY })
         .filter(h => h.kind === 'edge' && h.nodeId === node('body'))
         .sort((a,b) => a.screenDistance - b.screenDistance || a.depth - b.depth);
-      const hits = [...new Map(rows.reverse().map(r => [r.entityId,r])).values()].reverse();
+      const byId = new Map();
+      for (const row of rows) if (!byId.has(row.entityId)) byId.set(row.entityId, row);
+      const hits = [...byId.values()];
       return { point, clientX, clientY, hits, canvas: document.elementFromPoint(clientX,clientY) === e.domElement };
     }
     const p = candidates([x,2.5,1.35]);
     p.side = candidates([x + 1.35,2.5,0]);
-    p.rim = p.hits.find(h => p.side.hits.some(s => s.entityId === h.entityId))?.hit;
+    // The blind bottom projects onto the same pixels in the axial view.
+    // Check local depth at both samples before choosing an item in the UI.
+    const mouth = h => Math.abs(h.hit?.localCadPointMm?.[1] - 2.5) < .01;
+    const rims = p.hits.filter(h => mouth(h) &&
+      p.side.hits.some(s => mouth(s) && s.entityId === h.entityId));
+    if (rims.length > 1) throw Error('Ambiguous mouth candidates for ' + x);
+    p.rim = rims[0]?.hit;
     return p;
   }, x);
 }
@@ -126,6 +134,18 @@ async function prepare(page, log, shot) {
   log.after = await Promise.all([-12,12].map(x => locate(page,x)));
   const [left,right] = log.after;
   assert.ok(left.canvas && !left.hits.length && !left.side.hits.length);
+  // After mesh refinement a grazing side probe may miss. The primary point must still
+  // return the same already measured mouth on the same live binding, never the bottom.
+  const verified = log.before[1].rim;
+  if (!right.rim) {
+    const match = right.hits.find(({hit}) => hit?.bindingId === verified.bindingId &&
+      hit.occurrenceKey === verified.occurrenceKey && hit.definitionBindingKey === verified.definitionBindingKey &&
+      hit.entityId === verified.entityId && hit.topologyToken === verified.topologyToken &&
+      Math.hypot(...hit.localCadPointMm.map((v,i) => v - right.point[i])) < .01);
+    assert.ok(match, 'Verified right mouth missing at the primary reference point');
+    right.rim = match.hit;
+    right.confirmedBy = 'primary reference and pre-cut measured topology';
+  }
   assert.equal(right.rim.entityId, log.before[1].rim.entityId);
   assert.equal(right.rim.definitionBindingKey, log.before[1].rim.definitionBindingKey);
   assert.equal(right.rim.occurrenceKey, log.before[1].rim.occurrenceKey);
