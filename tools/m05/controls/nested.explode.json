@@ -1,0 +1,24 @@
+{
+  "format": "simplecadapi.explode",
+  "version": 1,
+  "assemblyId": "nested",
+  "steps": [
+    {
+      "id": "move",
+      "label": "移动 turn/lid",
+      "moves": [
+        {
+          "path": [
+            "turn",
+            "lid"
+          ],
+          "translationMm": [
+            20,
+            0,
+            0
+          ]
+        }
+      ]
+    }
+  ]
+}
