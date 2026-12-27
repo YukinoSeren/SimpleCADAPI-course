@@ -1,4 +1,4 @@
-import { useRef, type KeyboardEvent, type Ref } from "react";
+import { useRef, useState, type KeyboardEvent, type Ref } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/input";
@@ -30,6 +30,7 @@ type Props = {
   onImportRecord?: (file: File) => void;
   recordBusy?: boolean;
   recordMessage?: RecordMessage | null;
+  onExportPng?: () => Promise<void>;
 };
 
 /** Editing keys stay with the text field; Esc cancels the edit instead of reaching a tool or section shortcut. */
@@ -41,15 +42,56 @@ function inputKeys(event: KeyboardEvent<HTMLTextAreaElement>, cancel: () => void
   }
 }
 
+function CoursePngControl({ onExportPng }: { onExportPng: () => Promise<void> }) {
+  const [message, setMessage] = useState<{ revision: number; text: string; role: "status" | "alert" } | null>(null);
+
+  function announce(text: string, role: "status" | "alert" = "status") {
+    // A repeated error is a new announcement, even when its text has not changed.
+    setMessage((previous) => ({ revision: (previous?.revision ?? 0) + 1, text, role }));
+  }
+
+  async function exportPng() {
+    announce(t("Exporting PNG…"));
+    try {
+      await onExportPng();
+      announce(t("PNG exported."));
+    } catch (error) {
+      announce(error instanceof Error && error.message.trim()
+        ? error.message
+        : t("Could not export the PNG. Please retry."), "alert");
+    }
+  }
+
+  return (
+    <div className="grid min-w-0 gap-1">
+      <Button id="export-course-png" type="button" size="sm" variant="outline" onClick={exportPng}>
+        {t("Export PNG")}
+      </Button>
+      {message && (
+        <p
+          key={message.revision}
+          data-course-png-status
+          role={message.role}
+          className={message.role === "alert"
+            ? "whitespace-pre-wrap break-words text-xs text-destructive"
+            : "whitespace-pre-wrap break-words text-xs text-muted-foreground"}
+        >
+          {message.text}
+        </p>
+      )}
+    </div>
+  );
+}
+
 /** The annotation tool's panel: the list of notes, the text input for a new draft or an edit, and the pick prompt. */
 export function AnnotationsPanel({
   annotations, active, draft, editing, hint, inputRef,
   onChangeDraft, onSubmitDraft, onCancelDraft, onChangeEdit, onSubmitEdit, onCancelEdit,
-  onEdit, onDelete, onStop, statuses, onSaveRecord, onImportRecord, recordBusy = false, recordMessage = null,
+  onEdit, onDelete, onStop, statuses, onSaveRecord, onImportRecord, recordBusy = false, recordMessage = null, onExportPng,
 }: Props) {
   const fileInput = useRef<HTMLInputElement | null>(null);
   const hasRecordControls = onSaveRecord !== undefined && onImportRecord !== undefined;
-  if (!hasRecordControls && !active && annotations.length === 0 && draft === null && editing === null && hint === null && recordMessage === null) return null;
+  if (!onExportPng && !hasRecordControls && !active && annotations.length === 0 && draft === null && editing === null && hint === null && recordMessage === null) return null;
   const prompt = t("Click a model surface to add an annotation.");
   return (
     <section aria-label={t("Annotations")} className="mt-1 grid w-64 max-w-full min-w-0 gap-2 rounded-md border bg-background p-2 text-sm shadow-sm">
@@ -94,6 +136,7 @@ export function AnnotationsPanel({
           )}
         </div>
       )}
+      {onExportPng && <CoursePngControl onExportPng={onExportPng} />}
       {active && draft === null && editing === null && hint !== prompt && (
         <p className="text-xs text-muted-foreground">{prompt}</p>
       )}

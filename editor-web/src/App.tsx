@@ -8,6 +8,7 @@ import { FeatureDialog, type DialogRequest } from "@/components/FeatureDialog";
 import { SelectionBar } from "@/components/SelectionBar";
 import { ExplodeStepsPanel } from "@/components/ExplodeStepsPanel";
 import { AnnotationsPanel, type RecordMessage } from "@/components/AnnotationsPanel";
+import { useCoursePng } from "@/scene/course-png/useCoursePng";
 import { AnnotationsOverlay } from "@/components/AnnotationsOverlay";
 import { SectionHandle } from "@/components/SectionHandle";
 import { SectionPanel, useSectionTool } from "@/components/SectionPanel";
@@ -1949,6 +1950,17 @@ export function App() {
   const sectionRef = useRef(section);
   sectionRef.current = section;
 
+  const coursePng = useCoursePng({
+    viewRef, notebook: currentPath, preview: previewState, recordBusy: recordBusyRef,
+    enabled: mode === "code" && !moving && loading === null && !placingHole && !otherToolActive,
+    importId: () => importCoordinator.latestId,
+    tools: () => ({
+      items: annotationRef.current.snapshot(),
+      cleanup: measurementRef.current.readCleanup(),
+      dragging: sectionRef.current.registration.pointerId() !== null,
+    }),
+  });
+
   const loadStableRevision = async (state: PreviewState): Promise<RevisionLoadResult> => {
     const request = modelRevisionRequest(state, ++revisionRequestId.current);
     if (!request) return { ok: false, status: 409, code: "not_ready", message: "the model binding is not ready" };
@@ -2129,6 +2141,7 @@ export function App() {
           apply: (plan, snapshot) => {
             const view = viewRef.current;
             if (!view) throw new Error(t("The viewport is not ready."));
+            coursePng.beforeRestore();
             commitInspectionRestore(plan, {
               stopCameraAnimation: () => view.rig.cancelAnimation(),
               resetExplode: () => {
@@ -2162,6 +2175,7 @@ export function App() {
             });
           },
           rollback: (snapshot) => {
+            coursePng.beforeRestore();
             const view = viewRef.current;
             const tools = snapshot.tools;
             let firstError: unknown = null;
@@ -2382,6 +2396,7 @@ export function App() {
                           onDelete={annotation.remove}
                           onStop={() => annotation.stop?.()}
                           statuses={annotation.statuses}
+                          onExportPng={coursePng.download}
                           onSaveRecord={handleSaveRecord}
                           onImportRecord={handleImportRecord}
                           recordBusy={recordBusy}
