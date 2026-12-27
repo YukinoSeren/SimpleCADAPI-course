@@ -98,6 +98,19 @@ def test_nested_input_and_parent_edit_reload_both_module_sets_but_not_siblings(t
         rerun.assert_called_once_with(["a"])
 
 
+def test_child_module_change_reloads_its_importers_only(tmp_path: Path) -> None:
+    parent = _assembly(tmp_path)
+    source = tmp_path / "imported_lot.py"
+    source.write_text('BATCH = "A1"\n')
+    (tmp_path / "batch_module.py").write_text("from imported_lot import BATCH\n")
+    (tmp_path / "unrelated.py").write_text("X = 1\n")
+    parent.write_text(_PARENT.replace("import simplecadapi", "import unrelated\n    import simplecadapi"))
+    state = WorkspaceState(tmp_path, parent)
+    deps = state._dependency_files(parent)
+    assert deps.modules_to_reload({source}) == {"imported_lot", "batch_module"}
+    assert deps.modules_to_reload({tmp_path / "box.py"}) is None
+
+
 @pytest.mark.parametrize(("success", "idle"), [(False, True), (True, False)])
 def test_incomplete_child_reload_cannot_stamp_an_old_build_with_new_inputs(
     tmp_path: Path, success: bool, idle: bool
@@ -145,8 +158,13 @@ def test_failed_cache_clear_stops_reload_before_rerunning_cells(tmp_path: Path) 
 
 
 @pytest.mark.skipif(not os.environ.get("SCA_EDITOR_E2E"), reason="set SCA_EDITOR_E2E=1 to boot a marimo kernel")
-def test_use_reads_new_batch_even_when_the_child_module_and_geometry_are_unchanged(tmp_path: Path) -> None:
+@pytest.mark.parametrize("dependency", ["lot.txt", "imported_lot.py"])
+def test_use_reads_new_batch_when_only_a_child_dependency_changes(tmp_path: Path, dependency: str) -> None:
     parent = _assembly(tmp_path)
+    changed = tmp_path / dependency
+    if dependency == "imported_lot.py":
+        changed.write_text('BATCH = "A1"\n')
+        (tmp_path / "batch_module.py").write_text("from imported_lot import BATCH\n")
     state = WorkspaceState(tmp_path, parent)
     kernel = MarimoKernel(parent, server_port=17754)
     try:
@@ -157,11 +175,10 @@ def test_use_reads_new_batch_even_when_the_child_module_and_geometry_are_unchang
         state.cells = kernel.list_cells()
         assert state.cells[-1]["console"] == ["live A1\n"]
 
-        lot = tmp_path / "lot.txt"
-        lot.write_text("2")
+        changed.write_text('BATCH = "A2"\n' if dependency == "imported_lot.py" else "2")
         # Drive the watcher synchronously and inspect the actual part before any HTTP publication.
         with patch.object(state, "schedule_settle"):
-            state._module_dirty.add(lot)
+            state._module_dirty.add(changed)
             state._propagate()
         assert kernel.list_cells()[-1]["console"] == ["live A2\n"]
     finally:

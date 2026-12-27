@@ -156,16 +156,16 @@ class _NotebookDependencies(NamedTuple):
     files: set[Path]
     modules: dict[str, Path]
     inputs: set[Path]
-    child_inputs: dict[Path, frozenset[Path]]
+    child_dependencies: dict[Path, frozenset[Path]]
 
     def modules_to_reload(self, changed: set[Path]) -> set[str] | None:
         """None means only rerun use cells. Even an empty set reruns the entry notebook's setup."""
         direct = not changed.isdisjoint(self.modules.values()) or not changed.isdisjoint(self.inputs)
         names = set(self.modules) if direct else set()
-        # A child may read a declared input at import time. Its Python module stays cached across use()
-        # calls when only the data changed, even though the child's cell digest has changed.
-        for child, inputs in self.child_inputs.items():
-            if not changed.isdisjoint(inputs):
+        # Reload the affected child's local import graph. Dropping only a changed leaf module
+        # leaves cached importers holding the old value of e.g. "from lot import BATCH".
+        for child, dependencies in self.child_dependencies.items():
+            if not changed.isdisjoint(dependencies):
                 names.update(notebook_modules(child))
         return names if direct or names else None
 
@@ -701,11 +701,11 @@ class WorkspaceState:
         return mtimes, own, inputs
 
     def _dependency_files(self, notebook: Path) -> _NotebookDependencies:
-        """Collect the watched graph without losing which notebook declared each input."""
+        """Keep each child associated with both its declared inputs and transitive local imports."""
         entries = {entry.path: entry for entry in scan_workspace(self.workspace)}
         start = notebook.relative_to(self.workspace).as_posix()
         modules = notebook_modules(notebook)
-        child_inputs: dict[Path, frozenset[Path]] = {}
+        child_dependencies: dict[Path, frozenset[Path]] = {}
         config = read_notebook_config(notebook)
         inputs = set(input_files(config)) if config is not None else set()
         files = set(modules.values()) | inputs
@@ -718,13 +718,15 @@ class WorkspaceState:
             seen.add(path)
             if path in entries:
                 pending.extend(entries[path].uses)
-                files.update(self.workspace / module for module in entries[path].modules)
+                imports = frozenset(self.workspace / module for module in entries[path].modules)
+                files.update(imports)
                 child = read_notebook_config(self.workspace / path)
                 if child is not None:
-                    child_inputs[child.path] = input_files(child)
-                    files.update(child_inputs[child.path])
+                    declared = input_files(child)
+                    files.update(declared)
+                    child_dependencies[child.path] = imports | declared
         files |= {self.workspace / path for path in seen}
-        return _NotebookDependencies(files, modules, inputs, child_inputs)
+        return _NotebookDependencies(files, modules, inputs, child_dependencies)
 
     def _watch_files(self, kernel: MarimoKernel) -> None:
         while not kernel._stop.is_set():
