@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, type RefObject } from 'react';
 import { t } from '../../i18n';
+import { checkManualRequest } from './gate';
 import { exportCoursePng, type PngHost } from './export';
 
 type Editor = Pick<PngHost, 'preview' | 'tools'> & {
@@ -23,9 +24,9 @@ export function useCoursePng({ viewRef, notebook, enabled, preview, recordBusy, 
   }
 
   async function download() {
+    checkManualRequest(tools().cleanup.status, recordBusy.current);
     const view = viewRef.current;
     if (!enabled || !notebook || !view) throw new Error(t('Wait for the code editor viewport to be ready, then retry.'));
-    if (recordBusy.current) throw new Error(t('Wait for the inspection record operation to finish, then export again.'));
     const last = restoring.current;
     const shown = view.engine.presentedFrame;
     if (last && shown?.viewportGeneration === last.viewport && shown.frameId <= last.frame) {

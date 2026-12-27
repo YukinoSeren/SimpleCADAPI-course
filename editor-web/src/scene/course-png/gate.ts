@@ -126,10 +126,16 @@ function annotationsMatch({ annotations: snapshot, items, clip }: GateInput, fra
   return pending.size === 0;
 }
 
+/** Measurement takes precedence even during a record operation or while waiting for a restored frame. */
+export function checkManualRequest(status: GateInput['cleanup']['status'], recordBusy: boolean) {
+  if (status === 'active') throw new Error(t('Exit measurement first, then export the PNG again.'));
+  if (recordBusy) throw new Error(t('Wait for the inspection record operation to finish, then export again.'));
+}
+
 /** Pure admission only. A rejected click neither requests a redraw nor queues a download. */
 export function checkFrame(input: GateInput): void {
   const { frame, cleanup, gate, section } = input;
-  if (cleanup.status === 'active') throw new Error(t('Exit measurement first, then export the PNG again.'));
+  checkManualRequest(cleanup.status, false);
   if (!frame) throw new Error(t('The viewport has not been drawn yet. Please retry.'));
   // M-04 stamps the first clean frame C once. A later frame P is valid too, including after a model reload.
   if (cleanup.status !== 'never' && (cleanup.status !== 'clean' || !cleanup.frame

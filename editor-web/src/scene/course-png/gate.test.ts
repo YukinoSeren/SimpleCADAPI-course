@@ -8,7 +8,7 @@ import { EMPTY_ANNOTATION_SNAPSHOT, evaluateAnnotations, type AnnotationItem } f
 import { frameIdentity, type PresentedFrame } from '../presented-frame';
 import { deriveWorldSectionPlane, type SectionClipState } from '../section-clip';
 import type { PresentedSectionContourState } from '../section-contour-layer';
-import { checkFrame, type GateInput } from './gate';
+import { checkFrame, checkManualRequest, type GateInput } from './gate';
 
 const session = {
   serverInstanceId: 'editor', workspaceId: 'work', notebookKey: 'tube.py',
@@ -142,6 +142,12 @@ describe('course PNG admission before readback', () => {
     for (const change of changes) {
       expect(() => checkFrame({ ...input(), viewport: { ...viewport, ...change } })).toThrow(/视口/);
     }
+  });
+
+  it('gives active measurement priority while a record is being restored', () => {
+    expect(() => checkManualRequest('active', true)).toThrow(/先退出测量/);
+    expect(() => checkManualRequest('clean', true)).toThrow(/检查记录/);
+    expect(() => checkManualRequest('never', false)).not.toThrow();
   });
 
   it('never exits measurement or waits for cleanup, and permits C and later P', () => {
