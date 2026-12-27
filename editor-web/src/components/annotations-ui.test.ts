@@ -127,6 +127,29 @@ describe('annotations panel', () => {
     expect(html).toContain('data-testid="inspection-record-file"');
   });
 
+  it('offers PNG export before annotation starts and without record controls', () => {
+    const html = panel({ onExportPng: async () => {} });
+    expect(html.match(/id="export-course-png"/g)).toHaveLength(1);
+    expect(html).toContain('>Export PNG</button>');
+    expect(html).not.toContain('disabled=""');
+    expect(html).not.toContain('data-course-png-status');
+    expect(html).not.toContain('data-inspection-record-controls');
+  });
+
+  it('keeps PNG export enabled and separate from record messages during verification', () => {
+    const busy = panel({
+      onSaveRecord: () => {}, onImportRecord: () => {}, recordBusy: true,
+      recordMessage: { kind: 'error', text: '模型版本不符' },
+      onExportPng: async () => {}, annotations: [ITEM], active: true,
+    });
+    expect(busy).toMatch(/模型版本不符<\/p><\/div>.*id="export-course-png"/);
+    const button = busy.match(/<button[^>]+id="export-course-png"[^>]*>/)?.[0];
+    expect(button).toContain('type="button"');
+    expect(button).not.toContain('disabled=""');
+    expect(busy).toContain('Exit annotating');
+    expect(panel({ active: true })).not.toContain('export-course-png');
+  });
+
   it('disables Save while a transaction is busy, keeps Import available to supersede it, and shows messages', () => {
     const busy = panel({
       onSaveRecord: () => {}, onImportRecord: () => {}, recordBusy: true,
