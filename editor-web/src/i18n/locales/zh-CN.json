@@ -1401,6 +1401,7 @@
   "The viewport moved or changed size. Please retry.": "视口位置或尺寸已变化，请稍后重试。",
   "The contours belong to an older model binding. Please retry.": "剖切轮廓的模型绑定已过期，请重试。",
   "Annotations have not been drawn in this viewport yet. Please retry.": "批注尚未在当前视口呈现，请稍后重试。",
+  "Some annotations cannot be matched to this model. Check the model and annotations, then retry.": "部分批注无法与当前模型匹配，请核对模型和批注后重试。",
   "The section is not ready. Retry when contours are ready.": "剖切尚未就绪，请在轮廓就绪后重试。",
   "The section plane is being dragged. Retry when contours are ready.": "正在拖动剖切面，请在轮廓就绪后重试。",
   "A section adjustment is pending. Retry when contours are ready.": "剖切面调整尚未提交，请在轮廓就绪后重试。",

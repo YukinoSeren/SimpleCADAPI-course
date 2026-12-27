@@ -152,4 +152,10 @@ export function checkFrame(input: GateInput): void {
     throw new Error(t('The contours belong to an older model binding. Please retry.'));
   }
   if (!annotationsMatch(input, frame)) throw new Error(t('Annotations have not been drawn in this viewport yet. Please retry.'));
+  // Only IA-04 visibility decisions may omit a note. An unresolved binding would silently lose content.
+  for (const { reason } of input.annotations.hidden) {
+    if (reason !== 'clipped' && reason !== 'occluded' && reason !== 'behind-camera') {
+      throw new Error(t('Some annotations cannot be matched to this model. Check the model and annotations, then retry.'));
+    }
+  }
 }
