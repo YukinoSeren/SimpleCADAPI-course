@@ -158,6 +158,27 @@ describe('manual course PNG export', () => {
     expect(r.link.click).toHaveBeenCalledOnce();
   });
 
+  it('allows rotation roundoff between clicks and draws, but always captures the exact submitted frame', async () => {
+    const r = setup();
+    const attempt = r.click();
+    const source = r.present({ camera: {
+      ...r.first.camera, up: [5.204170427930421e-18, 1, 0],
+      viewMatrix: r.first.camera.viewMatrix.map((v, i) => i === 0 ? v - Number.EPSILON : v),
+    } });
+    await attempt;
+    expect(captureBase).toHaveBeenCalledWith(source);
+    expect(r.link.click).toHaveBeenCalledOnce();
+  });
+
+  it('rejects a real rotation before submission even without a position change', async () => {
+    const r = setup();
+    const attempt = r.click();
+    r.present({ camera: { ...r.first.camera, up: [1e-8, 1, 0] } });
+    await expect(attempt).rejects.toThrow(/稳定/);
+    expect(captureBase).not.toHaveBeenCalled();
+    r.discarded();
+  });
+
   it.each(['camera', 'resize', 'pose', 'step', 'drag', 'contour', 'edit', 'cleanup', 'model', 'remount',
     'geometry', 'duplicate frame', 'transient disconnect', 'theme', 'ssao', 'seams', 'edges', 'visibility'])('rejects %s before submission', async change => {
     const r = setup();

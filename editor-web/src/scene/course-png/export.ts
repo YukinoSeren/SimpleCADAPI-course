@@ -1,6 +1,7 @@
 import { t } from '../../i18n';
 import { Color } from 'three';
 import { modelKeyOf, type PreviewStateStore } from '../../lib/preview-state';
+import type { FrameCamera } from '../presented-frame';
 import type { SceneView } from '../scene-view';
 import { checkFrame, type GateInput } from './gate';
 import { composeAnnotations } from './compose';
@@ -41,6 +42,30 @@ function read(host: PngHost) {
 
 type Checked = ReturnType<typeof read>;
 
+// Idle trackball normalization can change the last bits of up and the view basis.
+// Only compare across draws with a tolerance. pixels.ts checks the submitted frame exactly.
+function sameVector(a: readonly number[], b: readonly number[], tolerance = 1e-12) {
+  return a.length === b.length && a.every((value, i) => Math.abs(value - b[i]) <= tolerance);
+}
+
+function sameCamera(a: FrameCamera, b: FrameCamera) {
+  return a.projection === b.projection && a.clipDepth === b.clipDepth &&
+    a.near === b.near && a.far === b.far && a.fovDeg === b.fovDeg &&
+    sameVector(a.position, b.position) && sameVector(a.target, b.target) && sameVector(a.up, b.up) &&
+    sameVector(a.matrixWorld, b.matrixWorld) && sameVector(a.viewMatrix, b.viewMatrix) &&
+    sameVector(a.projectionMatrix, b.projectionMatrix, 0);
+}
+
+function sameLabels(a: Checked['annotations'], b: Checked['annotations']) {
+  // The gate already verified the committed anchors, text and offsets against the same list.
+  return a.visible.length === b.visible.length && a.visible.every((item, i) => {
+    const next = b.visible[i];
+    return item.id === next.id && item.nodeId === next.nodeId &&
+      sameVector(item.anchorCss, next.anchorCss, 1e-7) && sameVector(item.labelCss, next.labelCss, 1e-7) &&
+      JSON.stringify(item.labelBox) === JSON.stringify(next.labelBox);
+  }) && JSON.stringify(a.style) === JSON.stringify(b.style);
+}
+
 /** E-05 caches one immutable pose table per revision. Camera and viewport are copied on every draw. */
 function unchanged(a: Checked, b: Checked): boolean {
   const prev = a.frame, next = b.frame;
@@ -48,13 +73,13 @@ function unchanged(a: Checked, b: Checked): boolean {
     prev.sceneGeneration === next.sceneGeneration && prev.poseRevision === next.poseRevision &&
     prev.backend === next.backend && prev.poses === next.poses &&
     prev.root.every((n, i) => n === next.root[i]) &&
-    JSON.stringify(prev.camera) === JSON.stringify(next.camera) &&
+    sameCamera(prev.camera, next.camera) &&
     JSON.stringify(prev.explode) === JSON.stringify(next.explode) &&
     JSON.stringify(prev.viewport) === JSON.stringify(next.viewport) &&
     a.cleanup.session === b.cleanup.session && a.cleanup.status === b.cleanup.status &&
     a.clip?.revision === b.clip?.revision && a.section?.state_version === b.section?.state_version &&
     a.items === b.items &&
-    JSON.stringify(a.annotations.visible) === JSON.stringify(b.annotations.visible) &&
+    sameLabels(a.annotations, b.annotations) &&
     JSON.stringify(a.annotations.hidden) === JSON.stringify(b.annotations.hidden);
 }
 
