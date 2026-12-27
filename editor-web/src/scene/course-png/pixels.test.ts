@@ -39,6 +39,17 @@ function setup(backend: PresentedFrame['backend'] = 'WebGL2') {
     object.name = 'scene-layer:' + name;
     return object;
   });
+  const helperNames = [handles, selection, ...helpers].map(object => {
+    object.userData.pickable = false;
+    return object.name;
+  });
+  // User-provided display names may be identical to editor layer names.
+  const parts = helperNames.map(name => {
+    const group = new Group();
+    group.name = name;
+    return group;
+  });
+  modelRoot.add(...parts);
   threeScene.add(handles, contour, modelRoot, ...helpers);
   const corner = new Vector4(.7, .1, .9, .3);
   const rect = { left: 120, top: 80, width: 1, height: 1 };
@@ -80,6 +91,7 @@ function setup(backend: PresentedFrame['backend'] = 'WebGL2') {
       expect(current).not.toBe(previous);
       expect(handles.visible || selection.visible || vertices.visible).toBe(false);
       expect(contour.visible).toBe(true);
+      expect(parts.every(part => part.visible)).toBe(true);
       expect(helpers.some(object => object.visible)).toBe(false);
       expect(corner.x).toBeGreaterThan(1);
     }),

@@ -67,7 +67,9 @@ function drawBase(engine: BRepRenderer, target: RenderTarget, output: Output): v
   try {
     // The exact contour shares OVERLAY_LAYER with the handle. Never disable that whole layer.
     threeScene.traverseVisible((object) => {
-      if (helpers.has(object.name) || object.userData.pickRole === 'vertex') {
+      // A model group can have any display name, including the name of a helper layer.
+      const helper = object.userData.pickable === false && helpers.has(object.name);
+      if (helper || object.userData.pickRole === 'vertex') {
         hidden.push(object);
       }
     });
