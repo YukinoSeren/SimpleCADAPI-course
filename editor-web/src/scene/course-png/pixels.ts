@@ -32,6 +32,8 @@ function checkSource(engine: BRepRenderer, frame: PresentedFrame): void {
   ) throw new Error('视口已变化，请重新导出');
 }
 
+const helpers = new Set(['scene-layer:section-handle', 'scene-layer:workplanes', 'scene-layer:connectors', 'entity-overlay']);
+
 function drawBase(engine: BRepRenderer, target: RenderTarget): void {
   // Experiment only. Move this access behind a registered BRepRenderer method before integration.
   // Calling engine.render(target) or snapshotPng() would step controls and before-render hooks again.
@@ -75,8 +77,7 @@ function drawBase(engine: BRepRenderer, target: RenderTarget): void {
   try {
     // The exact contour shares OVERLAY_LAYER with the handle. Never disable that whole layer.
     threeScene.traverseVisible((object) => {
-      if (object.name === 'scene-layer:section-handle' ||
-          object.name === 'entity-overlay' || object.userData.pickRole === 'vertex') {
+      if (helpers.has(object.name) || object.userData.pickRole === 'vertex') {
         hidden.push(object);
       }
     });

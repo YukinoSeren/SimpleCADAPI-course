@@ -33,7 +33,12 @@ function setup(backend: PresentedFrame['backend'] = 'WebGL2') {
   const vertices = new Group();
   vertices.userData.pickRole = 'vertex';
   modelRoot.add(selection, vertices);
-  threeScene.add(handles, contour, modelRoot);
+  const helpers = ['workplanes', 'connectors'].map(name => {
+    const object = new Group();
+    object.name = 'scene-layer:' + name;
+    return object;
+  });
+  threeScene.add(handles, contour, modelRoot, ...helpers);
   const corner = new Vector4(.7, .1, .9, .3);
   const rect = { left: 120, top: 80, width: 1, height: 1 };
   const frame: PresentedFrame = {
@@ -75,6 +80,7 @@ function setup(backend: PresentedFrame['backend'] = 'WebGL2') {
       expect(current).not.toBe(previous);
       expect(handles.visible || selection.visible || vertices.visible).toBe(false);
       expect(contour.visible).toBe(true);
+      expect(helpers.some(object => object.visible)).toBe(false);
       expect(corner.x).toBeGreaterThan(1);
     }),
   };
@@ -90,6 +96,7 @@ function setup(backend: PresentedFrame['backend'] = 'WebGL2') {
     expect(current).toBe(previous);
     expect(corner.toArray()).toEqual([.7, .1, .9, .3]);
     expect(selection.visible && vertices.visible && contour.visible).toBe(true);
+    expect(helpers.every(object => object.visible)).toBe(true);
     expect(controls.update).not.toHaveBeenCalled();
     expect(renderer.toneMapping).toBe(1);
     expect(renderer.xr.enabled).toBe(true);
