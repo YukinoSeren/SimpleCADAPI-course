@@ -2,7 +2,8 @@ import i18n from '../../i18n';
 import { Matrix4, PerspectiveCamera } from 'three';
 import { describe, expect, it } from 'vitest';
 
-import type { PreviewState } from '../../lib/preview-state';
+import fixture from '../../../../test/fixtures/preview_state/pair.json';
+import { parsePreviewState, type PreviewState } from '../../lib/preview-state';
 import { bindingIdentityFromPreviewState, type SectionContourState } from '../../lib/section';
 import { EMPTY_ANNOTATION_SNAPSHOT, evaluateAnnotations, type AnnotationItem } from '../annotation-layer';
 import { frameIdentity, type PresentedFrame } from '../presented-frame';
@@ -135,6 +136,28 @@ describe('course PNG admission before readback', () => {
     }
   });
 
+  it('requires the presented plan revision exactly when the published model has a plan', () => {
+    const current = input('closed');
+    const parsed = parsePreviewState(fixture.bound);
+    if (!parsed.ok) throw new Error(parsed.error);
+    const gate = { allowed: true, state: parsed.value } as const;
+    const binding = { session: parsed.value, bindingId: fixture.bound.binding_id, bindingStatus: 'ready' } as const;
+    const pair = { ...frame, binding };
+    const sectionBinding = bindingIdentityFromPreviewState(parsed.value)!;
+    const bound = {
+      ...current, gate, frame: pair,
+      section: { ...current.section, binding: sectionBinding },
+      presented: { ...current.presented, ...sectionBinding, frame: frameIdentity(pair) },
+    };
+    const explode = { planRevision: fixture.bound.plan_revision, step: 0, stepCount: 1, settled: true };
+    expect(() => checkFrame(bound)).toThrow(/拆解/);
+    expect(() => checkFrame({ ...current, frame: { ...frame, explode } })).toThrow(/拆解/);
+    const stale = { ...explode, planRevision: 'old' };
+    expect(() => checkFrame({ ...bound, frame: { ...bound.frame, explode: stale } })).toThrow(/拆解/);
+    checkFrame({ ...bound, frame: { ...bound.frame, explode } });
+    checkFrame(current);
+  });
+
   it('refuses live viewport changes before capture', () => {
     const changes: Partial<PresentedFrame['viewport']>[] = [
       { originCss: [121, 80] }, { widthCss: 810 }, { heightCss: 0 }, { drawingBuffer: [800, 600] }, { pixelRatio: 1 },
@@ -161,6 +184,30 @@ describe('course PNG admission before readback', () => {
       expect(() => checkFrame({ ...current, cleanup: { ...cleanup, frame: { ...identity, ...change } } })).toThrow(/清理/);
     }
   });
+
+  it.each(['clipped', 'occluded', 'behind-camera'] as const)(
+    'permits IA-04 visibility decisions for a %s anchor', reason => {
+      const current = input('closed');
+      const annotations = { ...EMPTY_ANNOTATION_SNAPSHOT, frame: identity, viewport, hidden: [{ id: note.id, reason }] };
+      checkFrame({ ...current, items: [note], annotations });
+    },
+  );
+
+  it.each(['model-changed', 'unverified', 'missing-node', 'unavailable'] as const)(
+    'rejects the entire image when one of two annotations is %s', reason => {
+      const current = input('closed');
+      const shown = evaluateAnnotations([note], frame, {
+        getSectionClip: () => null, nearestVisibleSurface: () => null, keepsPoint: () => true,
+        nodeOccurrence: () => ({ occurrenceKey: 'occ', definitionBindingKey: 'tube' }),
+      });
+      expect(shown.visible).toHaveLength(1);
+      const items = [note, { ...note, id: 'other' }];
+      const annotations = { ...shown, hidden: [{ id: 'other', reason }] };
+      expect(() => checkFrame({ ...current, items, annotations })).toThrow(
+        reason === 'unavailable' ? /尚未在当前视口呈现/ : /核对模型和批注/,
+      );
+    },
+  );
 
   it('uses the actual IA-04 snapshot and detects edits pending its next evaluation', () => {
     const current = input();

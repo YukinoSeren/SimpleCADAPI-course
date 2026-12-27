@@ -158,6 +158,30 @@ describe('manual course PNG export', () => {
     expect(r.link.click).toHaveBeenCalledOnce();
   });
 
+  it('never queues a click made before the explode player binds, and permits a fresh manual retry', async () => {
+    const r = setup();
+    r.present({ explode: null });
+    const attempt = r.click();
+    r.present({ explode: r.first.explode });
+    await expect(attempt).rejects.toThrow(/拆解/);
+    expect(r.engine.requestFrame).not.toHaveBeenCalled();
+    expect(captureBase).not.toHaveBeenCalled();
+    r.discarded();
+    const retry = r.click();
+    r.present();
+    await retry;
+    expect(r.link.click).toHaveBeenCalledOnce();
+  });
+
+  it('stops before GPU submission if the player loses its plan after the click', async () => {
+    const r = setup();
+    const attempt = r.click();
+    r.present({ explode: null });
+    await expect(attempt).rejects.toThrow(/拆解/);
+    expect(captureBase).not.toHaveBeenCalled();
+    r.discarded();
+  });
+
   it('allows rotation roundoff between clicks and draws, but always captures the exact submitted frame', async () => {
     const r = setup();
     const attempt = r.click();
