@@ -27,13 +27,25 @@ async function calibrate(page, log, shot, hit) {
   }
 }
 
-async function annotate(page, right, log) {
+// Keep an unobstructed screenshot before adding a note, outside the timed
+// success/error runs. The axial case ends here without creating a note.
+async function recordAnnotationView(page, log, shot) {
+  const ann = page.locator('[data-testid="section-toggle-btn"] + button');
+  assert.equal(await ann.getAttribute('aria-pressed'), 'true');
+  log.annotationMode = await holes.pose(page);
+  await shot('07-annotation-mode');
+  holes.checkVertexCloud(log.annotationMode, true);
+  assert.deepEqual(log.annotationMode.camera, log.fixed.camera);
+}
+
+async function annotate(page, right, log, shot) {
   const ann = page.locator('[data-testid="section-toggle-btn"] + button');
   await ann.click();
   await page.waitForFunction(() => window.m05.state().cleanup.status === 'clean');
   log.C = await page.evaluate(() => m05.state().cleanup);
   assert.equal(log.C.session, log.active.cleanup.session);
   assert.equal(await page.evaluate(() => v.annotations.items.length), 0);
+  if (log.mode === 'main') await recordAnnotationView(page, log, shot);
   await page.mouse.click(right.clientX, right.clientY);
   const draft = page.locator('#annotation-draft-text');
   await draft.fill('右孔复核 Ø2.70 mm');
@@ -106,6 +118,9 @@ module.exports = async function joint(page, mode, out, log, save) {
     await shot('diagnostic-vertices-restored');
     assert.deepEqual(await state(), raw);
     await page.evaluate(() => m05.restore());
+    await page.locator('[data-testid="section-toggle-btn"] + button').click();
+    await page.locator('[data-measure-panel]').waitFor({ state: 'detached' });
+    await recordAnnotationView(page, log, shot);
     return;
   }
   log.active = await state();
@@ -127,7 +142,7 @@ module.exports = async function joint(page, mode, out, log, save) {
     log.pending = await state();
     await shot('07-pending');
   }
-  await annotate(page, right, log);
+  await annotate(page, right, log, shot);
   await shot('08-annotated');
   if (mode !== 'main') {
     await probe.releaseAndPresent(page, log);

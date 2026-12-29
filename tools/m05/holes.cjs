@@ -15,6 +15,18 @@ async function pose(page) {
   });
 }
 
+// A clipped point sprite with size attenuation can hide the entire hole while
+// picking and the exported PNG still succeed. Inspect the actual body material.
+function checkVertexCloud(pose, clipped) {
+  const points = pose.sprites.filter(s => s.type === 'PointsNodeMaterial' && s.visible);
+  assert.ok(points.length, 'Visible body vertex cloud missing');
+  for (const point of points) {
+    assert.ok(point.position && point.count > 0, 'Empty vertex cloud');
+    assert.equal(point.clipped, clipped, 'Unexpected vertex material ownership');
+    assert.equal(point.attenuation, false, 'Vertex sizeAttenuation must stay false');
+  }
+}
+
 async function step(page, command, target) {
   await page.locator('section[role=toolbar] button').nth({ reset: 0, prev: 1, next: 2 }[command]).click();
   await page.waitForFunction(n => e.presentedFrame.explode?.settled && e.presentedFrame.explode.step === n, target);
@@ -99,6 +111,7 @@ async function prepare(page, log, shot) {
   await toggle.click();
   await page.locator('[data-measure-panel] select').waitFor();
   log.fixed = await pose(page);
+  checkVertexCloud(log.fixed, false);
   log.before = [];
   for (const x of [-12,12]) {
     const p = await locate(page, x);
@@ -151,8 +164,9 @@ async function prepare(page, log, shot) {
   assert.equal(right.rim.occurrenceKey, log.before[1].rim.occurrenceKey);
   await page.mouse.click(left.clientX, left.clientY);
   await shot('04-cut-left');
+  checkVertexCloud(log.cut, true);
   assert.equal(await page.locator('[data-measure-clear]').count(), 0);
   return right;
 }
 
-module.exports = { prepare, select, diameter, pose };
+module.exports = { prepare, select, diameter, pose, checkVertexCloud };
