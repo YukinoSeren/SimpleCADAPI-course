@@ -5,6 +5,7 @@ const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { PNG } = require('playwright-core/lib/utilsBundle');
+const isContourPixel = require('./contour-pixel.cjs');
 
 function read(file, size) {
   const bytes = fs.readFileSync(file);
@@ -82,8 +83,7 @@ function auditPixels(folder, record) {
     if (image.data[i + 3] !== 255) throw Error('Unexpected alpha in course.png');
     if (r < 45 && g > 90 && b > 135) handle++;
     if (Math.abs(r - 118) < 12 && Math.abs(g - 237) < 12 && Math.abs(b - 250) < 12) dimension++;
-    if (r > 220 && g > 80 && g < 187 && b < 108 &&
-        x >= box[0] - 3 && x <= box[2] + 3 && y >= box[1] - 3 && y <= box[3] + 3) contourPixels++;
+    if (isContourPixel(r, g, b, x, y, box)) contourPixels++;
     const raw = base.data;
     if (r === raw[i] && g === raw[i + 1] && b === raw[i + 2] && raw[i + 3] === 255) {
       if (r > 185 && g > 70 && g < 180 && b < 85 && Math.hypot(x - ax, y - ay) < 55) highlight++;
