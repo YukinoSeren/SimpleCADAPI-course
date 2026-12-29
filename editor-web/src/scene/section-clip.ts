@@ -11,7 +11,7 @@
 // cloning face and wide-edge materials so sibling nodes and overlays stay untouched.
 
 import * as THREE from 'three';
-import { ClippingGroup, MeshStandardNodeMaterial } from 'three/webgpu';
+import { ClippingGroup, MeshStandardNodeMaterial, PointsNodeMaterial } from 'three/webgpu';
 import { color as tslColor, float, frontFacing, mrt, select } from 'three/tsl';
 
 import { CAD_TO_GLTF, cadPointToGltf } from './cad-three';
@@ -134,6 +134,7 @@ export function cloneClippedFaceMaterial(source: MeshStandardNodeMaterial): Mesh
   const backColor = interiorTintFor(frontColor);
   const cloned = source.clone();
   cloned.side = THREE.DoubleSide;
+  cloned.alphaTest = source.alphaTest;
   cloned.colorNode = select(frontFacing, tslColor(frontColor), tslColor(backColor));
   if (!cloned.mrtNode) cloned.mrtNode = mrt({ aoMask: float(1) });
   cloned.userData = { ...source.userData, sectionCloned: true };
@@ -147,6 +148,22 @@ export function cloneClippedFaceMaterial(source: MeshStandardNodeMaterial): Mesh
 export function cloneClippedEdgeMaterial(source: LineMaterial): LineMaterial {
   const cloned = source.clone();
   cloned.resolution.copy(source.resolution);
+  cloned.alphaTest = source.alphaTest;
+  cloned.userData = { ...source.userData, sectionCloned: true };
+  return cloned;
+}
+
+/**
+ * Clone a `PointsNodeMaterial` via `source.clone()` while explicitly preserving
+ * `sizeAttenuation` (defined on `SpriteNodeMaterial.prototype` with a private
+ * `_sizeAttenuation` field that Three.js 0.186 `NodeMaterial.copy()` omits) and
+ * `alphaTest`, so screen-space vertex markers do not expand into world-space quads
+ * when clipped.
+ */
+export function cloneClippedPointMaterial(source: PointsNodeMaterial): PointsNodeMaterial {
+  const cloned = source.clone();
+  cloned.sizeAttenuation = source.sizeAttenuation;
+  cloned.alphaTest = source.alphaTest;
   cloned.userData = { ...source.userData, sectionCloned: true };
   return cloned;
 }
@@ -154,7 +171,9 @@ export function cloneClippedEdgeMaterial(source: LineMaterial): LineMaterial {
 function cloneClippedMaterial(material: THREE.Material): THREE.Material {
   if (material instanceof MeshStandardNodeMaterial) return cloneClippedFaceMaterial(material);
   if (material instanceof LineMaterial) return cloneClippedEdgeMaterial(material);
+  if (material instanceof PointsNodeMaterial) return cloneClippedPointMaterial(material);
   const cloned = material.clone();
+  cloned.alphaTest = material.alphaTest;
   cloned.userData = { ...material.userData, sectionCloned: true };
   return cloned;
 }

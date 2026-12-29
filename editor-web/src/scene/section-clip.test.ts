@@ -3,14 +3,16 @@
 
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
-import { MeshStandardNodeMaterial } from 'three/webgpu';
+import { MeshStandardNodeMaterial, PointsNodeMaterial } from 'three/webgpu';
 
 import { CAD_TO_GLTF, cadPointToGltf, placementMatrix } from './cad-three';
 import { LineMaterial, LineSegments2, LineSegmentsGeometry } from './fat-lines';
+import { pointSprites } from './point-sprites';
 import {
   SectionClipController,
   cloneClippedEdgeMaterial,
   cloneClippedFaceMaterial,
+  cloneClippedPointMaterial,
   deriveWorldSectionPlane,
   keepsWorldPoint,
   normalizeLocalSectionPlane,
@@ -161,6 +163,68 @@ describe('section-clip material cloning and controller lifecycle', () => {
     expect(cloned.userData.sectionCloned).toBe(true);
     cloned.dispose();
     src.dispose();
+  });
+
+  it('clones PointsNodeMaterial via cloneClippedPointMaterial while preserving sizeAttenuation: false, sizeNode, positionNode, and opacity', () => {
+    const positions = new THREE.Float32BufferAttribute([0, 0, 0, 0.012, 0, -0.0025], 3);
+    const sprite = pointSprites(positions, { color: '#22c55e', size: 7, opacity: 0.48 });
+    const src = sprite.material as unknown as PointsNodeMaterial;
+    expect(src.sizeAttenuation).toBe(false);
+
+    const cloned = cloneClippedPointMaterial(src);
+    expect(cloned).not.toBe(src);
+    expect(cloned.sizeAttenuation).toBe(false);
+    expect(cloned.sizeNode).toBeTruthy();
+    expect(cloned.positionNode).toBeTruthy();
+    expect(cloned.opacity).toBeCloseTo(0.48, 6);
+    expect(cloned.transparent).toBe(true);
+    expect(cloned.depthWrite).toBe(false);
+    expect(cloned.userData.sectionCloned).toBe(true);
+    cloned.dispose();
+    src.dispose();
+    sprite.geometry.dispose();
+  });
+
+  it('preserves vertex-cloud PointsNodeMaterial sizeAttenuation: false across apply and detach on a clipped target', () => {
+    const R = modelRootWorld();
+    const D = new THREE.Matrix4();
+    const sharedEdge = new LineMaterial({ color: '#3a414d', linewidth: 2.4, edgeDepthBias: 0.0004 });
+    const part = makePartNode('node/root/part', sharedEdge);
+
+    const vertexPositions = new THREE.Float32BufferAttribute([0, 0, 0, 0.012, 0.00135, -0.0025], 3);
+    const vertexCloud = new THREE.Points(new THREE.BufferGeometry(), new THREE.PointsMaterial({ visible: false }));
+    vertexCloud.userData.pickRole = 'vertex';
+    const vertexSprite = pointSprites(vertexPositions, { color: '#22c55e', size: 7, opacity: 0.48 });
+    vertexSprite.userData.role = 'vertex';
+    const originalSpriteMat = vertexSprite.material as unknown as PointsNodeMaterial;
+    vertexCloud.add(vertexSprite);
+    part.visualGroup.add(vertexCloud);
+
+    const controller = new SectionClipController();
+    controller.apply({
+      nodeId: 'node/root/part',
+      nodeObject: part.nodeObject,
+      excludedChildren: new Set(),
+      localOriginMm: [0, 0, 0],
+      localNormal: [1, 0, 0],
+      modelRootMatrixWorld: R,
+      nodeDisplayMatrix: D,
+      poseRevision: 1,
+    });
+
+    const clippedSpriteMat = vertexSprite.material as unknown as PointsNodeMaterial;
+    expect(clippedSpriteMat).not.toBe(originalSpriteMat);
+    expect(clippedSpriteMat.sizeAttenuation).toBe(false);
+    expect(clippedSpriteMat.sizeNode).toBeTruthy();
+    expect(clippedSpriteMat.positionNode).toBeTruthy();
+    expect(clippedSpriteMat.userData.sectionCloned).toBe(true);
+
+    expect(controller.detach()).toBe(true);
+    expect(vertexSprite.material).toBe(originalSpriteMat);
+    expect(originalSpriteMat.sizeAttenuation).toBe(false);
+    originalSpriteMat.dispose();
+    vertexSprite.geometry.dispose();
+    sharedEdge.dispose();
   });
 
   it('skips cloning entity-overlay materials so deselecting during sectioning does not leak original materials', () => {
