@@ -1,0 +1,23 @@
+{
+  "format": "simplecadapi.explode",
+  "version": 1,
+  "assemblyId": "bar",
+  "steps": [
+    {
+      "id": "move",
+      "label": "移动 target",
+      "moves": [
+        {
+          "path": [
+            "target"
+          ],
+          "translationMm": [
+            3,
+            0,
+            0
+          ]
+        }
+      ]
+    }
+  ]
+}
