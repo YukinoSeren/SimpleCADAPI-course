@@ -1,0 +1,41 @@
+{
+  "format": "simplecadapi.explode",
+  "version": 1,
+  "assemblyId": "bearing60",
+  "steps": [
+    {
+      "id": "lift",
+      "label": "抬起压盖",
+      "description": "沿轴线抬高 34 mm，露出沉孔和台阶。",
+      "moves": [
+        {
+          "path": [
+            "lid"
+          ],
+          "translationMm": [
+            0,
+            0,
+            34
+          ]
+        }
+      ]
+    },
+    {
+      "id": "clear",
+      "label": "移到左侧",
+      "description": "压盖向左移开 103 mm，留出座体检查空间。",
+      "moves": [
+        {
+          "path": [
+            "lid"
+          ],
+          "translationMm": [
+            -103,
+            0,
+            0
+          ]
+        }
+      ]
+    }
+  ]
+}

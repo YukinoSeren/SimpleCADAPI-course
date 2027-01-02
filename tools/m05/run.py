@@ -40,12 +40,27 @@ def occupied(port):
 
 
 @contextmanager
-def serve(model, folder, port):
+def serve(model, folder, port, *, approved_assistants=False):
     if any(occupied(n) for n in (port, port + 1)):
         raise RuntimeError(f"Busy port pair at {port}")
     home = folder / "profile"
     home.mkdir()
-    env = dict(os.environ, HOME=str(home), USERPROFILE=str(home), TMP=str(home),
+    # Offline test servers require local paths and explicit fixture identity only.
+    inherited = {k: os.environ[k] for k in ('SYSTEMROOT','WINDIR','COMSPEC','PATH','PATHEXT','SYSTEMDRIVE',
+                 'PYTHONPATH','PROCESSOR_ARCHITECTURE','NUMBER_OF_PROCESSORS') if k in os.environ}
+    inherited.update(APPDATA=str(home), LOCALAPPDATA=str(home), TMPDIR=str(home))
+    if os.environ.get('SCA_OFFLINE_FIXTURE'):
+        names = ('SYSTEMROOT','WINDIR','COMSPEC','PATH','PATHEXT','SYSTEMDRIVE',
+                 'PYTHONPATH','PROCESSOR_ARCHITECTURE','NUMBER_OF_PROCESSORS',
+                 'SCA_OFFLINE_FIXTURE','SCA_OFFLINE_SEED','SCA_LOCAL_PROBE','SCA_OFFLINE_INSPECT')
+        inherited = {key: os.environ[key] for key in names if key in os.environ}
+        inherited.update(APPDATA=str(home), LOCALAPPDATA=str(home), TMPDIR=str(home),
+                         SCA_OFFLINE_STOP=str(home/'stop-editor'))
+        if approved_assistants:
+            raise ValueError('此试用版未授权真实助手。')
+        if os.environ.get('SCA_CODEX_FIXTURE')=='1' and inherited.get('SCA_OFFLINE_INSPECT')=='0':
+            inherited['SCA_CODEX_FIXTURE']='1'
+    env = dict(inherited, HOME=str(home), USERPROFILE=str(home), TMP=str(home),
                TEMP=str(home), PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1",
                NO_PROXY="localhost,127.0.0.1,::1", OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1")
     cmd = [sys.executable, "-u", "-c", LAUNCH, "edit", str(model),
@@ -63,6 +78,14 @@ def serve(model, folder, port):
                 time.sleep(0.2)
             raise TimeoutError("Editor startup")
         finally:
+            if p.poll() is None and env.get("SCA_OFFLINE_FIXTURE"):
+                # Give active AppContainers time to close the job, revoke grants
+                # and delete their own profiles. The sentinel is outside the model.
+                (home / "stop-editor").touch()
+                try:
+                    p.wait(timeout=160)
+                except subprocess.TimeoutExpired:
+                    print("Offline editor shutdown timed out",file=stream,flush=True)
             if p.poll() is None:
                 # Only the process tree we launched for this case.
                 if os.name == "nt":

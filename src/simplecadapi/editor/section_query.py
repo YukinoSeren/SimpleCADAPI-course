@@ -78,13 +78,13 @@ def _request_error(body: dict, identity: dict) -> dict | None:
     return None
 
 
-def section_preview(request: dict) -> dict:
+def section_preview(request: dict, *, native_binding=None) -> dict:
     """Kernel side. Always resolve the requested occurrence, even for a shared mesh."""
     identity = _identity(request)
     if error := _request_error(request, identity):
         return error
     try:
-        binding = live.bound_scene(request["binding_id"])
+        binding = live.bound_scene(request["binding_id"]) if native_binding is None else native_binding
         if binding.binding_id != request["binding_id"] or any(
             binding.identity.get(field) != request[field] for field in _SESSION
         ):
