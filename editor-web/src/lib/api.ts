@@ -4,13 +4,14 @@
  * cover discovery, control, and the agent-facing selection contract.
  */
 
+import { queryUrl, pageHeaders } from "./ai-preview";
 import { isInspectionPayload, type MeasureReply, type MeasureRequest } from "./inspection-contracts";
 
 /** M-02 returns classified errors with echoed operands even on non-2xx responses. */
 export async function queryMeasurements(request: MeasureRequest, signal: AbortSignal): Promise<MeasureReply> {
-  const response = await fetch("/api/measure", {
+  const response = await fetch(queryUrl(request.binding_id,"measure"), {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...(request.binding_id.startsWith("ai-") ? pageHeaders : {}) },
     body: JSON.stringify(request),
     signal,
   });

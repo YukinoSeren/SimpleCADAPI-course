@@ -21,6 +21,7 @@ import { FeatureTree, type TreeSketches } from "@/components/FeatureTree";
 import { assemblyCommands, commandsFromSpecs, fitScore, plainLabel, selectionContext, selectionHint, visibleCommands, whenFor, type Command } from "@/lib/commands";
 import { ModeSwitch, type EditorMode } from "@/components/ModeSwitch";
 import { MANUAL_MODE } from "@/lib/manual-mode";
+import { AiEdit } from "@/components/AiEdit";
 import { Button } from "@/components/ui/button";
 import { AssemblyPanel } from "@/components/AssemblyPanel";
 import { ConnectorGizmos, type Gizmo } from "@/components/ConnectorGizmos";
@@ -299,6 +300,10 @@ export function App() {
   // highlights.  It changes the moment another is asked for, not when its
   // kernel is up, and a late answer of the workspace list cannot undo it.
   const [currentPath, setCurrentPath] = useState<string | null>(null);
+  const [aiHit,setAiHit]=useState<{nodeId:string;entityId:string|null}|null>(null);
+  const [offlineEditor, setOfflineEditor] = useState(false);
+  const [inspectionOnly,setInspectionOnly]=useState(false);
+  const [aiTransition,setAiTransition] = useState(false);
   const [kernelAlive, setKernelAlive] = useState(false);
   const [status, setStatus] = useState(() => t("Connecting…"));
   const [recordBusy, setRecordBusy] = useState(false);
@@ -495,6 +500,9 @@ export function App() {
       setCurrentPath((envelope["path"] as string) ?? null);
       // an empty workspace: the way forward is the workspace tab's "new"
       if (!envelope["notebook"]) setLeftTab("workspace");
+      setInspectionOnly(envelope["inspection_only"]===true);
+      setOfflineEditor(envelope["ai_offline"] === true);
+      if(envelope["ai_offline"]===true)viewRef.current?.engine.setLodSource(null);
       setKernelAlive(Boolean(envelope["kernel"]));
       refreshFeatures();
       // No notebook: nothing to wait for. Else the model is on its way.
@@ -2250,6 +2258,7 @@ export function App() {
   };
 
   const viewportHighlights = useMemo(() => {
+    if (!measurement.active && aiHit) return [aiHit];
     if (!measurement.active) {
       return [...selection, ...livePickedSurfaces.map((name) => ({ nodeId: SURFACE_NODE_PREFIX + name, entityId: null }))];
     }
@@ -2257,7 +2266,7 @@ export function App() {
     const hover = measurement.hover;
     if (!hover || chosen.some((hit) => hit.nodeId === hover.nodeId && hit.entityId === hover.entityId)) return chosen;
     return [...chosen, hover];
-  }, [selection, livePickedSurfaces, measurement.active, measurement.state.selected, measurement.hover]);
+  }, [aiHit, selection, livePickedSurfaces, measurement.active, measurement.state.selected, measurement.hover]);
   const inspectorPanel = <Inspector selection={selection} sketches={[...inspectedSketches, ...inspectedCurves, ...inspectedSurfaces]} />;
 
   return (
@@ -2266,6 +2275,7 @@ export function App() {
       <Header
         notebook={notebook}
         kind={kind}
+        offline={offlineEditor}
         kernelAlive={kernelAlive}
         status={status}
         themePreference={theme.preference}
@@ -2275,6 +2285,18 @@ export function App() {
       <div className="relative flex min-h-0 flex-1 flex-col">
         <ResizablePanelGroup className="min-h-0 flex-1">
           <ResizablePanel id="browser" defaultSize={23} minSize={16} className="min-w-0" style={{ overflow: "hidden" }}>
+            {offlineEditor && inspectionOnly ? (
+              <aside className="flex flex-col gap-3 p-4 text-sm leading-relaxed" data-inspection-only>
+                <strong>普通检查</strong>
+                <p>使用视口工具拆解、剖切、测量和校核模型。批注可随检查记录导出，重开后导入 JSON 继续检查。</p>
+                <p>此模式关闭 AI 修改和版本写入。要编辑几何，请从示例菜单打开编辑副本。</p>
+              </aside>
+            ) : offlineEditor ? <AiEdit onTransition={value=>{
+                        if(value&&tools.active==="measurement")measurementRef.current.clear();
+                        setAiTransition(value);
+                      }} annotation={annotation} notebook={currentPath??""} recordBusy={recordBusy} viewRef={viewRef} store={previewState} tools={tools} highlight={setAiHit}
+                      section={section} explode={explode} refresh={()=>setSceneVersion(v=>v+1)}
+                      blocked={otherToolActive || placingHole || loading!==null} /> :
             <div className={cn("flex h-full flex-col", sketching && "opacity-40")} inert={sketching}>
               <div className="flex shrink-0 items-center gap-2 border-b-2 border-border px-2 py-1.5">
                 {MANUAL_MODE && <ModeSwitch mode={modeTarget ?? mode} onChange={changeMode} disabled={sketching || moving} />}
@@ -2314,11 +2336,11 @@ export function App() {
                 </div>
                 )}
               </div>
-            </div>
+            </div>}
           </ResizablePanel>
           <ResizableHandle id="browser-handle" />
           <ResizablePanel id="viewport" defaultSize={55} minSize={30} className="min-w-0 overflow-hidden">
-            <div className="flex h-full flex-col">
+            <div className="flex h-full flex-col" inert={offlineEditor&&aiTransition} aria-busy={offlineEditor&&aiTransition}>
               <div className="relative min-h-0 flex-1 overflow-hidden">
                 <Viewport
                   viewRef={viewRef}
@@ -2360,11 +2382,12 @@ export function App() {
                     {mode === "code" && (
                       <Button size="sm" className="shrink-0" variant={annotation.active ? "default" : "outline"}
                         aria-pressed={annotation.active}
-                        disabled={!annotation.active && (otherToolActive || loading !== null)}
+                        disabled={previewState.reviewing || (!annotation.active && (otherToolActive || loading !== null))}
                         onClick={toggleAnnotation}>
                         {annotation.active ? t("Exit annotating") : t("Annotate")}
                       </Button>
                     )}
+
                   </div>
                   <div className="pointer-events-none flex min-h-0 w-full flex-1 flex-wrap content-start items-start gap-2 overflow-y-auto">
                     {measurement.active && (
@@ -2377,7 +2400,7 @@ export function App() {
                         <SectionPanel controller={section} />
                       </div>
                     )}
-                    {mode === "code" && (
+                    {mode === "code" && !previewState.reviewing && (
                       <div className="pointer-events-auto flex max-h-full max-w-full flex-none flex-col items-start empty:hidden">
                         <AnnotationsPanel
                           annotations={annotation.annotations}

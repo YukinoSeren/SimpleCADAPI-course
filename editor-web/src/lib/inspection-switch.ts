@@ -15,7 +15,7 @@ type Tool = {
   editing?(): boolean;
   cancelChoices?(): boolean;
 };
-type Owner = Tool & { kind: "measurement" | "annotation" };
+type Owner = Tool & { kind: "measurement" | "annotation" | "ai" };
 type KeyEvent = Pick<KeyboardEvent, "key" | "defaultPrevented" | "target" | "preventDefault" | "stopImmediatePropagation">;
 
 function inControl(event: KeyEvent) {
@@ -98,6 +98,10 @@ export class InspectionSwitch {
   }
 
   /** Only the explicit Measure button may cancel a pending hole, before calling here. */
+  activateAi(callbacks: Tool) {
+    return this.activate({ ...callbacks, kind: "ai" });
+  }
+
   activateMeasurement(callbacks: Tool) {
     return this.activate({ ...callbacks, kind: "measurement" });
   }

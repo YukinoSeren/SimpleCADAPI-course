@@ -12,6 +12,7 @@ export function Header({
   notebook,
   kind,
   kernelAlive,
+  offline = false,
   status,
   themePreference,
   onTheme,
@@ -19,6 +20,7 @@ export function Header({
   notebook: string | null;
   kind: string | null;
   kernelAlive: boolean;
+  offline?: boolean;
   status: string;
   themePreference: ThemePreference;
   onTheme: () => void;
@@ -39,8 +41,8 @@ export function Header({
         <span className="text-muted-foreground">{t("no notebook")}</span>
       )}
       <span
-        className={`inline-block h-2 w-2 ${kernelAlive ? "bg-pass" : "bg-fail"}`}
-        title={kernelAlive ? t("kernel running") : t("kernel stopped")}
+        className={`inline-block h-2 w-2 ${offline ? "bg-blue-600" : kernelAlive ? "bg-pass" : "bg-fail"}`}
+        title={offline ? "离线样件 · 使用隔离进程" : kernelAlive ? t("kernel running") : t("kernel stopped")}
       />
       <span
         className={`min-w-0 flex-1 truncate text-[11px] ${failing ? "text-fail" : "text-muted-foreground"}`}

@@ -1,0 +1,207 @@
+[
+  [
+    true,
+    {
+      "bindingId": "x:1",
+      "occurrenceKey": "occ/a/p",
+      "definitionBindingKey": "def/p@mesh",
+      "topologyToken": "edge_7",
+      "kind": "edge",
+      "sceneGeneration": 2,
+      "poseRevision": 6,
+      "localPointMm": [
+        1,
+        2,
+        3
+      ]
+    }
+  ],
+  [
+    true,
+    {
+      "bindingId": "x:1",
+      "occurrenceKey": "occ/a/p",
+      "definitionBindingKey": "def/p@mesh",
+      "topologyToken": "face_13",
+      "kind": "face",
+      "sceneGeneration": 2,
+      "poseRevision": 6,
+      "localPointMm": [
+        1,
+        2,
+        3
+      ]
+    }
+  ],
+  [
+    false,
+    {
+      "bindingId": "x:1",
+      "occurrenceKey": "occ/a/p",
+      "definitionBindingKey": "def/p@mesh",
+      "topologyToken": "edge_7",
+      "kind": "solid",
+      "sceneGeneration": 2,
+      "poseRevision": 6,
+      "localPointMm": [
+        1,
+        2,
+        3
+      ]
+    }
+  ],
+  [
+    false,
+    {
+      "bindingId": "x:1",
+      "occurrenceKey": "occ/a/p",
+      "definitionBindingKey": "def/p@mesh",
+      "topologyToken": "face_2",
+      "kind": "edge",
+      "sceneGeneration": 2,
+      "poseRevision": 6,
+      "localPointMm": [
+        1,
+        2,
+        3
+      ]
+    }
+  ],
+  [
+    false,
+    {
+      "bindingId": "x:1",
+      "occurrenceKey": "occ/a/p",
+      "definitionBindingKey": "def/p@mesh",
+      "topologyToken": "edge_7",
+      "kind": "edge",
+      "sceneGeneration": 2,
+      "poseRevision": 6,
+      "localPointMm": [
+        1,
+        2
+      ]
+    }
+  ],
+  [
+    false,
+    {
+      "bindingId": "x:1",
+      "occurrenceKey": "occ/a/p",
+      "definitionBindingKey": "def/p@mesh",
+      "topologyToken": "edge_7",
+      "kind": "edge",
+      "sceneGeneration": 2,
+      "poseRevision": 6,
+      "localPointMm": [
+        true,
+        0,
+        0
+      ]
+    }
+  ],
+  [
+    false,
+    {
+      "bindingId": "",
+      "occurrenceKey": "occ/a/p",
+      "definitionBindingKey": "def/p@mesh",
+      "topologyToken": "edge_7",
+      "kind": "edge",
+      "sceneGeneration": 2,
+      "poseRevision": 6,
+      "localPointMm": [
+        1,
+        2,
+        3
+      ]
+    }
+  ],
+  [
+    false,
+    {
+      "bindingId": "x:1",
+      "occurrenceKey": "occ/a/p",
+      "definitionBindingKey": "def/p@mesh",
+      "topologyToken": "edge_7",
+      "kind": "edge",
+      "sceneGeneration": 1.2,
+      "poseRevision": 6,
+      "localPointMm": [
+        1,
+        2,
+        3
+      ]
+    }
+  ],
+  [
+    false,
+    {
+      "bindingId": "x:1",
+      "occurrenceKey": "occ/a/p",
+      "definitionBindingKey": "def/p@mesh",
+      "topologyToken": "edge_7",
+      "kind": "edge",
+      "sceneGeneration": 2,
+      "poseRevision": 6,
+      "localPointMm": [
+        1,
+        2,
+        3
+      ],
+      "path": "../x"
+    }
+  ],
+  [
+    false,
+    {
+      "bindingId": "x:1",
+      "occurrenceKey": "occ/a/p",
+      "definitionBindingKey": "def/p@mesh",
+      "topologyToken": "edge_7",
+      "kind": "edge",
+      "sceneGeneration": 2,
+      "poseRevision": -1,
+      "localPointMm": [
+        1,
+        2,
+        3
+      ]
+    }
+  ],
+  [
+    false,
+    {
+      "bindingId": "x:1",
+      "occurrenceKey": "occ/a/p",
+      "definitionBindingKey": "def/p@mesh",
+      "topologyToken": "edge_7",
+      "kind": "edge",
+      "sceneGeneration": 2,
+      "poseRevision": 6,
+      "localPointMm": [
+        1,
+        2,
+        3
+      ],
+      "model": "unknown"
+    }
+  ],
+  [
+    false,
+    {
+      "bindingId": "x:1",
+      "occurrenceKey": null,
+      "definitionBindingKey": "def/p@mesh",
+      "topologyToken": "edge_7",
+      "kind": "edge",
+      "sceneGeneration": 2,
+      "poseRevision": 6,
+      "localPointMm": [
+        1,
+        2,
+        3
+      ]
+    }
+  ]
+]

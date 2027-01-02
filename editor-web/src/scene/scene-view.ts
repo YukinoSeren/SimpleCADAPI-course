@@ -160,6 +160,7 @@ export class SceneView implements InspectionSectionVisibility {
       this.inspectionTool(event);
       return;
     }
+    if (this.previewState?.reviewing) return;
     if (this.selectionMode === 'sketch') {
       this.onSketchPick?.(this.sketchHitter?.(event) ?? this.curveHitter?.(event) ?? this.surfaceAt(event), event.ctrlKey || event.metaKey);
       return;

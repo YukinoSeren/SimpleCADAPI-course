@@ -1,3 +1,4 @@
+import { queryUrl, pageHeaders } from './ai-preview';
 import type { SectionQueryTransport } from './section';
 
 // A page reload starts a new queue scope, even if the controller reuses e.g. "section-1".
@@ -5,9 +6,9 @@ import type { SectionQueryTransport } from './section';
 const clientSession = crypto.getRandomValues(new Uint32Array(4)).join('-');
 
 export const querySectionContours: SectionQueryTransport = async (request, signal) => {
-  const response = await fetch('/api/section/contours', {
+  const response = await fetch(queryUrl(request.binding_id,'section/contours'), {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Sca-Client-Session': clientSession },
+    headers: { 'Content-Type': 'application/json', 'X-Sca-Client-Session': clientSession, ...(request.binding_id.startsWith('ai-') ? pageHeaders : {}) },
     body: JSON.stringify(request),
     signal,
   });

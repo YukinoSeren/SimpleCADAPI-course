@@ -167,8 +167,25 @@ export class PreviewStateStore {
     return this._invalidation;
   }
 
+  private review: PreviewState | null = null;
   get state(): PreviewState | null {
-    return this.held;
+    return this.review ?? this.held;
+  }
+  get reviewing() { return this.review !== null; }
+  get official() { return this.held; }
+
+  /** A read-only pair never advances the live WebSocket watermark. */
+  showReview(side: PreviewState | null) {
+    if (side && (!this.held || !this.connected || !this.shown ||
+      side.serverInstanceId !== this.held.serverInstanceId || side.kernelEpoch !== this.held.kernelEpoch ||
+      side.activationEpoch !== this.held.activationEpoch || side.planRevision !== this.held.planRevision ||
+      side.notebookKey !== this.held.notebookKey || side.workspaceId !== this.held.workspaceId ||
+      side.publishStatus !== 'complete' || side.bindingStatus !== 'ready' || !side.bindingId?.startsWith('ai-'))) {
+      throw new Error('预览已失效');
+    }
+    this.review=side;
+    this._invalidation++;
+    this.update(this.held,this.shown,true);
   }
 
   /** Take the `state` of a frame.  `stale` or `foreign`: an older frame, or one of another server instance or
@@ -230,7 +247,7 @@ export class PreviewStateStore {
   shownState(): PreviewState | null {
     const state = this.held;
     if (state === null || state.serverInstanceId !== this.instance || this.shown !== modelKeyOf(state)) return null;
-    return state;
+    return this.review ?? state;
   }
 
   gate(): InspectionGate {
@@ -240,7 +257,7 @@ export class PreviewStateStore {
     if (state.publishStatus !== 'complete') return { allowed: false, reason: 'publish' };
     if (state.bindingStatus !== 'ready' || state.bindingId === null) return { allowed: false, reason: 'binding' };
     if (this.shown !== modelKeyOf(state)) return { allowed: false, reason: 'viewport' };
-    return { allowed: true, state };
+    return { allowed: true, state: this.review ?? state };
   }
 
   subscribe(listener: () => void): () => void {
@@ -250,6 +267,8 @@ export class PreviewStateStore {
 
   private update(held: PreviewState | null, shown: string | null, force = false): void {
     if (!force && held === this.held && shown === this.shown) return;
+    if (this.review && (!shown || held?.bindingId !== this.held?.bindingId ||
+        held?.planRevision!==this.held?.planRevision || held?.bindingStatus!=='ready')) this.review=null;
     this.held = held;
     this.shown = shown;
     for (const listener of [...this.listeners]) listener();
