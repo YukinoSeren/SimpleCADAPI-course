@@ -1,0 +1,52 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "status",
+    "operation",
+    "value",
+    "unit",
+    "scope",
+    "text"
+  ],
+  "properties": {
+    "status": {
+      "type": "string",
+      "enum": [
+        "proposed",
+        "advice",
+        "clarify"
+      ]
+    },
+    "operation": {
+      "type": "string",
+      "enum": [
+        "setDiameter",
+        "setDepth",
+        "setThickness",
+        "none"
+      ]
+    },
+    "value": {
+      "type": "number"
+    },
+    "unit": {
+      "type": "string",
+      "enum": [
+        "mm",
+        "cm",
+        "in"
+      ]
+    },
+    "scope": {
+      "type": "string",
+      "enum": [
+        "selected",
+        "plate"
+      ]
+    },
+    "text": {
+      "type": "string"
+    }
+  }
+}

@@ -1590,6 +1590,8 @@ class WorkspaceState:
             "type": "hello",
             # pages that read the publish state (``state`` on preview frames, ``preview.state``) check the server by it
             "protocol": 2,
+            "ai_offline": hasattr(self, "ai_studio"),
+            "inspection_only": getattr(self,"inspection_only",False),
             "server_instance_id": self.instance,
             "workspace": str(self.workspace),
             "notebook": self.notebook.name if self.notebook else None,
@@ -3447,7 +3449,11 @@ def create_app(state: WorkspaceState) -> Starlette:
             # no model to send (none yet, or the publish failed): the page still learns the session and why
             await websocket.send_json(state.state_envelope())
         settled = state.settled_error()
-        if settled is not None:
+        if getattr(getattr(state, "ai_studio", None), "frozen", False):
+            # A diagnostic session deliberately publishes no new model. End the
+            # page's loading wait, including when a client reconnects later.
+            await websocket.send_json({"type":"status","info":"只读核查 · 写入已停止"})
+        elif settled is not None:
             await websocket.send_json(settled)
         try:
             while True:
@@ -3462,6 +3468,9 @@ def create_app(state: WorkspaceState) -> Starlette:
                     elif isinstance(message, dict) and str(message.get("type", "")).endswith(
                         (".set", ".request", ".edit", ".commit", ".revert", ".save", ".open", ".close", ".param", ".info")
                     ):
+                        if hasattr(state, "ai_studio"):
+                            await websocket.send_json({"type": "error", "message": "离线预览为只读"})
+                            continue
                         ack = await asyncio.to_thread(state.dispatch_command, message)
                         await websocket.send_json(ack)
                     else:
@@ -3502,7 +3511,16 @@ def create_app(state: WorkspaceState) -> Starlette:
         Route("/api/snapshot", snapshot, methods=["GET"]),
         WebSocketRoute("/ws", ws_endpoint),
     ]
+    if hasattr(state, "ai_studio"):
+        routes = state.ai_studio.routes(routes)
+        from .ai_edit import desktop
+        chooser = desktop.attach(state, routes)
     app = Starlette(routes=routes)
+    if hasattr(state, "ai_studio"):
+        if chooser is not None:
+            app.add_middleware(desktop.SwitchGuard, chooser=chooser)
+        from .ai_edit.studio import LoopbackOnly
+        app.add_middleware(LoopbackOnly, port=state.port, inspection=getattr(state,"inspection_only",False))
     if DIST_DIR.is_dir():
         app.mount("/", _WebUI(directory=DIST_DIR, html=True), name="webui")
     return app
@@ -3538,6 +3556,12 @@ def serve_workspace(
     open_browser: bool,
     notebook: Path | None = None,
 ) -> int:
+    offline = bool(os.environ.get("SCA_OFFLINE_FIXTURE"))
+    if offline:
+        if host != "127.0.0.1":
+            raise ValueError("离线样件仅在回环地址开放")
+        from .ai_edit.host_budget import protect, describe
+        protect()
     workspace = workspace.expanduser().resolve()
     if not workspace.is_dir():
         print(f"[sca edit] workspace directory does not exist: {workspace}", file=sys.stderr)
@@ -3558,8 +3582,17 @@ def serve_workspace(
 
     state = WorkspaceState(workspace, notebook)
     state.port = port
+    if offline:
+        from .ai_edit.service import OfflineEditor
+        state.inspection_only = os.environ.get('SCA_OFFLINE_INSPECT')=='1'
+        state.ai_studio = OfflineEditor(state)
+        print("SCA_BUDGET_OPEN", json.dumps(describe()), flush=True)
     app = create_app(state)
     config = uvicorn.Config(app, host=host, port=port, log_level="warning")
+    if hasattr(state, "ai_studio"):
+        # Drain disconnected transports for a bounded interval only after
+        # OfflineEditor.close has cancelled work and joined worker threads.
+        config.timeout_graceful_shutdown = 12
     server = uvicorn.Server(config)
 
     original_startup = server.startup
@@ -3583,6 +3616,20 @@ def serve_workspace(
             ),
             flush=True,
         )
+        if hasattr(state, "ai_studio"):
+            # This session is published from frozen BReps only. Never let the
+            # ordinary host kernel/watchers load the staged or applied Python.
+            stop_file = os.environ.get("SCA_OFFLINE_STOP")
+            if stop_file and Path(stop_file) == Path(os.environ["USERPROFILE"]) / "stop-editor":
+                def watch_offline_stop():
+                    while not state._shutdown.wait(0.3):
+                        if Path(stop_file).is_file():
+                            server.should_exit = True
+                            return
+                threading.Thread(target=watch_offline_stop,name="offline-stop",daemon=True).start()
+            if open_browser:
+                webbrowser.open(f"http://127.0.0.1:{port}/")
+            return
         threading.Thread(target=state._watch_workspace, name="workspace-watch", daemon=True).start()
 
         if state.notebook is None:
@@ -3616,11 +3663,17 @@ def serve_workspace(
 
     async def shutdown(sockets=None):
         state._shutdown.set()
+        if hasattr(state, "ai_studio") and hasattr(state.ai_studio,"close"):
+            await asyncio.to_thread(state.ai_studio.close)
         state.remove_endpoint()
         if state.kernel is not None:
             state.kernel.stop()
         await original_shutdown(sockets=sockets)
 
     server.shutdown = shutdown
-    server.run(sockets=[sock])
+    try:
+        server.run(sockets=[sock])
+    finally:
+        if offline:
+            print("SCA_BUDGET_END", json.dumps(describe()), flush=True)
     return 0

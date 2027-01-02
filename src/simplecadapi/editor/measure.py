@@ -79,13 +79,13 @@ def _reading(item: Measurement) -> dict:
     }
 
 
-def measure_preview(request: dict) -> dict:
+def measure_preview(request: dict, *, native_binding=None) -> dict:
     """Kernel side of a queued measurement. Resolve both operands on one immutable binding."""
     if error := _invalid_request(request):
         return error
     try:
-        binding = live.bound_scene(request["binding_id"])
-        if any(binding.identity.get(field) != request[field] for field in _SESSION):
+        binding = live.bound_scene(request["binding_id"]) if native_binding is None else native_binding
+        if binding.binding_id != request["binding_id"] or any(binding.identity.get(field) != request[field] for field in _SESSION):
             return _error(request, "stale_model", "The binding belongs to another editor session")
         if not binding.ready:
             return _error(request, "not_ready", "The native scene binding is incomplete")
