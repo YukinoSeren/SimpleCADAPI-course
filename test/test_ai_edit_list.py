@@ -1,7 +1,15 @@
 """Cross-platform contract checks at the boundary between a suggestion and the edit list."""
+from pathlib import Path
+import sys
 import unittest
 
-from simplecadapi.editor.ai_edit import board
+# The desktop extension is not part of the SimpleCADAPI distribution.
+_TOOL = Path(__file__).resolve().parents[1] / "tools" / "ai-edit"
+sys.path.insert(0, str(_TOOL))
+try:
+    from ai_edit import board
+finally:
+    sys.path.pop(0)
 
 
 class TestEditList(unittest.TestCase):

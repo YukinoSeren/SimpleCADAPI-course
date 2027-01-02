@@ -20,6 +20,7 @@
 4. **Deploy the Windows editor into an independent sample workspace** 根据本机参数部署样件、网页和只读 SDK。
 5. **Exercise list persistence, cancellation and geometry review** 随代码交付纯值、协议、故障注入和浏览器复验。
 6. **Document the offline editor entry and reproducible checks** 提供使用和复验入口。
+7. **Install the localized desktop extension only in sample workspaces** 将中文桌面工具与通用库分开交付。首次 CI 的英文检查发现桌面提示与中文指令解析进入了通用库。保留原有检查和中文体验，改由安装器在独立部署中装入桌面扩展。标准安装缺少扩展时明确拒绝样件模式。
 
 ## 范围
 

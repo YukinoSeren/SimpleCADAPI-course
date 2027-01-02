@@ -81,6 +81,12 @@ def create(destination, sdk, env):
     for src in source_tree(package, {".py", ".json", ".pyi", ".typed", ".md"}):
         if not src.is_relative_to(web):
             install("src-course/" + src.relative_to(REPO).as_posix(), src)
+    # Install the localized desktop extension only in the private editor copy.
+    extension = HERE / "ai_edit"
+    if extension.resolve(strict=True) != extension or not (extension / "__init__.py").is_file():
+        raise ValueError("Expected a local desktop extension directory.")
+    for src in source_tree(extension, {".py", ".json"}):
+        install("src-course/src/simplecadapi/editor/ai_edit/" + src.relative_to(extension).as_posix(), src)
     for src in source_tree(web, {".html", ".js", ".css", ".svg", ".woff2", ".png", ".ico"}):
         install("src-course/" + src.relative_to(REPO).as_posix(), src)
     for folder in ("samples", "fixtures/original"):

@@ -2,6 +2,8 @@
 
 这个入口将已构建的编辑器和随附样件复制到全新的工作目录。首次打开时以双孔安装板为例，之后可以重开已有副本。编辑器只监听本机回环地址。几何重建通过 Windows AppContainer 运行，隔离失败时停止处理。桌面包的模型调用授权为空，不携带助手模拟器、账户或调试端口。
 
+中文桌面扩展的源码在 `tools/ai-edit/ai_edit`。部署脚本只把它安装到新建的独立编辑器目录及其隔离运行时。常规 SimpleCADAPI 安装不包含该扩展。
+
 ## 准备
 
 使用 Windows x64、带 Tk 和 pythonw.exe 的完整 CPython 3.13、Node.js 22、系统安装的 Google Chrome 和本地可写的 NTFS 目录。示例命令在仓库根目录的 PowerShell 中执行。

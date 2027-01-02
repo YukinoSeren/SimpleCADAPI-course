@@ -3452,7 +3452,7 @@ def create_app(state: WorkspaceState) -> Starlette:
         if getattr(getattr(state, "ai_studio", None), "frozen", False):
             # A diagnostic session deliberately publishes no new model. End the
             # page's loading wait, including when a client reconnects later.
-            await websocket.send_json({"type":"status","info":"只读核查 · 写入已停止"})
+            await websocket.send_json({"type": "status", "info": state.ai_studio.frozen_status})
         elif settled is not None:
             await websocket.send_json(settled)
         try:
@@ -3469,7 +3469,7 @@ def create_app(state: WorkspaceState) -> Starlette:
                         (".set", ".request", ".edit", ".commit", ".revert", ".save", ".open", ".close", ".param", ".info")
                     ):
                         if hasattr(state, "ai_studio"):
-                            await websocket.send_json({"type": "error", "message": "离线预览为只读"})
+                            await websocket.send_json({"type": "error", "message": state.ai_studio.read_only_message})
                             continue
                         ack = await asyncio.to_thread(state.dispatch_command, message)
                         await websocket.send_json(ack)
@@ -3559,7 +3559,12 @@ def serve_workspace(
     offline = bool(os.environ.get("SCA_OFFLINE_FIXTURE"))
     if offline:
         if host != "127.0.0.1":
-            raise ValueError("离线样件仅在回环地址开放")
+            raise ValueError("Offline samples require a loopback address")
+        # The optional desktop extension is installed only in a dedicated workspace.
+        from importlib.util import find_spec
+
+        if find_spec(f"{__package__}.ai_edit") is None:
+            raise RuntimeError("Offline samples require a desktop deployment from tools/ai-edit")
         from .ai_edit.host_budget import protect, describe
         protect()
     workspace = workspace.expanduser().resolve()

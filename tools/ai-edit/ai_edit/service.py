@@ -32,6 +32,9 @@ def signature_for(route, body):
 
 
 class OfflineEditor(Studio):
+    frozen_status = "只读核查 · 写入已停止"
+    read_only_message = "离线预览为只读"
+
     def __init__(self,state):
         # Direct construction must enforce the same host limits as the CLI.
         from .host_budget import install
