@@ -1,0 +1,13 @@
+{
+  "format": "simplecadapi.explode",
+  "version": 1,
+  "assemblyId": "u-link-motor-mount-assembly",
+  "steps": [
+    {
+      "id": "reveal-body",
+      "label": "移开下壳",
+      "description": "下壳沿装配根 -Y 背离结合面移开 45 mm，露出上件",
+      "moves": [{ "path": ["shell"], "translationMm": [0, -45, 0] }]
+    }
+  ]
+}

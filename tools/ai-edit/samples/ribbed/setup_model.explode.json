@@ -1,0 +1,24 @@
+{
+  "format": "simplecadapi.explode",
+  "version": 1,
+  "assemblyId": "stage",
+  "steps": [
+    {
+      "id": "lift",
+      "label": "抬起安装板",
+      "description": "沿轴向上移查看底面。",
+      "moves": [
+        {
+          "path": [
+            "mount"
+          ],
+          "translationMm": [
+            0,
+            0,
+            20
+          ]
+        }
+      ]
+    }
+  ]
+}
